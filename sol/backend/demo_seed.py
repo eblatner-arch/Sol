@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from typing import Any, Dict
 
 from .budget_service import upsert_monthly_budget
+from .db import seed_default_categories
 
 
 def seed_sample_household(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -17,6 +18,8 @@ def seed_sample_household(conn: sqlite3.Connection) -> Dict[str, Any]:
     existing_accts = conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()["cnt"]
     if existing_accts > 0:
         return {"seeded": False, "message": "Accounts already exist. Reset data first if you want a fresh demo."}
+
+    seed_default_categories(conn, include_in_budget=1)
 
     today = date.today()
     cur_month = today.strftime("%Y-%m")

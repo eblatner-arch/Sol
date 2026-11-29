@@ -1,7 +1,7 @@
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator, Optional
+from typing import Dict, Generator, Optional
 
 from .config import resolve_database_path
 
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS category_groups (
     section TEXT NOT NULL DEFAULT 'expense',      -- 'expense' | 'income' | 'transfer' | 'ignored'
     budget_mode TEXT NOT NULL DEFAULT 'subcategory', -- 'group' | 'subcategory'
     budget_bucket TEXT NOT NULL DEFAULT 'flex',   -- 'flex' | 'fixed' | 'income' | 'transfer' | 'ignored'
+    include_in_budget INTEGER NOT NULL DEFAULT 1, -- 1 = shown in Spending Plan, 0 = Reports/Ledger only
     sort_order INTEGER DEFAULT 0
 );
 
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS categories (
     name TEXT NOT NULL,
     icon TEXT,
     budget_bucket TEXT DEFAULT 'flex',   -- 'fixed' | 'flex' | 'income' | 'transfer' | 'ignored'
+    include_in_budget INTEGER NOT NULL DEFAULT 1, -- 1 = shown in Spending Plan, 0 = Reports/Ledger only
     sort_order INTEGER DEFAULT 0,
     UNIQUE(group_name, name)
 );
@@ -338,7 +340,92 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def seed_default_categories(conn: sqlite3.Connection, include_in_budget: int = 1) -> Dict[str, int]:
+    """
+    Explicitly seeds starter household Category Groups & Subcategories (used by Demo Seed
+    or when the user clicks 'Load Starter Categories' in Settings -> Categories).
+    """
+    groups_created = 0
+    cats_created = 0
+    for grp_def in DEFAULT_CATEGORY_TREE:
+        existing_grp = conn.execute(
+            "SELECT id FROM category_groups WHERE lower(name) = lower(?)",
+            (grp_def["name"],),
+        ).fetchone()
+        grp_in_budget = include_in_budget if grp_def["section"] == "expense" else 0
+        if existing_grp:
+            group_id = int(existing_grp["id"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO category_groups (name, icon, section, budget_mode, budget_bucket, include_in_budget, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    grp_def["name"],
+                    grp_def["icon"],
+                    grp_def["section"],
+                    grp_def["budget_mode"],
+                    grp_def["budget_bucket"],
+                    grp_in_budget,
+                    grp_def["sort_order"],
+                ),
+            )
+            group_id = int(cur.lastrowid)
+            groups_created += 1
+
+        for sub_idx, (sub_name, sub_bucket, sub_icon) in enumerate(grp_def["subcategories"]):
+            existing_cat = conn.execute(
+                "SELECT id FROM categories WHERE group_id = ? AND lower(name) = lower(?)",
+                (group_id, sub_name),
+            ).fetchone()
+            if not existing_cat:
+                cat_in_budget = include_in_budget if sub_bucket in ("flex", "fixed") else 0
+                conn.execute(
+                    """
+                    INSERT INTO categories (group_id, group_name, name, icon, budget_bucket, include_in_budget, sort_order)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        group_id,
+                        grp_def["name"],
+                        sub_name,
+                        sub_icon,
+                        sub_bucket,
+                        cat_in_budget,
+                        (sub_idx + 1) * 10,
+                    ),
+                )
+                cats_created += 1
+
+    return {"groups_created": groups_created, "categories_created": cats_created}
+
+
+def delete_all_categories(conn: sqlite3.Connection) -> Dict[str, int]:
+    """
+    Safely removes all categories & category groups while preserving transactions, bills,
+    and rules (unlinking their category_id to NULL) so the user can pull clean categories
+    directly from a Monarch / Simplifi CSV or build their own from scratch.
+    """
+    cat_count = conn.execute("SELECT COUNT(*) AS cnt FROM categories").fetchone()["cnt"]
+    grp_count = conn.execute("SELECT COUNT(*) AS cnt FROM category_groups").fetchone()["cnt"]
+
+    conn.execute("UPDATE transactions SET category_id = NULL WHERE category_id IS NOT NULL")
+    conn.execute("UPDATE bills SET category_id = NULL WHERE category_id IS NOT NULL")
+    conn.execute("UPDATE rules SET set_category_id = NULL WHERE set_category_id IS NOT NULL")
+    conn.execute("DELETE FROM monthly_budgets WHERE scope_type IN ('category', 'group')")
+    conn.execute("DELETE FROM categories")
+    conn.execute("DELETE FROM category_groups")
+
+    return {"deleted_categories": int(cat_count), "deleted_groups": int(grp_count)}
+
+
 def init_db(db_path: Optional[str] = None) -> None:
+    """
+    Initializes SQLite WAL tables and forward-compatible column migrations.
+    Starts with ZERO pre-seeded categories on fresh installs so CSV imports from
+    Monarch Money / Quicken Simplifi can populate the user's exact category list cleanly.
+    """
     with get_db(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
 
@@ -349,8 +436,10 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")
         _ensure_column(conn, "category_groups", "icon", "TEXT")
+        _ensure_column(conn, "category_groups", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "categories", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")
         _ensure_column(conn, "categories", "icon", "TEXT")
+        _ensure_column(conn, "categories", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")
@@ -370,31 +459,3 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "rules", "set_is_reviewed", "INTEGER")
         _ensure_column(conn, "monthly_budgets", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")
         _ensure_column(conn, "monthly_budgets", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE CASCADE")
-
-        # Seed default household Category Groups & Subcategories on fresh DB
-        existing_count = conn.execute("SELECT COUNT(*) AS cnt FROM category_groups").fetchone()["cnt"]
-        if existing_count == 0:
-            for grp_def in DEFAULT_CATEGORY_TREE:
-                cur = conn.execute(
-                    """
-                    INSERT INTO category_groups (name, icon, section, budget_mode, budget_bucket, sort_order)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        grp_def["name"],
-                        grp_def["icon"],
-                        grp_def["section"],
-                        grp_def["budget_mode"],
-                        grp_def["budget_bucket"],
-                        grp_def["sort_order"],
-                    ),
-                )
-                group_id = cur.lastrowid
-                for sub_idx, (sub_name, sub_bucket, sub_icon) in enumerate(grp_def["subcategories"]):
-                    conn.execute(
-                        """
-                        INSERT INTO categories (group_id, group_name, name, icon, budget_bucket, sort_order)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (group_id, grp_def["name"], sub_name, sub_icon, sub_bucket, (sub_idx + 1) * 10),
-                    )

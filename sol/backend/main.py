@@ -25,13 +25,17 @@ from .config import get_settings
 from .crypto import decrypt_secret, encrypt_secret
 from .csv_service import (
     CSV_PRESETS,
+    build_export_bundle_zip,
     commit_csv_import,
     export_balances_csv,
+    export_monarch_balances_csv,
+    export_monarch_csv,
+    export_simplifi_csv,
     export_transactions_csv,
     import_balances_csv,
     parse_and_stage_csv,
 )
-from .db import connect_db, get_db, init_db
+from .db import connect_db, delete_all_categories, get_db, init_db, seed_default_categories
 from .demo_seed import seed_sample_household
 from .providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
 from .providers.plaid_provider import (
@@ -79,7 +83,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
@@ -135,14 +139,17 @@ class CategoryGroupCreatePayload(BaseModel):
     section: str = "expense"
     budget_mode: str = "subcategory"
     budget_bucket: str = "flex"
+    include_in_budget: int = 1
     sort_order: int = 50
 
 
 class CategoryGroupUpdatePayload(BaseModel):
     name: Optional[str] = None
     icon: Optional[str] = None
+    section: Optional[str] = None
     budget_mode: Optional[str] = None
     budget_bucket: Optional[str] = None
+    include_in_budget: Optional[int] = None
     sort_order: Optional[int] = None
 
 
@@ -151,6 +158,7 @@ class CategoryCreatePayload(BaseModel):
     name: str
     icon: Optional[str] = None
     budget_bucket: str = "flex"
+    include_in_budget: int = 1
     sort_order: int = 50
 
 
@@ -159,7 +167,13 @@ class CategoryUpdatePayload(BaseModel):
     name: Optional[str] = None
     icon: Optional[str] = None
     budget_bucket: Optional[str] = None
+    include_in_budget: Optional[int] = None
     sort_order: Optional[int] = None
+
+
+class CategoryBulkVisibilityPayload(BaseModel):
+    include_in_budget: int = 1
+    only_with_targets: bool = False
 
 
 class BillCreatePayload(BaseModel):
@@ -973,7 +987,14 @@ def api_list_categories():
         ]
         cats = [
             dict(r)
-            for r in conn.execute("SELECT * FROM categories ORDER BY sort_order ASC, id ASC").fetchall()
+            for r in conn.execute(
+                """
+                SELECT c.*,
+                       (SELECT COUNT(*) FROM transactions t WHERE t.category_id = c.id AND COALESCE(t.is_split_parent, 0) = 0) AS tx_count
+                FROM categories c
+                ORDER BY c.sort_order ASC, c.id ASC
+                """
+            ).fetchall()
         ]
     by_gid: Dict[int, List[Dict[str, Any]]] = {}
     for c in cats:
@@ -984,14 +1005,64 @@ def api_list_categories():
     return {"groups": groups, "categories": cats}
 
 
+@app.post("/api/categories/delete-all")
+def api_delete_all_categories():
+    with get_db() as conn:
+        return delete_all_categories(conn)
+
+
+@app.post("/api/categories/seed-defaults")
+def api_seed_default_categories(include_in_budget: int = Query(default=1)):
+    with get_db() as conn:
+        return seed_default_categories(conn, include_in_budget=1 if include_in_budget else 0)
+
+
+@app.post("/api/categories/bulk-budget-visibility")
+def api_bulk_category_budget_visibility(payload: CategoryBulkVisibilityPayload):
+    vis = 1 if payload.include_in_budget else 0
+    with get_db() as conn:
+        if payload.only_with_targets:
+            # Exclude ($0 planned) categories/groups that have no monthly_budgets entry > 0
+            conn.execute(
+                """
+                UPDATE categories
+                SET include_in_budget = CASE
+                    WHEN id IN (SELECT DISTINCT category_id FROM monthly_budgets WHERE category_id IS NOT NULL AND planned_amount > 0)
+                    THEN 1 ELSE 0 END
+                WHERE budget_bucket IN ('flex', 'fixed')
+                """
+            )
+            conn.execute(
+                """
+                UPDATE category_groups
+                SET include_in_budget = CASE
+                    WHEN id IN (SELECT DISTINCT group_id FROM monthly_budgets WHERE group_id IS NOT NULL AND planned_amount > 0)
+                      OR id IN (SELECT DISTINCT group_id FROM categories WHERE include_in_budget = 1 AND group_id IS NOT NULL)
+                    THEN 1 ELSE 0 END
+                WHERE section = 'expense'
+                """
+            )
+        else:
+            conn.execute(
+                "UPDATE category_groups SET include_in_budget = ? WHERE section = 'expense'",
+                (vis,),
+            )
+            conn.execute(
+                "UPDATE categories SET include_in_budget = ? WHERE budget_bucket IN ('flex', 'fixed')",
+                (vis,),
+            )
+    return {"updated": True, "include_in_budget": vis}
+
+
 @app.post("/api/category-groups")
 def api_create_category_group(payload: CategoryGroupCreatePayload):
     with get_db() as conn:
         try:
+            in_budget = int(payload.include_in_budget) if payload.section == "expense" else 0
             cur = conn.execute(
                 """
-                INSERT INTO category_groups (name, icon, section, budget_mode, budget_bucket, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO category_groups (name, icon, section, budget_mode, budget_bucket, include_in_budget, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.name.strip(),
@@ -999,6 +1070,7 @@ def api_create_category_group(payload: CategoryGroupCreatePayload):
                     payload.section,
                     payload.budget_mode,
                     payload.budget_bucket,
+                    in_budget,
                     payload.sort_order,
                 ),
             )
@@ -1016,17 +1088,25 @@ def api_update_category_group(group_id: int, payload: CategoryGroupUpdatePayload
 
         new_name = payload.name.strip() if payload.name else existing["name"]
         new_icon = payload.icon if payload.icon is not None else existing["icon"]
+        new_section = payload.section or existing["section"]
         new_mode = payload.budget_mode or existing["budget_mode"]
         new_bucket = payload.budget_bucket or existing["budget_bucket"]
+        new_in_budget = (
+            int(payload.include_in_budget)
+            if payload.include_in_budget is not None
+            else int(existing["include_in_budget"] if existing["include_in_budget"] is not None else 1)
+        )
+        if new_section != "expense":
+            new_in_budget = 0
         new_sort = payload.sort_order if payload.sort_order is not None else existing["sort_order"]
 
         conn.execute(
             """
             UPDATE category_groups
-            SET name = ?, icon = ?, budget_mode = ?, budget_bucket = ?, sort_order = ?
+            SET name = ?, icon = ?, section = ?, budget_mode = ?, budget_bucket = ?, include_in_budget = ?, sort_order = ?
             WHERE id = ?
             """,
-            (new_name, new_icon, new_mode, new_bucket, new_sort, group_id),
+            (new_name, new_icon, new_section, new_mode, new_bucket, new_in_budget, new_sort, group_id),
         )
         if new_name != existing["name"]:
             conn.execute("UPDATE categories SET group_name = ? WHERE group_id = ?", (new_name, group_id))
@@ -1036,6 +1116,9 @@ def api_update_category_group(group_id: int, payload: CategoryGroupUpdatePayload
 @app.delete("/api/category-groups/{group_id}")
 def api_delete_category_group(group_id: int):
     with get_db() as conn:
+        conn.execute("UPDATE transactions SET category_id = NULL WHERE category_id IN (SELECT id FROM categories WHERE group_id = ?)", (group_id,))
+        conn.execute("UPDATE bills SET category_id = NULL WHERE category_id IN (SELECT id FROM categories WHERE group_id = ?)", (group_id,))
+        conn.execute("UPDATE rules SET set_category_id = NULL WHERE set_category_id IN (SELECT id FROM categories WHERE group_id = ?)", (group_id,))
         conn.execute("DELETE FROM category_groups WHERE id = ?", (group_id,))
     return {"deleted": True}
 
@@ -1047,12 +1130,21 @@ def api_create_category(payload: CategoryCreatePayload):
         if not grp:
             raise HTTPException(status_code=404, detail="Category group not found")
         try:
+            in_budget = int(payload.include_in_budget) if payload.budget_bucket in ("flex", "fixed") else 0
             cur = conn.execute(
                 """
-                INSERT INTO categories (group_id, group_name, name, icon, budget_bucket, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO categories (group_id, group_name, name, icon, budget_bucket, include_in_budget, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (payload.group_id, grp["name"], payload.name.strip(), payload.icon, payload.budget_bucket, payload.sort_order),
+                (
+                    payload.group_id,
+                    grp["name"],
+                    payload.name.strip(),
+                    payload.icon,
+                    payload.budget_bucket,
+                    in_budget,
+                    payload.sort_order,
+                ),
             )
             return {"id": cur.lastrowid}
         except sqlite3.IntegrityError as exc:
@@ -1072,22 +1164,35 @@ def api_update_category(category_id: int, payload: CategoryUpdatePayload):
         new_name = payload.name.strip() if payload.name else existing["name"]
         new_icon = payload.icon if payload.icon is not None else existing["icon"]
         new_bucket = payload.budget_bucket or existing["budget_bucket"]
+        new_in_budget = (
+            int(payload.include_in_budget)
+            if payload.include_in_budget is not None
+            else int(existing["include_in_budget"] if existing["include_in_budget"] is not None else 1)
+        )
+        if new_bucket not in ("flex", "fixed"):
+            new_in_budget = 0
         new_sort = payload.sort_order if payload.sort_order is not None else existing["sort_order"]
 
         conn.execute(
             """
             UPDATE categories
-            SET group_id = ?, group_name = ?, name = ?, icon = ?, budget_bucket = ?, sort_order = ?
+            SET group_id = ?, group_name = ?, name = ?, icon = ?, budget_bucket = ?, include_in_budget = ?, sort_order = ?
             WHERE id = ?
             """,
-            (gid, gname, new_name, new_icon, new_bucket, new_sort, category_id),
+            (gid, gname, new_name, new_icon, new_bucket, new_in_budget, new_sort, category_id),
         )
+        # If enabling a category in the Spending Plan, ensure its parent group is also visible in the Spending Plan!
+        if new_in_budget == 1 and gid is not None:
+            conn.execute("UPDATE category_groups SET include_in_budget = 1 WHERE id = ? AND section = 'expense'", (gid,))
         return {"updated": True}
 
 
 @app.delete("/api/categories/{category_id}")
 def api_delete_category(category_id: int):
     with get_db() as conn:
+        conn.execute("UPDATE transactions SET category_id = NULL WHERE category_id = ?", (category_id,))
+        conn.execute("UPDATE bills SET category_id = NULL WHERE category_id = ?", (category_id,))
+        conn.execute("UPDATE rules SET set_category_id = NULL WHERE set_category_id = ?", (category_id,))
         conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
     return {"deleted": True}
 
@@ -2008,8 +2113,23 @@ def api_reports(
 
 
 # ---------------------------------------------------------------------------
-# CSV Import & Full Portable Export
+# CSV Import & Full Portable Export (Monarch, Simplifi, & Sol Native + ZIPs)
 # ---------------------------------------------------------------------------
+def _parse_optional_account_id(raw_val: Optional[str]) -> Optional[int]:
+    val = (raw_val or "").strip()
+    if not val or val in ("auto", "none", "null"):
+        return None
+    return int(val)
+
+
+def _parse_form_bool(raw_val: Any, default: bool = False) -> bool:
+    if isinstance(raw_val, bool):
+        return raw_val
+    if raw_val is None:
+        return default
+    return str(raw_val).strip().lower() in ("1", "true", "yes", "on")
+
+
 @app.get("/api/csv/presets")
 def api_csv_presets():
     return {"presets": CSV_PRESETS}
@@ -2018,27 +2138,45 @@ def api_csv_presets():
 @app.post("/api/csv/preview")
 async def api_csv_preview(
     file: UploadFile = File(...),
-    account_id: int = Form(...),
+    account_id: str = Form(""),
     preset: str = Form("auto"),
     date_col: str = Form(""),
     merchant_col: str = Form(""),
+    original_statement_col: str = Form(""),
     amount_col: str = Form(""),
     debit_col: str = Form(""),
     credit_col: str = Form(""),
+    type_col: str = Form(""),
+    account_col: str = Form(""),
     category_col: str = Form(""),
     notes_col: str = Form(""),
+    tags_col: str = Form(""),
+    reviewed_col: str = Form(""),
+    pending_col: str = Form(""),
+    external_id_col: str = Form(""),
     sign_convention: str = Form(""),
+    auto_create_categories: str = Form("true"),
+    clear_existing_categories: str = Form("false"),
+    skip_dedup: str = Form("false"),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
+    resolved_acct_id = _parse_optional_account_id(account_id)
     custom = {
         "date_col": date_col,
         "merchant_col": merchant_col,
+        "original_statement_col": original_statement_col,
         "amount_col": amount_col,
         "debit_col": debit_col,
         "credit_col": credit_col,
+        "type_col": type_col,
+        "account_col": account_col,
         "category_col": category_col,
         "notes_col": notes_col,
+        "tags_col": tags_col,
+        "reviewed_col": reviewed_col,
+        "pending_col": pending_col,
+        "external_id_col": external_id_col,
         "sign_convention": sign_convention,
     }
     with get_db() as conn:
@@ -2046,13 +2184,16 @@ async def api_csv_preview(
             summary, staged, warnings = parse_and_stage_csv(
                 conn,
                 csv_text=csv_text,
-                account_id=account_id,
+                account_id=resolved_acct_id,
                 preset=preset,
                 custom_mapping=custom,
+                auto_create_categories=_parse_form_bool(auto_create_categories, True),
+                clear_existing_categories=_parse_form_bool(clear_existing_categories, False),
+                skip_dedup=_parse_form_bool(skip_dedup, False),
             )
             return {
                 "summary": summary,
-                "sample_rows": staged[:60],
+                "sample_rows": staged[:80],
                 "warnings": warnings[:25],
             }
         except ValueError as exc:
@@ -2062,27 +2203,46 @@ async def api_csv_preview(
 @app.post("/api/csv/commit")
 async def api_csv_commit(
     file: UploadFile = File(...),
-    account_id: int = Form(...),
+    account_id: str = Form(""),
     preset: str = Form("auto"),
     date_col: str = Form(""),
     merchant_col: str = Form(""),
+    original_statement_col: str = Form(""),
     amount_col: str = Form(""),
     debit_col: str = Form(""),
     credit_col: str = Form(""),
+    type_col: str = Form(""),
+    account_col: str = Form(""),
     category_col: str = Form(""),
     notes_col: str = Form(""),
+    tags_col: str = Form(""),
+    reviewed_col: str = Form(""),
+    pending_col: str = Form(""),
+    external_id_col: str = Form(""),
     sign_convention: str = Form(""),
+    auto_create_categories: str = Form("true"),
+    clear_existing_categories: str = Form("false"),
+    include_new_categories_in_budget: str = Form("false"),
+    skip_dedup: str = Form("false"),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
+    resolved_acct_id = _parse_optional_account_id(account_id)
     custom = {
         "date_col": date_col,
         "merchant_col": merchant_col,
+        "original_statement_col": original_statement_col,
         "amount_col": amount_col,
         "debit_col": debit_col,
         "credit_col": credit_col,
+        "type_col": type_col,
+        "account_col": account_col,
         "category_col": category_col,
         "notes_col": notes_col,
+        "tags_col": tags_col,
+        "reviewed_col": reviewed_col,
+        "pending_col": pending_col,
+        "external_id_col": external_id_col,
         "sign_convention": sign_convention,
     }
     with get_db() as conn:
@@ -2090,9 +2250,13 @@ async def api_csv_commit(
             return commit_csv_import(
                 conn,
                 csv_text=csv_text,
-                account_id=account_id,
+                account_id=resolved_acct_id,
                 preset=preset,
                 custom_mapping=custom,
+                auto_create_categories=_parse_form_bool(auto_create_categories, True),
+                clear_existing_categories=_parse_form_bool(clear_existing_categories, False),
+                include_new_categories_in_budget=_parse_form_bool(include_new_categories_in_budget, False),
+                skip_dedup=_parse_form_bool(skip_dedup, False),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2101,21 +2265,98 @@ async def api_csv_commit(
 @app.post("/api/csv/balances")
 async def api_csv_balances(
     file: UploadFile = File(...),
-    account_id: Optional[int] = Form(default=None),
+    account_id: str = Form(""),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
+    resolved_acct_id = _parse_optional_account_id(account_id)
     with get_db() as conn:
         try:
-            return import_balances_csv(conn, csv_text=csv_text, default_account_id=account_id)
+            return import_balances_csv(conn, csv_text=csv_text, default_account_id=resolved_acct_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/export/transactions.csv")
-def api_export_transactions_csv():
+@app.get("/api/export/monarch.zip")
+def api_export_monarch_zip():
     with get_db() as conn:
-        csv_data = export_transactions_csv(conn)
+        zip_bytes = build_export_bundle_zip(conn, fmt="monarch")
+    filename = f"sol-monarch-export-{date.today().isoformat()}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/simplifi.zip")
+def api_export_simplifi_zip():
+    with get_db() as conn:
+        zip_bytes = build_export_bundle_zip(conn, fmt="simplifi")
+    filename = f"sol-simplifi-export-{date.today().isoformat()}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/sol.zip")
+def api_export_sol_zip():
+    with get_db() as conn:
+        zip_bytes = build_export_bundle_zip(conn, fmt="sol")
+    filename = f"sol-full-export-{date.today().isoformat()}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/monarch.csv")
+def api_export_monarch_csv(account_id: Optional[int] = Query(default=None)):
+    with get_db() as conn:
+        csv_data = export_monarch_csv(conn, account_id=account_id)
+    filename = f"monarch-transactions-{date.today().isoformat()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/monarch-balances.csv")
+def api_export_monarch_balances_csv(account_id: Optional[int] = Query(default=None)):
+    with get_db() as conn:
+        csv_data = export_monarch_balances_csv(conn, account_id=account_id)
+    filename = f"monarch-balances-{date.today().isoformat()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/simplifi.csv")
+def api_export_simplifi_csv(
+    account_id: Optional[int] = Query(default=None),
+    mode: str = Query(default="full"),
+):
+    with get_db() as conn:
+        csv_data = export_simplifi_csv(conn, account_id=account_id, mode=mode)
+    suffix = "template" if mode == "template" else "full"
+    filename = f"simplifi-transactions-{suffix}-{date.today().isoformat()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/transactions.csv")
+def api_export_transactions_csv(account_id: Optional[int] = Query(default=None)):
+    with get_db() as conn:
+        csv_data = export_transactions_csv(conn, account_id=account_id)
     filename = f"sol-transactions-{date.today().isoformat()}.csv"
     return PlainTextResponse(
         content=csv_data,
@@ -2125,9 +2366,9 @@ def api_export_transactions_csv():
 
 
 @app.get("/api/export/balances.csv")
-def api_export_balances_csv():
+def api_export_balances_csv(account_id: Optional[int] = Query(default=None)):
     with get_db() as conn:
-        csv_data = export_balances_csv(conn)
+        csv_data = export_balances_csv(conn, account_id=account_id)
     filename = f"sol-balances-{date.today().isoformat()}.csv"
     return PlainTextResponse(
         content=csv_data,

@@ -230,8 +230,12 @@ export default function App() {
         <div className="sidebar-footer">
           <div>SQLite WAL · Zero Lock-In</div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <a href="./api/export/transactions.csv" download style={{ color: 'var(--accent-sol)', textDecoration: 'none', fontWeight: 700 }}>
-              Export CSV
+            <a href="./api/export/monarch.zip" download style={{ color: 'var(--accent-sol)', textDecoration: 'none', fontWeight: 700 }}>
+              Monarch
+            </a>
+            <span>·</span>
+            <a href="./api/export/simplifi.zip" download style={{ color: 'var(--accent-sol)', textDecoration: 'none', fontWeight: 700 }}>
+              Simplifi
             </a>
             <span>·</span>
             <a href="./api/export/sqlite" download style={{ color: 'var(--ink-secondary)', textDecoration: 'none', fontWeight: 600 }}>
@@ -374,6 +378,8 @@ export default function App() {
 
           {activeTab === 'settings' && (
             <SettingsView
+              key={`settings-${navCounter}`}
+              initialSubTab={txFilter.subTab || 'categories'}
               accounts={accounts}
               categoriesTree={categoriesTree}
               bills={billsList}

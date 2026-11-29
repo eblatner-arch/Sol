@@ -29,6 +29,7 @@ export default function BudgetView({
   const [addingSubToGroup, setAddingSubToGroup] = useState(null);
   const [newSubName, setNewSubName] = useState('');
   const [editingCat, setEditingCat] = useState(null);
+  const [otherExpanded, setOtherExpanded] = useState(false);
 
   if (!budget) return null;
 
@@ -36,6 +37,10 @@ export default function BudgetView({
   const bills = budget.bills_section?.items || [];
   const adhocBills = budget.bills_section?.adhoc_bill_transactions || [];
   const expenseGroups = budget.expense_groups || [];
+  const otherSpend = {
+    total_spent: budget.other_unplanned_spending?.total_spent || 0,
+    categories: budget.other_unplanned_spending?.categories || [],
+  };
   const pacePct = getMonthPacePercent(month);
 
   const allExpenseCats = (categoriesTree?.groups || [])
@@ -159,6 +164,31 @@ export default function BudgetView({
       await api.deleteBill(bill.id);
       setEditingBill(null);
       notify(`Removed "${bill.name}"`);
+      await onRefresh();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function setGroupPlanVisibility(groupId, groupName, visible) {
+    try {
+      await api.updateCategoryGroup(groupId, { include_in_budget: visible ? 1 : 0 });
+      notify(visible ? `"${groupName}" added to Spending Plan` : `"${groupName}" hidden from Spending Plan (still in reports)`);
+      setEditingCat(null);
+      await onRefresh();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function setCategoryPlanVisibility(cat, visible) {
+    try {
+      if (visible && cat.group_id) {
+        await api.updateCategoryGroup(cat.group_id, { include_in_budget: 1 });
+      }
+      await api.updateCategory(cat.id, { include_in_budget: visible ? 1 : 0 });
+      notify(visible ? `"${cat.name}" added to Spending Plan` : `"${cat.name}" hidden from Spending Plan (still in reports)`);
+      setEditingCat(null);
       await onRefresh();
     } catch (err) {
       notify(err.message);
@@ -554,20 +584,48 @@ export default function BudgetView({
         <div>
           <h2 style={{ fontSize: 16, fontWeight: 800 }}>Category &amp; Group Budgets (Non-Bill Spending)</h2>
           <p style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-            Toggle <strong>Group</strong> vs <strong>Subcats</strong> · Click ✎ on any group or subcategory to rename, change icon, or move
+            Toggle <strong>Group</strong> vs <strong>Subcats</strong> · Click ✎ to rename, move, or hide a category from the plan
           </p>
         </div>
-        <form onSubmit={handleCreateGroup} style={{ display: 'flex', gap: 6 }}>
-          <input
-            className="input"
-            style={{ padding: '6px 10px', fontSize: 12.5, width: 175 }}
-            placeholder="New category group…"
-            value={newGroupName}
-            onChange={(e) => setNewGroupName(e.target.value)}
-          />
-          <button type="submit" className="btn btn-sm">+ Add Group</button>
-        </form>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <form onSubmit={handleCreateGroup} style={{ display: 'flex', gap: 6 }}>
+            <input
+              className="input"
+              style={{ padding: '6px 10px', fontSize: 12.5, width: 160 }}
+              placeholder="New group…"
+              value={newGroupName}
+              onChange={(e) => setNewGroupName(e.target.value)}
+            />
+            <button type="submit" className="btn btn-sm">+ Add</button>
+          </form>
+          <button
+            type="button"
+            className="btn btn-subtle btn-sm"
+            onClick={() => onNavigate('settings', { subTab: 'categories' })}
+          >
+            🗂️ Manage Categories
+          </button>
+        </div>
       </div>
+
+      {expenseGroups.length === 0 && (
+        <section className="panel" style={{ padding: 24, textAlign: 'center' }}>
+          <div style={{ fontSize: 30 }}>🗂️</div>
+          <h3 style={{ fontSize: 16, fontWeight: 800, marginTop: 6 }}>No categories in your Spending Plan yet</h3>
+          <p style={{ fontSize: 13, color: 'var(--ink-secondary)', maxWidth: 460, margin: '6px auto 14px' }}>
+            Import a Monarch, Simplifi, or bank CSV to pull in your categories, then choose which ones belong in the
+            plan. Everything else still shows up in transactions and reports.
+          </p>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigate('settings', { subTab: 'categories' })}>
+              Choose Plan Categories
+            </button>
+            <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('checkin')}>
+              Import CSV
+            </button>
+          </div>
+        </section>
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {expenseGroups.map((group, gIdx) => {
@@ -797,6 +855,71 @@ export default function BudgetView({
         })}
       </div>
 
+      {otherSpend.total_spent > 0 && (
+        <section className="budget-group-block">
+          <button
+            type="button"
+            onClick={() => setOtherExpanded((v) => !v)}
+            style={{
+              all: 'unset',
+              cursor: 'pointer',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              width: '100%',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <span className="squircle-icon" style={{ background: 'var(--surface-sunken, #f1f3f5)' }}>📦</span>
+              <div>
+                <h3 style={{ fontSize: 16, fontWeight: 800 }}>Other Spending (Not in Plan)</h3>
+                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                  {otherSpend.categories.length} hidden {otherSpend.categories.length === 1 ? 'category' : 'categories'} with
+                  spending this month
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="num" style={{ fontSize: 16, fontWeight: 800 }}>{formatMoney(otherSpend.total_spent)}</span>
+              <span style={{ color: 'var(--ink-muted)' }}>{otherExpanded ? '▾' : '▸'}</span>
+            </div>
+          </button>
+
+          {otherExpanded && (
+            <div className="budget-sub-list">
+              {otherSpend.categories.map((oc) => (
+                <div
+                  key={`other-${oc.id}`}
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 13 }}
+                >
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <span>{getCategoryIcon(oc.name, oc.group_name, oc.icon)}</span>
+                    <span
+                      style={{ cursor: 'pointer', fontWeight: 600 }}
+                      onClick={() => onNavigate('transactions', { category_id: oc.id })}
+                    >
+                      {oc.name}
+                    </span>
+                    <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{oc.group_name}</span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <span className="num" style={{ fontWeight: 600 }}>{formatMoney(oc.actual_spent)}</span>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      style={{ padding: '2px 8px', fontSize: 11.5 }}
+                      onClick={() => setCategoryPlanVisibility(oc, true)}
+                    >
+                      + Add to Plan
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Edit Recurring Bill Modal */}
       {editingBill && (
         <div className="modal-backdrop" onClick={() => setEditingBill(null)}>
@@ -928,9 +1051,23 @@ export default function BudgetView({
                 )}
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>
-                <button type="button" className="btn btn-danger btn-sm" onClick={handleDeleteCategoryItem}>
-                  Delete
-                </button>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-danger btn-sm" onClick={handleDeleteCategoryItem}>
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    title="Keep it for transactions & reports, but remove it from the Spending Plan"
+                    onClick={() =>
+                      editingCat.kind === 'group'
+                        ? setGroupPlanVisibility(editingCat.id, editingCat.name, false)
+                        : setCategoryPlanVisibility(editingCat, false)
+                    }
+                  >
+                    Hide from Plan
+                  </button>
+                </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="button" className="btn btn-subtle" onClick={() => setEditingCat(null)}>Cancel</button>
                   <button type="submit" className="btn btn-primary">Save</button>

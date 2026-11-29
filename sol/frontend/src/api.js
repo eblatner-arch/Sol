@@ -32,6 +32,12 @@ export const api = {
     request('/budget/target', { method: 'PUT', body: JSON.stringify(payload) }),
 
   getCategories: () => request('/categories'),
+  deleteAllCategories: () =>
+    request('/categories/delete-all', { method: 'POST' }),
+  seedDefaultCategories: (includeInBudget = 1) =>
+    request(`/categories/seed-defaults?include_in_budget=${includeInBudget}`, { method: 'POST' }),
+  bulkCategoryBudgetVisibility: (payload) =>
+    request('/categories/bulk-budget-visibility', { method: 'POST', body: JSON.stringify(payload) }),
   createCategoryGroup: (payload) =>
     request('/category-groups', { method: 'POST', body: JSON.stringify(payload) }),
   updateCategoryGroup: (id, payload) =>

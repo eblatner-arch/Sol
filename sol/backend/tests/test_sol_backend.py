@@ -13,8 +13,15 @@ from sol.backend.budget_service import (
 )
 from sol.backend.config import Settings
 from sol.backend.crypto import decrypt_secret, encrypt_secret
-from sol.backend.csv_service import commit_csv_import
-from sol.backend.db import get_db, init_db
+from sol.backend.csv_service import (
+    build_export_bundle_zip,
+    commit_csv_import,
+    export_monarch_balances_csv,
+    export_monarch_csv,
+    export_simplifi_csv,
+    import_balances_csv,
+)
+from sol.backend.db import delete_all_categories, get_db, init_db, seed_default_categories
 from sol.backend.providers.plaid_provider import (
     PlaidBillingGuardrailError,
     PlaidProvider,
@@ -46,6 +53,10 @@ def test_netflix_bill_excluded_from_budget_below_but_included_in_reports(temp_db
       'Entertainment' category budget below, YET IS included in Reports under 'Entertainment'!
     """
     with get_db(temp_db) as conn:
+        # Fresh DB starts with 0 categories until seeded or imported from CSV
+        assert conn.execute("SELECT COUNT(*) AS c FROM categories").fetchone()["c"] == 0
+        seed_default_categories(conn, include_in_budget=1)
+
         cur = conn.execute(
             "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('Checking', 'checking', 'transactions', 'daily')"
         )
@@ -183,6 +194,7 @@ def test_csv_import_deduplication_and_amex_sign_flip(temp_db: str):
 
 def test_rules_priority_and_net_worth_forward_fill(temp_db: str):
     with get_db(temp_db) as conn:
+        seed_default_categories(conn, include_in_budget=1)
         c1 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking', 'checking')")
         checking_id = int(c1.lastrowid)
         c2 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('401k', 'investment')")
@@ -429,6 +441,7 @@ def test_smart_enrichment_transfers_hide_flags_and_splits(temp_db: str):
     from sol.backend.transfer_service import auto_link_transfers, unlink_transfer_pair
 
     with get_db(temp_db) as conn:
+        seed_default_categories(conn, include_in_budget=1)
         c1 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Joint Checking', 'checking')")
         chk_id = int(c1.lastrowid)
         c2 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Sapphire Card', 'credit')")
@@ -514,3 +527,149 @@ def test_smart_enrichment_transfers_hide_flags_and_splits(temp_db: str):
         r_view2 = get_reports_view(conn, start_month="2026-11", end_month="2026-11")
         food_r2 = next(g for g in r_view2["category_groups"] if g["group_name"] == "Food")
         assert food_r2["total_spent"] == 6.75
+
+
+def test_monarch_and_simplifi_csv_import_export_bundles_and_category_plan_visibility(temp_db: str):
+    """
+    Verifies:
+    1. Fresh DB starts with 0 categories; CSV import pulls categories straight from Monarch CSV.
+    2. Both Transaction CSV and Balance CSV importers skip rows whose Account does not exist in Sol.
+    3. Monarch 14-column CSV preserves Merchant, Original Statement, Category (including slashes like
+       'Property Tax/Sewer'), Tags, Notes, Pending, Reviewed, and Transfer classification.
+    4. Categories with include_in_budget=0 stay out of Spending Plan bars while rolling non-bill
+       spend into other_unplanned_spending AND appearing in Reports.
+    5. Monarch & Simplifi ZIP bundles contain 1 combined CSV for everything + 1 CSV per account!
+    """
+    import csv
+    import io
+    import zipfile
+
+    with get_db(temp_db) as conn:
+        # Only create 'BOA Checking' and 'Joint Savings' — leave 'Closed Old Card' uncreated!
+        c1 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('BOA Checking', 'checking')")
+        boa_id = int(c1.lastrowid)
+        c2 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Joint Savings', 'savings')")
+        sav_id = int(c2.lastrowid)
+
+        monarch_tx_csv = "\n".join(
+            [
+                "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id",
+                "2026-11-28,Bank Of America,Transfer,BOA Checking,TRANSFER FROM ACCT #1385 ON 11/28 VIA WEB,,4108.28,,Shared,Reviewed,2026-11-29T03:11:55Z,Eric,true,m_tx_1",
+                "2026-11-27,T-mobile,Fixed Phone,BOA Checking,CHECKCARD 1126 TMOBILE*AUTO PAY,,-200.00,,Shared,Reviewed,2026-11-28T23:37:06Z,Eric,false,m_tx_2",
+                "2026-11-20,County Tax Collector,Property Tax/Sewer,BOA Checking,COUNTY PROP TAX SEWER,,-1000.00,TaxTag,Shared,Reviewed,2026-11-21T00:00:00Z,Eric,false,m_tx_3",
+                "2026-11-16,United Airlines Paycheck,Paychecks,BOA Checking,United Airlines Des:dir Dep Id:399176,Salary,7759.28,Account Transfer Tool,Shared,Reviewed,2026-11-17T00:00:00Z,Eric,false,m_tx_4",
+                "2026-11-15,Mystery Charge,Shopping,Closed Old Card,MYSTERY CHARGE,,-49.99,,Shared,Reviewed,2026-11-16T00:00:00Z,Eric,false,m_tx_skip",
+                "2026-11-14,HYSA Interest,Other Income,Joint Savings,INTEREST PAID,,42.15,,Shared,Reviewed,2026-11-15T00:00:00Z,Eric,false,m_tx_5",
+            ]
+        )
+
+        res = commit_csv_import(
+            conn,
+            csv_text=monarch_tx_csv,
+            account_id=None,  # Match by CSV Account column & skip missing accounts!
+            preset="auto",
+            auto_create_categories=True,
+            include_new_categories_in_budget=False,
+        )
+        assert res["inserted"] == 5
+        assert res["skipped_missing_account_count"] == 1
+        assert res["skipped_accounts"] == [{"name": "Closed Old Card", "rows": 1}]
+        assert res["categories_created"] == 5
+
+        # Verify 'Property Tax/Sewer' stayed intact and 'Transfer' marked is_transfer=1
+        cat_names = {r["name"]: r["budget_bucket"] for r in conn.execute("SELECT name, budget_bucket FROM categories").fetchall()}
+        assert "Property Tax/Sewer" in cat_names
+        assert cat_names["Fixed Phone"] == "fixed"
+        assert cat_names["Paychecks"] == "income"
+        assert cat_names["Transfer"] == "transfer"
+
+        pay_tx = conn.execute("SELECT * FROM transactions WHERE external_tx_id LIKE '%m_tx_4'").fetchone()
+        assert pay_tx["merchant_clean"] == "United Airlines Paycheck"
+        assert pay_tx["merchant_raw"] == "United Airlines Des:dir Dep Id:399176"
+        assert pay_tx["tags"] == "Account Transfer Tool"
+        assert pay_tx["notes"] == "Salary"
+        assert pay_tx["is_reviewed"] == 1
+        assert pay_tx["is_pending"] == 0
+
+        xfer_tx = conn.execute("SELECT * FROM transactions WHERE external_tx_id LIKE '%m_tx_1'").fetchone()
+        assert xfer_tx["is_transfer"] == 1
+        assert xfer_tx["is_pending"] == 1
+
+        # Verify Spending Plan visibility: newly imported categories had include_in_budget=0,
+        # so expense_groups is empty while $1,200 (-200 Fixed Phone + -1000 Property Tax/Sewer)
+        # shows up cleanly in other_unplanned_spending AND in Reports!
+        b_view = get_monthly_budget_view(conn, "2026-11")
+        assert b_view["expense_groups"] == []
+        assert b_view["other_unplanned_spending"]["total_spent"] == 1200.00
+
+        # Toggle ONLY 'Fixed Phone' into the Spending Plan -> now Fixed Phone appears in Spending Plan!
+        phone_cat = conn.execute("SELECT id, group_id FROM categories WHERE name = 'Fixed Phone'").fetchone()
+        conn.execute("UPDATE category_groups SET include_in_budget = 1 WHERE id = ?", (phone_cat["group_id"],))
+        conn.execute("UPDATE categories SET include_in_budget = 1 WHERE id = ?", (phone_cat["id"],))
+        b_view2 = get_monthly_budget_view(conn, "2026-11")
+        assert len(b_view2["expense_groups"]) == 1
+        assert b_view2["expense_groups"][0]["actual_spent"] == 200.00
+        assert b_view2["other_unplanned_spending"]["total_spent"] == 1000.00
+
+        # Reports still includes ALL $1,200.00 across both categories!
+        rep = get_reports_view(conn, start_month="2026-11", end_month="2026-11")
+        assert rep["summary"]["total_spending"] == 1200.00
+
+        # Test Monarch Balance CSV import (Date,Balance,Account) skipping non-existent accounts!
+        monarch_bal_csv = "\n".join(
+            [
+                "Date,Balance,Account",
+                "2023-11-30,0.00,Marie Chase United Card",
+                "2023-11-30,-9925.69,Smartly",
+                "2023-11-30,12471.53,BOA Checking",
+                "2023-11-30,1539.75,Joint Savings",
+                "2023-12-01,1550.00,Joint Savings",
+            ]
+        )
+        bal_res = import_balances_csv(conn, csv_text=monarch_bal_csv, default_account_id=None)
+        assert bal_res["upserted"] == 3
+        assert bal_res["skipped_missing_account_count"] == 2
+        assert {s["name"] for s in bal_res["skipped_accounts"]} == {"Marie Chase United Card", "Smartly"}
+
+        # Test Monarch & Simplifi Single-CSV and Multi-CSV ZIP Exports!
+        m_csv = export_monarch_csv(conn)
+        m_rows = list(csv.DictReader(io.StringIO(m_csv)))
+        assert list(m_rows[0].keys()) == ["Date", "Merchant", "Category", "Account", "Original Statement", "Notes", "Amount", "Tags"]
+        assert len(m_rows) == 5
+
+        mb_csv = export_monarch_balances_csv(conn)
+        mb_rows = list(csv.DictReader(io.StringIO(mb_csv)))
+        assert list(mb_rows[0].keys()) == ["Date", "Balance", "Account"]
+        assert len(mb_rows) == 3
+
+        s_tmpl = export_simplifi_csv(conn, account_id=boa_id, mode="template")
+        st_rows = list(csv.DictReader(io.StringIO(s_tmpl)))
+        assert list(st_rows[0].keys()) == ["Date", "Payee", "Amount", "Tags"]
+        assert st_rows[0]["Date"] == "11/28/2026"
+        assert len(st_rows) == 4
+
+        # Verify Monarch ZIP contains All_Accounts + per-account CSVs for both transactions & balances
+        m_zip_bytes = build_export_bundle_zip(conn, fmt="monarch")
+        with zipfile.ZipFile(io.BytesIO(m_zip_bytes), "r") as zf:
+            names = set(zf.namelist())
+            assert "All_Accounts_Transactions.csv" in names
+            assert "All_Accounts_Balances.csv" in names
+            assert "Accounts/BOA_Checking_Transactions.csv" in names
+            assert "Accounts/Joint_Savings_Transactions.csv" in names
+            assert "Balances/BOA_Checking_Balances.csv" in names
+            assert "Balances/Joint_Savings_Balances.csv" in names
+
+        # Verify Simplifi ZIP contains All_Accounts + per-account Full & Import Template CSVs
+        s_zip_bytes = build_export_bundle_zip(conn, fmt="simplifi")
+        with zipfile.ZipFile(io.BytesIO(s_zip_bytes), "r") as zf:
+            snames = set(zf.namelist())
+            assert "All_Accounts_Simplifi_Full.csv" in snames
+            assert "Accounts_Import_Template/BOA_Checking_Simplifi_Import.csv" in snames
+            assert "Accounts_Import_Template/Joint_Savings_Simplifi_Import.csv" in snames
+
+        # Verify Delete All Categories leaves transactions intact while clearing all categories
+        del_res = delete_all_categories(conn)
+        assert del_res["deleted_categories"] == 5
+        assert conn.execute("SELECT COUNT(*) AS c FROM categories").fetchone()["c"] == 0
+        assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 5
+

@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
 import { openPlaidLinkModal } from '../plaidLink';
 
 export default function SettingsView({
   accounts = [],
   categoriesTree,
   bills = [],
+  initialSubTab = 'categories',
   onDataChanged,
   notify,
 }) {
-  const [subTab, setSubTab] = useState('plaid'); // 'plaid' | 'rules' | 'merchants' | 'backups'
+  const [subTab, setSubTab] = useState(initialSubTab || 'categories'); // 'categories' | 'plaid' | 'rules' | 'merchants' | 'backups'
   const [instInfo, setInstInfo] = useState(null);
   const [rules, setRules] = useState([]);
   const [merchants, setMerchants] = useState([]);
@@ -347,11 +349,14 @@ export default function SettingsView({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       {/* Settings Sub-Navigation */}
       <div className="segmented" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
+        <button type="button" className={subTab === 'categories' ? 'active' : ''} onClick={() => setSubTab('categories')}>
+          🗂️ Categories ({(categoriesTree?.categories || []).length})
+        </button>
         <button type="button" className={subTab === 'plaid' ? 'active' : ''} onClick={() => setSubTab('plaid')}>
-          🏦 Plaid &amp; Accounts
+          🏦 Plaid &amp; Accounts ({accounts.length})
         </button>
         <button type="button" className={subTab === 'rules' ? 'active' : ''} onClick={() => setSubTab('rules')}>
-          ⚡ Rules &amp; Auto-Categorize ({rules.length})
+          ⚡ Rules ({rules.length})
         </button>
         <button type="button" className={subTab === 'merchants' ? 'active' : ''} onClick={() => setSubTab('merchants')}>
           🏷️ Merchants ({merchants.length})
@@ -360,6 +365,15 @@ export default function SettingsView({
           💾 Exports &amp; Backups
         </button>
       </div>
+
+      {/* SUBTAB 0: DEDICATED CATEGORIES & SPENDING PLAN VISIBILITY PAGE */}
+      {subTab === 'categories' && (
+        <CategoriesManagerPanel
+          categoriesTree={categoriesTree}
+          onDataChanged={onDataChanged}
+          notify={notify}
+        />
+      )}
 
       {/* SUBTAB 1: PLAID SYNC HUB & ACCOUNTS */}
       {subTab === 'plaid' && (
@@ -1058,35 +1072,78 @@ export default function SettingsView({
         </section>
       )}
 
-      {/* SUBTAB 4: ZERO LOCK-IN EXPORTS & BACKUPS */}
+      {/* SUBTAB 4: ZERO LOCK-IN EXPORTS & BACKUPS (MONARCH, SIMPLIFI & SOL) */}
       {subTab === 'backups' && (
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Portable CSV Exports &amp; SQLite Backup</h2>
-              <p className="panel-subtitle">
-                Your entire household ledger lives in <span className="mono">/data/budget.db</span> (automatically included in Home Assistant OS backups).
-              </p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Monarch Money Export (1 Combined CSV + Every Account CSV)</h2>
+                <p className="panel-subtitle">
+                  Formatted to Monarch&rsquo;s exact schema: <span className="mono">Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags</span> (<span className="mono">YYYY-MM-DD</span>) plus <span className="mono">Date,Balance,Account</span> balance history.
+                </p>
+              </div>
             </div>
-          </div>
-          <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              <a className="btn" href="./api/export/transactions.csv" download>
-                ↓ Export Transactions (.csv)
+            <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <a className="btn btn-primary" href="./api/export/monarch.zip" download style={{ textDecoration: 'none' }}>
+                ⬇ Monarch Full Bundle (.zip — All + Per-Account CSVs)
               </a>
-              <a className="btn" href="./api/export/balances.csv" download>
-                ↓ Export Balance History (.csv)
+              <a className="btn btn-subtle" href="./api/export/monarch.csv" download style={{ textDecoration: 'none' }}>
+                ↓ Combined Transactions (.csv)
               </a>
-              <a className="btn btn-primary" href="./api/export/sqlite" download>
-                ↓ Download Full SQLite Backup (.db)
+              <a className="btn btn-subtle" href="./api/export/monarch-balances.csv" download style={{ textDecoration: 'none' }}>
+                ↓ Combined Balances (.csv)
               </a>
             </div>
+          </section>
 
-            <button type="button" className="btn btn-danger btn-sm" onClick={handleResetAll}>
-              Reset All Ledger Data…
-            </button>
-          </div>
-        </section>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Quicken Simplifi Export (1 Combined CSV + Every Account CSV)</h2>
+                <p className="panel-subtitle">
+                  Includes both Simplifi&rsquo;s strict per-account Manual Import Template (<span className="mono">Date,Payee,Amount,Tags</span> in <span className="mono">M/D/YYYY</span>) and Simplifi&rsquo;s Full Export (<span className="mono">Date,Account,Status,Payee,Category,Tags,Notes,Amount</span>).
+                </p>
+              </div>
+            </div>
+            <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <a className="btn btn-primary" href="./api/export/simplifi.zip" download style={{ textDecoration: 'none' }}>
+                ⬇ Quicken Simplifi Bundle (.zip — All + Per-Account CSVs)
+              </a>
+              <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=full" download style={{ textDecoration: 'none' }}>
+                ↓ Combined Simplifi Full (.csv)
+              </a>
+              <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=template" download style={{ textDecoration: 'none' }}>
+                ↓ Combined Import Template (.csv)
+              </a>
+            </div>
+          </section>
+
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Sol Native Archive &amp; SQLite Database Backup</h2>
+                <p className="panel-subtitle">
+                  Your live database lives at <span className="mono">/data/budget.db</span> (automatically included in Home Assistant OS backups).
+                </p>
+              </div>
+            </div>
+            <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <a className="btn" href="./api/export/sol.zip" download style={{ textDecoration: 'none' }}>
+                  ⬇ Sol Full Bundle (.zip — All + Per-Account CSVs)
+                </a>
+                <a className="btn btn-primary" href="./api/export/sqlite" download style={{ textDecoration: 'none' }}>
+                  ⬇ Download SQLite Backup (.db)
+                </a>
+              </div>
+
+              <button type="button" className="btn btn-danger btn-sm" onClick={handleResetAll}>
+                Reset All Ledger Data…
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
       {renamingMerchant && (

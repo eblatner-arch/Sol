@@ -229,6 +229,11 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             cats_by_group.setdefault(int(cr["group_id"]), []).append(dict(cr))
 
     expense_groups: List[Dict[str, Any]] = []
+    other_unplanned_items: List[Dict[str, Any]] = []
+    other_unplanned_spent = 0.0
+    total_expense_categories_count = 0
+    excluded_expense_categories_count = 0
+
     fixed_categories_planned = 0.0
     fixed_categories_spent = 0.0
     flex_categories_planned = 0.0
@@ -238,6 +243,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         g = dict(gr)
         gid = int(g["id"])
         mode = g["budget_mode"]
+        group_in_budget = bool(int(g.get("include_in_budget") if g.get("include_in_budget") is not None else 1))
         group_bucket = g["budget_bucket"] if g["budget_bucket"] in ("fixed", "flex") else "flex"
         subcats_raw = cats_by_group.get(gid, [])
 
@@ -246,11 +252,33 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         subcat_planned_sum = 0.0
 
         for sc in subcats_raw:
+            if sc.get("budget_bucket") in ("income", "transfer", "ignored"):
+                continue
+            total_expense_categories_count += 1
             cid = int(sc["id"])
+            sc_in_budget = group_in_budget and bool(
+                int(sc.get("include_in_budget") if sc.get("include_in_budget") is not None else 1)
+            )
             sc_bucket = sc["budget_bucket"] if sc["budget_bucket"] in ("fixed", "flex") else group_bucket
             sc_spent = round(max(0.0, non_bill_spent_by_cat.get(cid, 0.0)), 2)
-            sc_planned = round(targets.get(("category", cid, 0, 0, ""), 0.0), 2)
 
+            if not sc_in_budget:
+                excluded_expense_categories_count += 1
+                if sc_spent > 0:
+                    other_unplanned_spent += sc_spent
+                    other_unplanned_items.append(
+                        {
+                            "id": cid,
+                            "group_id": gid,
+                            "group_name": g["name"],
+                            "name": sc["name"],
+                            "icon": sc.get("icon"),
+                            "actual_spent": sc_spent,
+                        }
+                    )
+                continue
+
+            sc_planned = round(targets.get(("category", cid, 0, 0, ""), 0.0), 2)
             group_spent += sc_spent
             subcat_planned_sum += sc_planned
 
@@ -269,11 +297,16 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
                     "name": sc["name"],
                     "icon": sc.get("icon"),
                     "budget_bucket": sc_bucket,
+                    "include_in_budget": 1,
                     "planned_amount": sc_planned,
                     "actual_spent": sc_spent,
                     "remaining": round(sc_planned - sc_spent, 2),
                 }
             )
+
+        # Skip groups that are excluded from Spending Plan (or have all subcategories excluded in subcategory mode)
+        if not group_in_budget or (len(subcats_raw) > 0 and len(subcategories_out) == 0):
+            continue
 
         group_spent = round(group_spent, 2)
         if mode == "group":
@@ -294,12 +327,16 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
                 "icon": g.get("icon"),
                 "budget_mode": mode,
                 "budget_bucket": group_bucket,
+                "include_in_budget": 1,
                 "planned_amount": group_planned,
                 "actual_spent": group_spent,
                 "remaining": round(group_planned - group_spent, 2),
                 "subcategories": subcategories_out,
             }
         )
+
+    other_unplanned_spent = round(other_unplanned_spent, 2)
+    other_unplanned_items.sort(key=lambda x: -x["actual_spent"])
 
     fixed_categories_planned = round(fixed_categories_planned, 2)
     fixed_categories_spent = round(fixed_categories_spent, 2)
@@ -315,7 +352,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
 
     total_category_planned = round(fixed_categories_planned + flex_pool_planned, 2)
     total_category_spent = round(fixed_categories_spent + flex_categories_spent, 2)
-    total_all_spent = round(actual_bills_paid + total_category_spent, 2)
+    total_all_spent = round(actual_bills_paid + total_category_spent + other_unplanned_spent, 2)
     left_to_budget = round(available_after_bills - total_category_planned, 2)
     net_cash_flow_actual = round(actual_income - total_all_spent, 2)
 
@@ -335,6 +372,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "flex_pool_planned": flex_pool_planned,
             "flex_categories_planned": flex_categories_planned,
             "flex_categories_spent": flex_categories_spent,
+            "other_unplanned_spent": other_unplanned_spent,
             "uncategorized_spent": uncategorized_non_bill_spent,
             "uncategorized_count": uncategorized_count,
             "total_category_planned": total_category_planned,
@@ -342,6 +380,8 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "total_all_spent": total_all_spent,
             "left_to_budget": left_to_budget,
             "net_cash_flow_actual": net_cash_flow_actual,
+            "total_expense_categories_count": total_expense_categories_count,
+            "excluded_expense_categories_count": excluded_expense_categories_count,
         },
         "bills_section": {
             "items": bills_checklist,
@@ -349,6 +389,10 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "adhoc_bills_paid": adhoc_bills_paid,
         },
         "expense_groups": expense_groups,
+        "other_unplanned_spending": {
+            "total_spent": other_unplanned_spent,
+            "categories": other_unplanned_items,
+        },
     }
 
 
