@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.0
+- **Topbar Notification Bell for Plaid, RapidAPI (Zillow) & Google Drive Errors:** Added a compact notification bell icon in the header that turns **red with a live alert count badge** whenever:
+  - Any **Plaid** bank needs 2FA / re-authentication (`ITEM_LOGIN_REQUIRED`) or hits a sync error,
+  - Any **RapidAPI / Zillow** property fails to refresh (or has a missing RapidAPI key), or
+  - **Google Drive** daily backup hits an auth/upload error or becomes overdue (>36 hours).
+- Tapping the bell opens a swipe-to-dismiss **Notifications** sheet listing every active issue with a 1-tap jump straight to the right Settings section (`Accounts & Sync` or `Exports & Backups`) and a Dismiss option for clearable Zillow/Drive alerts.
+
 ## 1.9.0
 - **Reorder Accounts & Change Account Type:** Every account card in **Settings → Accounts & Sync** now includes **↑ / ↓** reorder buttons (`POST /api/accounts/reorder`, persisted via `accounts.sort_order` across Dashboard, Check-In, and Settings), an **Account Type** selector (`Checking`, `Savings`, `Credit Card`, `Investment`, `Loan / Mortgage`, `Real Estate / Asset`), and an editable **Where Held (Bank / Provider)** field for non-Plaid accounts.
 - **Family Financial Guide & Continuity Packet (Auto-Backed Up Daily to Google Drive):** Every daily Google Drive snapshot now includes 3 plain-English continuity files right at the top of the folder:

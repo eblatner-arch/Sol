@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -54,6 +55,7 @@ from .dedup_service import (
 from .demo_seed import seed_sample_household
 from .gdrive_service import (
     build_full_backup_archive,
+    clear_last_error as gdrive_clear_last_error,
     disconnect as gdrive_disconnect,
     get_status as gdrive_get_status,
     list_drive_backups,
@@ -114,7 +116,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.9.0",
+    version="1.10.0",
     lifespan=lifespan,
 )
 
@@ -500,15 +502,179 @@ TX_JOINED_SELECT = """
 """
 
 
+def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """
+    Aggregates active errors/warnings across Plaid (2FA / re-auth / sync errors),
+    RapidAPI / Zillow property sync, and Google Drive daily backups for the topbar bell.
+    """
+    settings = get_settings()
+    alerts: List[Dict[str, Any]] = []
+
+    # 1. Plaid institution alerts (reauth / 2FA needed or sync errors)
+    inst_rows = conn.execute(
+        """
+        SELECT id, name, status, last_error, last_synced_at
+        FROM institutions
+        WHERE provider = 'plaid' AND status != 'ok'
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    for inst in inst_rows:
+        st = (inst["status"] or "error").lower()
+        is_reauth = st == "needs_reauth"
+        alerts.append(
+            {
+                "id": f"plaid-inst-{inst['id']}",
+                "source": "plaid",
+                "source_label": "Plaid",
+                "severity": "error",
+                "title": (
+                    f"{inst['name']} needs re-authentication (2FA)"
+                    if is_reauth
+                    else f"{inst['name']} sync error"
+                ),
+                "detail": inst["last_error"] or (
+                    "Reconnect via Plaid Update Mode (uses 0 Trial slots)."
+                    if is_reauth
+                    else f"Status: {inst['status']}"
+                ),
+                "action_label": "Fix in Accounts & Sync",
+                "action_tab": "settings",
+                "action_subtab": "plaid",
+                "dismissible": False,
+                "institution_id": int(inst["id"]),
+            }
+        )
+
+    # 2. RapidAPI / Zillow property alerts
+    zillow_rows = conn.execute(
+        """
+        SELECT id, name, zillow_zpid, property_meta
+        FROM accounts
+        WHERE zillow_zpid IS NOT NULL AND TRIM(zillow_zpid) != ''
+        ORDER BY sort_order ASC, id ASC
+        """
+    ).fetchall()
+    if zillow_rows and not settings.rapidapi_key.strip():
+        alerts.append(
+            {
+                "id": "zillow-missing-key",
+                "source": "zillow",
+                "source_label": "RapidAPI · Zillow",
+                "severity": "error",
+                "title": "RapidAPI key not configured for Zillow",
+                "detail": f"{len(zillow_rows)} Zillow property account(s) linked, but no RapidAPI key is saved yet.",
+                "action_label": "Add API Key",
+                "action_tab": "settings",
+                "action_subtab": "plaid",
+                "dismissible": False,
+            }
+        )
+    for zrow in zillow_rows:
+        meta = parse_property_meta(zrow["property_meta"])
+        zerr = (meta.get("last_zestimate_error") or "").strip()
+        if zerr:
+            alerts.append(
+                {
+                    "id": f"zillow-acct-{zrow['id']}",
+                    "source": "zillow",
+                    "source_label": "RapidAPI · Zillow",
+                    "severity": "error",
+                    "title": f"Zillow refresh failed — {zrow['name']}",
+                    "detail": zerr,
+                    "action_label": "Open Zillow Properties",
+                    "action_tab": "settings",
+                    "action_subtab": "plaid",
+                    "dismissible": True,
+                    "account_id": int(zrow["id"]),
+                }
+            )
+
+    # 3. Google Drive backup alerts
+    gd = gdrive_get_status(settings)
+    gd_err = (gd.get("last_error") or "").strip()
+    if gd_err:
+        alerts.append(
+            {
+                "id": "gdrive-error",
+                "source": "gdrive",
+                "source_label": "Google Drive",
+                "severity": "error",
+                "title": "Google Drive backup error",
+                "detail": gd_err,
+                "action_label": "Open Google Drive Backups",
+                "action_tab": "settings",
+                "action_subtab": "backups",
+                "dismissible": True,
+            }
+        )
+    elif gd.get("connected") and gd.get("enabled") and gd.get("last_backup"):
+        age_hours = (time.time() - float(gd["last_backup"])) / 3600.0
+        if age_hours > 36.0:
+            alerts.append(
+                {
+                    "id": "gdrive-stale",
+                    "source": "gdrive",
+                    "source_label": "Google Drive",
+                    "severity": "warning",
+                    "title": "Google Drive daily backup overdue",
+                    "detail": f"Last successful backup was {int(age_hours)} hours ago. Tap Back Up Now to verify.",
+                    "action_label": "Open Google Drive Backups",
+                    "action_tab": "settings",
+                    "action_subtab": "backups",
+                    "dismissible": False,
+                }
+            )
+
+    return {
+        "count": len(alerts),
+        "has_errors": len(alerts) > 0,
+        "alerts": alerts,
+    }
+
+
+class ClearAlertPayload(BaseModel):
+    source: str  # 'zillow' | 'gdrive'
+    account_id: Optional[int] = None
+
+
 # ---------------------------------------------------------------------------
-# System, Health & Demo Routes
+# System, Health, Alerts & Demo Routes
 # ---------------------------------------------------------------------------
+@app.get("/api/alerts")
+def api_get_alerts():
+    with get_db() as conn:
+        return _collect_system_alerts(conn)
+
+
+@app.post("/api/alerts/clear")
+def api_clear_alert(payload: ClearAlertPayload):
+    src = (payload.source or "").strip().lower()
+    if src == "gdrive":
+        gdrive_clear_last_error()
+    elif src == "zillow" and payload.account_id is not None:
+        with get_db() as conn:
+            row = conn.execute("SELECT property_meta FROM accounts WHERE id = ?", (int(payload.account_id),)).fetchone()
+            if row:
+                meta = parse_property_meta(row["property_meta"])
+                meta["last_zestimate_error"] = None
+                conn.execute(
+                    "UPDATE accounts SET property_meta = ? WHERE id = ?",
+                    (json.dumps(meta), int(payload.account_id)),
+                )
+    else:
+        raise HTTPException(status_code=400, detail="Only dismissible Zillow or Google Drive alerts can be cleared.")
+    with get_db() as conn:
+        return _collect_system_alerts(conn)
+
+
 @app.get("/api/health")
 def api_health():
     settings = get_settings()
     plaid = PlaidProvider(settings)
     with get_db() as conn:
         sync_health = _get_sync_health(conn)
+        alerts = _collect_system_alerts(conn)
         trial_slots = get_plaid_trial_slot_status(conn)
         tx_count = conn.execute(
             "SELECT COUNT(*) AS cnt FROM transactions WHERE COALESCE(is_split_parent, 0) = 0"
@@ -527,6 +693,7 @@ def api_health():
         "sync_enabled": settings.sync_enabled,
         "plaid_trial_slots": trial_slots,
         "sync_health": sync_health,
+        "alerts": alerts,
         "counts": {
             "accounts": acct_count,
             "transactions": tx_count,
@@ -565,6 +732,7 @@ def api_reset_data():
 def api_dashboard(month: Optional[str] = Query(default=None)):
     with get_db() as conn:
         sync_health = _get_sync_health(conn)
+        alerts = _collect_system_alerts(conn)
         budget = get_monthly_budget_view(conn, month=month)
         net_worth = get_net_worth_history(conn)
         accounts = _list_accounts_with_latest_balance(conn)
@@ -602,6 +770,7 @@ def api_dashboard(month: Optional[str] = Query(default=None)):
     return {
         "month": budget["month"],
         "sync_health": sync_health,
+        "alerts": alerts,
         "budget": budget,
         "net_worth": net_worth,
         "accounts": accounts,

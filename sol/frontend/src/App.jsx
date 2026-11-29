@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatMonthLabel, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
+import SheetModal from './components/SheetModal';
 import { useLeftDrawerSwipe } from './hooks/useLeftDrawerSwipe';
 import BudgetView from './views/BudgetView';
 import CheckInImportView from './views/CheckInImportView';
@@ -124,6 +125,8 @@ export default function App() {
   const [billsList, setBillsList] = useState([]);
   const [seeding, setSeeding] = useState(false);
   const [toastMsg, setToastMsg] = useState(null);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [alertsOverride, setAlertsOverride] = useState(null);
 
   const notify = useCallback((msg) => {
     setToastMsg(msg);
@@ -145,6 +148,7 @@ export default function App() {
         setDashboard(dashRes);
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
+        setAlertsOverride(null);
       })
       .catch((err) => notify(err.message));
   }, [month, notify]);
@@ -256,6 +260,34 @@ export default function App() {
       notify(err.message);
     } finally {
       setSeeding(false);
+    }
+  }
+
+  const alertsPayload = alertsOverride || dashboard?.alerts || { count: 0, has_errors: false, alerts: [] };
+  const alertsList = alertsPayload.alerts || [];
+  const alertsCount = alertsList.length;
+
+  async function handleOpenAlerts() {
+    setAlertsOpen(true);
+    try {
+      const fresh = await api.getAlerts();
+      setAlertsOverride(fresh);
+    } catch {
+      // keep existing alerts
+    }
+  }
+
+  async function handleClearAlert(alert) {
+    try {
+      const fresh = await api.clearAlert({
+        source: alert.source,
+        account_id: alert.account_id ?? undefined,
+      });
+      setAlertsOverride(fresh);
+      notify('Alert dismissed');
+      await loadCoreData(month);
+    } catch (err) {
+      notify(err.message);
     }
   }
 
@@ -435,6 +467,22 @@ export default function App() {
 
             <button
               type="button"
+              className={`notif-bell-btn ${alertsCount > 0 ? 'has-alerts' : ''}`}
+              onClick={handleOpenAlerts}
+              title={alertsCount > 0 ? `${alertsCount} alert(s) need attention` : 'Notifications — All clear'}
+              aria-label={alertsCount > 0 ? `${alertsCount} notifications` : 'Notifications'}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                <path d="M13.73 21a2 2 0 01-3.46 0" />
+              </svg>
+              {alertsCount > 0 && (
+                <span className="notif-bell-badge">{alertsCount > 9 ? '9+' : alertsCount}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
               className="theme-icon-btn"
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
@@ -553,6 +601,99 @@ export default function App() {
           </ErrorBoundary>
         </main>
       </div>
+
+      {alertsOpen && (
+        <SheetModal
+          title={alertsCount > 0 ? `Notifications (${alertsCount})` : 'Notifications'}
+          maxWidth={480}
+          onClose={() => setAlertsOpen(false)}
+        >
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {alertsCount === 0 ? (
+              <div
+                style={{
+                  padding: '20px 14px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-hairline)',
+                  textAlign: 'center',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <span style={{ fontSize: 22, color: 'var(--accent-positive)' }}>✓</span>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>All systems healthy</div>
+                <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
+                  Plaid bank connections, RapidAPI (Zillow), and Google Drive backups have no active errors.
+                </div>
+              </div>
+            ) : (
+              alertsList.map((alert) => (
+                <div
+                  key={alert.id}
+                  style={{
+                    padding: 13,
+                    borderRadius: 'var(--radius-sm)',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--accent-danger-soft)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <span
+                      className="pill"
+                      style={{
+                        background: 'var(--accent-danger)',
+                        color: '#ffffff',
+                        fontSize: 11,
+                        fontWeight: 700,
+                      }}
+                    >
+                      {alert.source_label || alert.source}
+                    </span>
+                    {alert.dismissible && (
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm"
+                        style={{ padding: '2px 8px', fontSize: 11.5 }}
+                        onClick={() => handleClearAlert(alert)}
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ fontWeight: 750, fontSize: 14, color: 'var(--ink-primary)' }}>
+                    {alert.title}
+                  </div>
+                  {alert.detail && (
+                    <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', lineHeight: 1.45, wordBreak: 'break-word' }}>
+                      {alert.detail}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setAlertsOpen(false);
+                        handleNavigate(alert.action_tab || 'settings', {
+                          subTab: alert.action_subtab || 'plaid',
+                        });
+                      }}
+                    >
+                      {alert.action_label || 'Open Settings'} →
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </SheetModal>
+      )}
 
       {toastMsg && (
         <div className="toast" role="status" aria-live="polite">

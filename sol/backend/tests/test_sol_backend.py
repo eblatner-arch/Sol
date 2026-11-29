@@ -1503,6 +1503,77 @@ def test_account_reorder_type_change_and_family_continuity_exports(tmp_path, mon
         assert "Quicken Simplifi" in html_body
 
 
+def test_notification_bell_alerts_plaid_zillow_and_gdrive(tmp_path, monkeypatch):
+    """
+    Verifies GET /api/alerts, GET /api/dashboard (alerts field), and POST /api/alerts/clear
+    surface Plaid 2FA/reauth errors, RapidAPI/Zillow errors, and Google Drive errors cleanly.
+    """
+    from fastapi.testclient import TestClient
+
+    from sol.backend import gdrive_service, zillow_service
+    from sol.backend.config import get_settings
+    from sol.backend.db import get_db
+    from sol.backend.main import app
+
+    db_file = tmp_path / "alerts_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    with TestClient(app) as client:
+        # Clean start -> 0 alerts
+        res0 = client.get("/api/alerts").json()
+        assert res0["count"] == 0
+        assert res0["has_errors"] is False
+
+        # 1. Trigger a Plaid 2FA/reauth error
+        with get_db(str(db_file)) as conn:
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, name, status, last_error)
+                VALUES ('plaid', 'item_reauth_1', 'Chase', 'needs_reauth', 'ITEM_LOGIN_REQUIRED: 2FA expired')
+                """
+            )
+
+        # 2. Trigger a RapidAPI/Zillow error (add property with API key configured, force failed refresh)
+        assert client.put("/api/zillow/settings", json={"rapidapi_key": "bad-key"}).status_code == 200
+
+        def fail_zillow_http(method, url, headers=None, timeout=25):
+            raise zillow_service.ZillowApiError("RapidAPI authorization error (HTTP 403): Not subscribed")
+
+        monkeypatch.setattr(zillow_service, "_default_http", fail_zillow_http)
+        z_resp = client.post(
+            "/api/zillow/properties",
+            json={"zillow_zpid": "39075378", "name": "My Home", "fetch_now": True},
+        )
+        assert z_resp.status_code == 200
+        z_acct_id = z_resp.json()["id"]
+        assert z_resp.json()["sync_error"] is not None
+
+        # 3. Trigger a Google Drive error
+        settings = get_settings(str(db_file))
+        gdrive_service._update_state(settings, last_error="Google sign-in expired or was revoked.")
+
+        # Verify all 3 show up on GET /api/alerts and GET /api/dashboard
+        res = client.get("/api/alerts").json()
+        assert res["count"] == 3
+        assert res["has_errors"] is True
+        sources = {a["source"] for a in res["alerts"]}
+        assert sources == {"plaid", "zillow", "gdrive"}
+
+        dash_alerts = client.get("/api/dashboard").json()["alerts"]
+        assert dash_alerts["count"] == 3
+
+        # Clear Google Drive and Zillow alerts cleanly; Plaid stays until re-authenticated
+        clr1 = client.post("/api/alerts/clear", json={"source": "gdrive"}).json()
+        assert clr1["count"] == 2
+        clr2 = client.post("/api/alerts/clear", json={"source": "zillow", "account_id": z_acct_id}).json()
+        assert clr2["count"] == 1
+        assert clr2["alerts"][0]["source"] == "plaid"
+
+
+
 
 
 

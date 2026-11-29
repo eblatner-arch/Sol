@@ -509,6 +509,11 @@ def disconnect(settings: Optional[Settings] = None) -> None:
     )
 
 
+def clear_last_error(settings: Optional[Settings] = None) -> None:
+    s = settings or get_settings()
+    _update_state(s, last_error=None)
+
+
 def get_access_token(settings: Optional[Settings] = None, http_fn: Optional[HttpFn] = None) -> str:
     s = settings or get_settings()
     st = _load_state(s)

@@ -23,6 +23,9 @@ async function request(path, options = {}) {
 
 export const api = {
   getHealth: () => request('/health'),
+  getAlerts: () => request('/alerts'),
+  clearAlert: (payload) =>
+    request('/alerts/clear', { method: 'POST', body: JSON.stringify(payload) }),
   seedDemo: () => request('/demo/seed', { method: 'POST' }),
   resetData: () => request('/demo/reset', { method: 'POST' }),
 

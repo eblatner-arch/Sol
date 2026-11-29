@@ -371,6 +371,56 @@ textarea {
   color: var(--ink-primary);
 }
 
+.notif-bell-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.notif-bell-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.notif-bell-btn.has-alerts {
+  background: var(--accent-danger-soft);
+  border-color: var(--accent-danger);
+  color: var(--accent-danger);
+}
+
+.notif-bell-btn.has-alerts:hover {
+  background: var(--accent-danger-soft);
+  color: var(--accent-danger);
+}
+
+.notif-bell-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-danger);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 17px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--bg-paper);
+  font-variant-numeric: tabular-nums;
+}
+
 .content-container {
   width: 100%;
   max-width: 1160px;
