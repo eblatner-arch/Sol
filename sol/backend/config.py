@@ -58,6 +58,8 @@ class Settings:
     drive_folder: str = "Sol Budget (Home Assistant)"
     drive_backup_enabled: bool = True
     drive_retention_days: int = 7
+    drive_emergency_enabled: bool = True
+    drive_emergency_folder: str = "Finances — In Case of Emergency"
     rapidapi_key: str = ""
     rapidapi_zillow_host: str = "zillow-scraper-api2.p.rapidapi.com"
 
@@ -173,6 +175,19 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
     except (TypeError, ValueError):
         drive_retention_days = 7
 
+    drive_emergency_raw = os.environ.get("DRIVE_EMERGENCY_ENABLED") or db_cfg.get("drive_emergency_enabled")
+    if drive_emergency_raw is not None:
+        drive_emergency_enabled = str(drive_emergency_raw).lower() in ("1", "true", "yes", "on")
+    else:
+        drive_emergency_enabled = bool(ha_opts.get("drive_emergency_enabled", True))
+
+    drive_emergency_folder = (
+        os.environ.get("DRIVE_EMERGENCY_FOLDER")
+        or db_cfg.get("drive_emergency_folder", "").strip()
+        or str(ha_opts.get("drive_emergency_folder", "Finances — In Case of Emergency")).strip()
+        or "Finances — In Case of Emergency"
+    )
+
     rapidapi_key = (
         os.environ.get("RAPIDAPI_KEY")
         or db_rapidapi_key
@@ -200,6 +215,8 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         drive_folder=drive_folder,
         drive_backup_enabled=drive_backup_enabled,
         drive_retention_days=max(1, min(90, drive_retention_days)),
+        drive_emergency_enabled=drive_emergency_enabled,
+        drive_emergency_folder=drive_emergency_folder,
         rapidapi_key=rapidapi_key,
         rapidapi_zillow_host=rapidapi_zillow_host,
     )

@@ -242,6 +242,7 @@ def export_recurring_csv(conn: sqlite3.Connection, ref_date: Optional[date] = No
 def build_family_financial_guide_html(
     conn: sqlite3.Connection,
     backup_date: Optional[str] = None,
+    use_latest_filenames: bool = False,
 ) -> str:
     """
     Generates a warm, print-ready, self-contained HTML continuity packet designed so a
@@ -251,6 +252,12 @@ def build_family_financial_guide_html(
     today_d = date.fromisoformat(backup_date) if backup_date else date.today()
     day_str = today_d.isoformat()
     generated_pretty = datetime.now().strftime("%B %d, %Y at %I:%M %p")
+
+    acct_csv_name = "Accounts-Directory-Latest.csv" if use_latest_filenames else f"Accounts-Directory-{day_str}.csv"
+    rec_csv_name = "Recurring-Bills-and-Subscriptions-Latest.csv" if use_latest_filenames else f"Recurring-Bills-and-Subscriptions-{day_str}.csv"
+    monarch_zip_name = "Monarch-Money-Export-Latest.zip" if use_latest_filenames else f"sol-monarch-{day_str}.zip"
+    simplifi_zip_name = "Quicken-Simplifi-Export-Latest.zip" if use_latest_filenames else f"sol-simplifi-{day_str}.zip"
+    sol_backup_name = "Sol-Full-Backup-Latest.backup" if use_latest_filenames else f"sol-{day_str}.backup"
 
     all_accounts = _load_accounts_directory(conn)
     active_accounts = [a for a in all_accounts if not a.get("is_hidden")]
@@ -596,7 +603,7 @@ def build_family_financial_guide_html(
     <section>
       <h2>1. All Accounts &amp; Where They Are Held ({len(active_accounts)} Active)</h2>
       <p class="muted">
-        Every bank, credit card, investment, loan, and property account in our household. A spreadsheet version is also saved alongside this file as <span class="mono">Accounts-Directory-{e(day_str)}.csv</span>.
+        Every bank, credit card, investment, loan, and property account in our household. A spreadsheet version is also saved alongside this file as <span class="mono">{e(acct_csv_name)}</span>.
       </p>
       {''.join(account_sections_html) if account_sections_html else '<p class="muted">No accounts recorded yet.</p>'}
       {hidden_note_html}
@@ -605,7 +612,7 @@ def build_family_financial_guide_html(
     <section>
       <h2>2. All Recurring Bills &amp; Subscriptions ({len(active_bills)} Active)</h2>
       <p class="muted">
-        Estimated total: <strong>{e(_fmt_money(monthly_recurring_total))}/month</strong> ({e(_fmt_money(annual_recurring_total))}/year). A spreadsheet copy is saved as <span class="mono">Recurring-Bills-and-Subscriptions-{e(day_str)}.csv</span>.
+        Estimated total: <strong>{e(_fmt_money(monthly_recurring_total))}/month</strong> ({e(_fmt_money(annual_recurring_total))}/year). A spreadsheet copy is saved as <span class="mono">{e(rec_csv_name)}</span>.
       </p>
       {manual_callout_html}
       {f'''
@@ -638,7 +645,7 @@ def build_family_financial_guide_html(
       <h3>Option A — Continue in Monarch Money (Easiest All-in-One)</h3>
       <ol class="steps">
         <li>Create an account at <strong>monarchmoney.com</strong> and link each bank/card listed in Section 1 above.</li>
-        <li>Open <span class="mono">sol-monarch-{e(day_str)}.zip</span> in this Google Drive folder.</li>
+        <li>Open <span class="mono">{e(monarch_zip_name)}</span> in this Google Drive folder.</li>
         <li>To import transaction history, upload <span class="mono">All_Accounts_Transactions.csv</span> (or upload individual files from the <span class="mono">Accounts/</span> folder into each matching account).</li>
         <li>To keep our historical Net Worth chart, upload <span class="mono">All_Accounts_Balances.csv</span> (or individual files from <span class="mono">Balances/</span>) under Monarch’s <em>Upload Balance History</em> option.</li>
         <li>Use Section 2 above to verify your recurring bills and autopay dates inside Monarch’s <em>Recurring</em> tab.</li>
@@ -647,14 +654,14 @@ def build_family_financial_guide_html(
       <h3>Option B — Continue in Quicken Simplifi</h3>
       <ol class="steps">
         <li>Create an account at <strong>simplifi.quicken.com</strong> and connect our banks from Section 1.</li>
-        <li>Open <span class="mono">sol-simplifi-{e(day_str)}.zip</span> in this Google Drive folder.</li>
+        <li>Open <span class="mono">{e(simplifi_zip_name)}</span> in this Google Drive folder.</li>
         <li>Inside <span class="mono">Accounts_Import_Template/</span>, there is a ready-to-import CSV for each account formatted to Simplifi’s exact <span class="mono">Date,Payee,Amount,Tags</span> template. Open each account in Simplifi → <em>Import Transactions</em> and select its matching file.</li>
         <li><span class="mono">All_Accounts_Simplifi_Full.csv</span> is also included for complete reference with categories and notes.</li>
       </ol>
 
       <h3>Option C — Keep Using Sol (Home Assistant)</h3>
       <ol class="steps">
-        <li>If you ever reinstall Sol on a new machine, open <strong>Sol → Settings → Exports &amp; Backups</strong>, tap <strong>Restore .backup / .db</strong>, and select <span class="mono">sol-{e(day_str)}.backup</span> from this folder. Everything (accounts, history, rules, recurring bills, and settings) comes back intact.</li>
+        <li>If you ever reinstall Sol on a new machine, open <strong>Sol → Settings → Exports &amp; Backups</strong>, tap <strong>Restore .backup / .db</strong>, and select <span class="mono">{e(sol_backup_name)}</span> from this folder. Everything (accounts, history, rules, recurring bills, and settings) comes back intact.</li>
       </ol>
     </section>
 

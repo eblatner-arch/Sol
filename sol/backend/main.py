@@ -116,7 +116,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.10.0",
+    version="1.11.0",
     lifespan=lifespan,
 )
 
@@ -3025,6 +3025,8 @@ class GoogleDriveSettingsPayload(BaseModel):
     drive_folder: Optional[str] = None
     drive_backup_enabled: Optional[bool] = None
     drive_retention_days: Optional[int] = Field(default=None, ge=1, le=90)
+    drive_emergency_enabled: Optional[bool] = None
+    drive_emergency_folder: Optional[str] = None
 
 
 class GoogleDriveRestorePayload(BaseModel):
@@ -3063,6 +3065,10 @@ def api_gdrive_save_settings(payload: GoogleDriveSettingsPayload):
             _upsert_setting("drive_backup_enabled", "true" if payload.drive_backup_enabled else "false")
         if payload.drive_retention_days is not None:
             _upsert_setting("drive_retention_days", str(max(1, min(90, int(payload.drive_retention_days)))))
+        if payload.drive_emergency_enabled is not None:
+            _upsert_setting("drive_emergency_enabled", "true" if payload.drive_emergency_enabled else "false")
+        if payload.drive_emergency_folder is not None and payload.drive_emergency_folder.strip():
+            _upsert_setting("drive_emergency_folder", payload.drive_emergency_folder.strip())
 
     return gdrive_get_status()
 

@@ -1240,11 +1240,38 @@ def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypa
         trashed_folders = {e["name"] for e in drive_entries.values() if e["trashed"]}
         assert trashed_folders == {"2026-11-21", "2026-11-22"}
 
+        # Verify Emergency Mirror folder received all 6 always-latest files too
+        em_id = last_res["emergency_folder_id"]
+        assert em_id is not None
+        em_names = {u["name"] for u in last_res["emergency_uploaded"]}
+        assert em_names == {
+            "00-START-HERE-Family-Financial-Guide.html",
+            "Accounts-Directory-Latest.csv",
+            "Recurring-Bills-and-Subscriptions-Latest.csv",
+            "Monarch-Money-Export-Latest.zip",
+            "Quicken-Simplifi-Export-Latest.zip",
+            "Sol-Full-Backup-Latest.backup",
+        }
+        # Verify the Emergency Family Guide references -Latest filenames
+        em_guide = next(
+            e for e in drive_entries.values()
+            if e["name"] == "00-START-HERE-Family-Financial-Guide.html" and em_id in e["parents"]
+        )
+        assert "Monarch-Money-Export-Latest.zip" in em_guide["content"].decode("utf-8")
+
+        # Simulate user dragging & renaming the Emergency folder into Important Documents/In Case of Emergency
+        drive_entries[em_id]["parents"] = ["user_existing_ice_folder"]
+        drive_entries[em_id]["name"] = "Household Finances"
+        next_res = gdrive_service.run_google_drive_backup(settings, backup_date="2026-11-30", http_fn=fake_http)
+        # Must update the EXACT same moved/renamed folder ID (zero duplicate folders!)
+        assert next_res["emergency_folder_id"] == em_id
+
         # 4. Wipe DB and restore directly from Google Drive's newest .backup snapshot
         assert client.post("/api/demo/reset").status_code == 200
         assert len(client.get("/api/transactions").json()["transactions"]) == 0
 
-        newest = listed["snapshots"][0]
+        listed_after = gdrive_service.list_drive_backups(settings, http_fn=fake_http)
+        newest = listed_after["snapshots"][0]
         restored = gdrive_service.restore_from_google_drive(
             settings,
             file_id=newest["backup_file_id"],

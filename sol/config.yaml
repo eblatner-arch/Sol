@@ -1,5 +1,5 @@
 name: "Sol Household Budget"
-version: "1.10.0"
+version: "1.11.0"
 slug: "sol"
 description: "Self-hosted household budget, CSV ledger, top bills & subscriptions, custom category groups, Plaid sync, Zillow property tracking, and Google Drive daily backups."
 url: "https://github.com/eblatner-arch/Sol"
@@ -27,6 +27,8 @@ options:
   drive_folder: "Sol Budget (Home Assistant)"
   drive_backup_enabled: true
   drive_retention_days: 7
+  drive_emergency_enabled: true
+  drive_emergency_folder: "Finances — In Case of Emergency"
   rapidapi_key: ""
   rapidapi_zillow_host: "zillow-scraper-api2.p.rapidapi.com"
 schema:
@@ -42,5 +44,7 @@ schema:
   drive_folder: "str?"
   drive_backup_enabled: "bool?"
   drive_retention_days: "int(1,90)?"
+  drive_emergency_enabled: "bool?"
+  drive_emergency_folder: "str?"
   rapidapi_key: "password?"
   rapidapi_zillow_host: "str?"

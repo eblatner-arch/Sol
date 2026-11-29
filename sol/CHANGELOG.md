@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.0
+- **Dual-Location Google Drive Emergency Mirror (`In Case of Emergency`):** Every daily Google Drive backup now automatically pushes to **both**:
+  1. Your 7-day rolling dated archive (`Sol Budget (Home Assistant)/YYYY-MM-DD/`), AND
+  2. A dedicated always-latest folder (`Finances — In Case of Emergency`) containing `00-START-HERE-Family-Financial-Guide.html`, `Accounts-Directory-Latest.csv`, `Recurring-Bills-and-Subscriptions-Latest.csv`, `Monarch-Money-Export-Latest.zip`, `Quicken-Simplifi-Export-Latest.zip`, and `Sol-Full-Backup-Latest.backup` (always overwritten cleanly in place).
+- **Drag-Once Support under Least-Privilege `drive.file`:** Sol tracks the Emergency folder by its permanent Google Drive folder ID — simply drag it once into your existing `Important Documents / In Case of Emergency` folder (and even rename it if you like), and Sol keeps updating it there automatically every single night with zero extra Google OAuth permissions.
+
 ## 1.10.0
 - **Topbar Notification Bell for Plaid, RapidAPI (Zillow) & Google Drive Errors:** Added a compact notification bell icon in the header that turns **red with a live alert count badge** whenever:
   - Any **Plaid** bank needs 2FA / re-authentication (`ITEM_LOGIN_REQUIRED`) or hits a sync error,

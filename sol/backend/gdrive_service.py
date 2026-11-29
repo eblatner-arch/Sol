@@ -504,6 +504,7 @@ def disconnect(settings: Optional[Settings] = None) -> None:
         access_token=None,
         access_exp=0,
         folder_id=None,
+        emergency_folder_id=None,
         email="",
         last_error=None,
     )
@@ -584,15 +585,19 @@ def _ensure_folder(
     name: str,
     parent_id: Optional[str] = None,
     cached_id: Optional[str] = None,
+    allow_moved_or_renamed: bool = False,
     http_fn: Optional[HttpFn] = None,
 ) -> str:
     if cached_id:
         try:
             _, body = _gd("GET", f"{DRIVE_API}/{cached_id}?fields=id,name,trashed,parents", token, http_fn=http_fn)
             meta = json.loads(body.decode("utf-8"))
-            parent_ok = (parent_id is None) or (parent_id in (meta.get("parents") or []))
-            if not meta.get("trashed") and meta.get("name") == name and parent_ok:
-                return str(meta["id"])
+            if not meta.get("trashed"):
+                if allow_moved_or_renamed:
+                    return str(meta["id"])
+                parent_ok = (parent_id is None) or (parent_id in (meta.get("parents") or []))
+                if meta.get("name") == name and parent_ok:
+                    return str(meta["id"])
         except DriveHttpError as exc:
             if exc.status != 404:
                 raise
@@ -623,10 +628,33 @@ def _ensure_root_folder(settings: Settings, token: str, http_fn: Optional[HttpFn
         name=folder_name,
         parent_id=None,
         cached_id=st.get("folder_id"),
+        allow_moved_or_renamed=True,
         http_fn=http_fn,
     )
     if fid != st.get("folder_id"):
         _update_state(settings, folder_id=fid)
+    return fid
+
+
+def _ensure_emergency_folder(settings: Settings, token: str, http_fn: Optional[HttpFn] = None) -> str:
+    """
+    Ensures the dedicated always-latest Emergency Mirror folder exists.
+    Tracks by permanent Google Drive folder ID (`allow_moved_or_renamed=True`), so once
+    you drag it into `Important Documents / In Case of Emergency` (and even rename it),
+    Sol continues updating the exact same folder in place every single night under `drive.file`.
+    """
+    st = _load_state(settings)
+    folder_name = settings.drive_emergency_folder.strip() or "Finances — In Case of Emergency"
+    fid = _ensure_folder(
+        token,
+        name=folder_name,
+        parent_id=None,
+        cached_id=st.get("emergency_folder_id"),
+        allow_moved_or_renamed=True,
+        http_fn=http_fn,
+    )
+    if fid != st.get("emergency_folder_id"):
+        _update_state(settings, emergency_folder_id=fid)
     return fid
 
 
@@ -706,17 +734,12 @@ def _prune_old_snapshots(
 def build_daily_backup_artifacts(
     settings: Optional[Settings] = None,
     backup_date: Optional[str] = None,
-) -> Tuple[str, List[Tuple[str, str, bytes]], Dict[str, Any]]:
+) -> Tuple[str, List[Tuple[str, str, bytes]], List[Tuple[str, str, bytes]], Dict[str, Any]]:
     """
-    Generates all 8 files for a daily snapshot:
-      1. `00-START-HERE-Family-Financial-Guide.html` — Human-readable spouse/family continuity guide
-      2. `Accounts-Directory-YYYY-MM-DD.csv` — Complete directory of all accounts & where they are held
-      3. `Recurring-Bills-and-Subscriptions-YYYY-MM-DD.csv` — All recurring bills, schedules & autopay status
-      4. `sol-YYYY-MM-DD.backup` — Full hot SQLite DB + `.secret_key` + `manifest.json`
-      5. `sol-monarch-YYYY-MM-DD.zip` — Monarch Money full bundle (combined + per-account tx & balances)
-      6. `sol-monarch-transactions-YYYY-MM-DD.csv` — Monarch Money combined transactions CSV
-      7. `sol-simplifi-YYYY-MM-DD.zip` — Quicken Simplifi full bundle (per-account import templates + full)
-      8. `sol-simplifi-transactions-YYYY-MM-DD.csv` — Quicken Simplifi combined transactions CSV
+    Generates:
+      - `artifacts` (8 dated files for `Sol Budget (Home Assistant)/YYYY-MM-DD/`), and
+      - `emergency_artifacts` (6 always-latest files updated in place inside the
+        Emergency Mirror folder so a spouse sees one clean, current set with no old folders).
     """
     s = settings or get_settings()
     day_str = backup_date or date.today().isoformat()
@@ -730,7 +753,8 @@ def build_daily_backup_artifacts(
 
     conn = connect_db(s.database_path)
     try:
-        family_guide_html = build_family_financial_guide_html(conn, backup_date=day_str).encode("utf-8")
+        family_guide_dated = build_family_financial_guide_html(conn, backup_date=day_str, use_latest_filenames=False).encode("utf-8")
+        family_guide_latest = build_family_financial_guide_html(conn, backup_date=day_str, use_latest_filenames=True).encode("utf-8")
         accounts_dir_csv = export_accounts_directory_csv(conn).encode("utf-8")
         recurring_csv = export_recurring_csv(conn, ref_date=ref_d).encode("utf-8")
         monarch_zip = build_export_bundle_zip(conn, fmt="monarch")
@@ -741,7 +765,7 @@ def build_daily_backup_artifacts(
         conn.close()
 
     artifacts: List[Tuple[str, str, bytes]] = [
-        ("00-START-HERE-Family-Financial-Guide.html", "text/html", family_guide_html),
+        ("00-START-HERE-Family-Financial-Guide.html", "text/html", family_guide_dated),
         (f"Accounts-Directory-{day_str}.csv", "text/csv", accounts_dir_csv),
         (f"Recurring-Bills-and-Subscriptions-{day_str}.csv", "text/csv", recurring_csv),
         (f"sol-{day_str}.backup", "application/octet-stream", backup_bytes),
@@ -750,7 +774,16 @@ def build_daily_backup_artifacts(
         (f"sol-simplifi-{day_str}.zip", "application/zip", simplifi_zip),
         (f"sol-simplifi-transactions-{day_str}.csv", "text/csv", simplifi_csv),
     ]
-    return day_str, artifacts, manifest
+
+    emergency_artifacts: List[Tuple[str, str, bytes]] = [
+        ("00-START-HERE-Family-Financial-Guide.html", "text/html", family_guide_latest),
+        ("Accounts-Directory-Latest.csv", "text/csv", accounts_dir_csv),
+        ("Recurring-Bills-and-Subscriptions-Latest.csv", "text/csv", recurring_csv),
+        ("Monarch-Money-Export-Latest.zip", "application/zip", monarch_zip),
+        ("Quicken-Simplifi-Export-Latest.zip", "application/zip", simplifi_zip),
+        ("Sol-Full-Backup-Latest.backup", "application/octet-stream", backup_bytes),
+    ]
+    return day_str, artifacts, emergency_artifacts, manifest
 
 
 def run_google_drive_backup(
@@ -759,16 +792,17 @@ def run_google_drive_backup(
     http_fn: Optional[HttpFn] = None,
 ) -> Dict[str, Any]:
     """
-    Runs a full Sol backup to Google Drive (`.backup` + Monarch CSV/ZIP + Simplifi CSV/ZIP)
-    inside `Sol Budget (Home Assistant)/YYYY-MM-DD/` and prunes snapshots older than
-    `drive_retention_days` (default 7).
+    Runs a full Sol backup to Google Drive:
+      1. Rolling 7-day dated snapshot inside `Sol Budget (Home Assistant)/YYYY-MM-DD/`
+      2. Always-latest Emergency Mirror copy (when `drive_emergency_enabled` is True)
+         inside your movable Emergency folder (drag once into `Important Documents/In Case of Emergency`).
     """
     s = settings or get_settings()
     if not _BACKUP_LOCK.acquire(blocking=False):
         raise RuntimeError("A Google Drive backup is already running.")
     try:
         token = get_access_token(s, http_fn=http_fn)
-        day_str, artifacts, manifest = build_daily_backup_artifacts(s, backup_date=backup_date)
+        day_str, artifacts, emergency_artifacts, manifest = build_daily_backup_artifacts(s, backup_date=backup_date)
         root_id = _ensure_root_folder(s, token, http_fn=http_fn)
         day_folder_id = _ensure_folder(token, name=day_str, parent_id=root_id, http_fn=http_fn)
 
@@ -779,15 +813,26 @@ def run_google_drive_backup(
 
         pruned = _prune_old_snapshots(token, root_id, s.drive_retention_days, http_fn=http_fn)
 
+        emergency_folder_id: Optional[str] = None
+        emergency_uploaded: List[Dict[str, Any]] = []
+        if s.drive_emergency_enabled:
+            emergency_folder_id = _ensure_emergency_folder(s, token, http_fn=http_fn)
+            for fname, mime, payload in emergency_artifacts:
+                fid = _upload_or_replace_file(token, emergency_folder_id, fname, mime, payload, http_fn=http_fn)
+                emergency_uploaded.append({"id": fid, "name": fname, "size_bytes": len(payload)})
+
         now_ts = time.time()
-        _update_state(
-            s,
-            folder_id=root_id,
-            last_backup=now_ts,
-            last_backup_date=day_str,
-            last_backup_files=[u["name"] for u in uploaded],
-            last_error=None,
-        )
+        state_updates: Dict[str, Any] = {
+            "folder_id": root_id,
+            "last_backup": now_ts,
+            "last_backup_date": day_str,
+            "last_backup_files": [u["name"] for u in uploaded],
+            "last_error": None,
+        }
+        if emergency_folder_id:
+            state_updates["emergency_folder_id"] = emergency_folder_id
+        _update_state(s, **state_updates)
+
         return {
             "status": "ok",
             "backup_date": day_str,
@@ -795,6 +840,9 @@ def run_google_drive_backup(
             "snapshot_folder_id": day_folder_id,
             "folder_url": f"https://drive.google.com/drive/folders/{root_id}",
             "uploaded": uploaded,
+            "emergency_folder_id": emergency_folder_id,
+            "emergency_folder_url": f"https://drive.google.com/drive/folders/{emergency_folder_id}" if emergency_folder_id else None,
+            "emergency_uploaded": emergency_uploaded,
             "pruned_dates": pruned,
             "retention_days": s.drive_retention_days,
             "counts": manifest.get("counts") or {},
@@ -917,6 +965,7 @@ def get_status(settings: Optional[Settings] = None) -> Dict[str, Any]:
             _PENDING_DEVICE["pending"] = None
 
     folder_id = st.get("folder_id")
+    emergency_folder_id = st.get("emergency_folder_id")
     return {
         "configured": is_configured(s),
         "connected": is_connected(s),
@@ -931,6 +980,10 @@ def get_status(settings: Optional[Settings] = None) -> Dict[str, Any]:
         "folder": s.drive_folder,
         "folder_id": folder_id,
         "folder_url": f"https://drive.google.com/drive/folders/{folder_id}" if folder_id else None,
+        "emergency_enabled": s.drive_emergency_enabled,
+        "emergency_folder": s.drive_emergency_folder,
+        "emergency_folder_id": emergency_folder_id,
+        "emergency_folder_url": f"https://drive.google.com/drive/folders/{emergency_folder_id}" if emergency_folder_id else None,
         "enabled": s.drive_backup_enabled,
         "retention_days": s.drive_retention_days,
         "sync_hour": s.sync_hour,
