@@ -4,6 +4,7 @@ import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
 import { useConfirm } from '../components/ConfirmDialog';
 import GoogleDriveBackupCard from '../components/GoogleDriveBackupCard';
 import SheetModal from '../components/SheetModal';
+import ZillowPropertiesCard from '../components/ZillowPropertiesCard';
 import { openPlaidLinkModal } from '../plaidLink';
 
 export default function SettingsView({
@@ -640,6 +641,15 @@ export default function SettingsView({
               )}
             </div>
           </section>
+
+          <ZillowPropertiesCard
+            accounts={accounts}
+            onDataChanged={async () => {
+              await loadSettingsData();
+              if (onDataChanged) await onDataChanged();
+            }}
+            notify={notify}
+          />
 
           {/* Accounts & Sync Settings */}
           <section className="panel">

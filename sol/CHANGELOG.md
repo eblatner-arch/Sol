@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0
+- **Zillow Property Tracking (`zillow-scraper-api2` via RapidAPI):** Add properties by ZPID or by pasting any Zillow URL right in **Settings → Accounts & Sync**. Tracks each property as an `asset` account (`balance_only`) so its live Zestimate automatically offsets your mortgage inside Net Worth — zero extra mortgage-linking required.
+- **1-Call/Month Automated Zestimate Refresh:** Respects per-property monthly refresh schedule (default 1st of month, or manual-only) inside the nightly scheduler so it stays well within RapidAPI’s free tier, plus a 1-tap **Refresh Zestimate** button, **Rent Zestimate**, **Last Sold / Gain**, and a direct **Zillow ↗** link.
+- **Encrypted Key Storage:** Save your RapidAPI key Fernet-encrypted right inside Sol’s UI or in the Home Assistant add-on Configuration tab (`rapidapi_key`).
+
 ## 1.7.0
 - **Automated Daily Google Drive Backups (7-Day Rolling Retention):** Connects via Google OAuth Device Flow (`drive.file` least-privilege scope — reuses the exact same TVs & Limited Input Client ID & Secret as your Flight Tracker & OOOI Flight Logger add-ons). Runs automatically every night on schedule and keeps the newest 7 daily folders (`YYYY-MM-DD/`), moving older snapshots cleanly to Drive Trash.
 - **Full `.backup` + Monarch & Simplifi CSV/ZIP Snapshots:** Every daily Drive snapshot saves all 5 files: the complete `sol-YYYY-MM-DD.backup` archive (consistent hot SQLite DB + `.secret_key` + SHA-256 `manifest.json`), Monarch full `.zip` & combined `.csv`, and Simplifi full `.zip` & combined `.csv`.

@@ -180,6 +180,14 @@ export const api = {
     request('/gdrive/restore', { method: 'POST', body: JSON.stringify(payload) }),
   restoreLocalBackup: (formData) =>
     request('/backup/restore', { method: 'POST', body: formData }),
+
+  getZillowSettings: () => request('/zillow/settings'),
+  saveZillowSettings: (payload) =>
+    request('/zillow/settings', { method: 'PUT', body: JSON.stringify(payload) }),
+  createZillowProperty: (payload) =>
+    request('/zillow/properties', { method: 'POST', body: JSON.stringify(payload) }),
+  refreshZillowAccount: (accountId) =>
+    request(`/accounts/${accountId}/zillow-refresh`, { method: 'POST' }),
 };
 
 export function formatMoney(value, { signed = false, decimals = 2 } = {}) {

@@ -83,6 +83,12 @@ from .transfer_service import (
     link_transfer_pair,
     unlink_transfer_pair,
 )
+from .zillow_service import (
+    ZillowApiError,
+    extract_zpid,
+    parse_property_meta,
+    sync_zillow_account,
+)
 
 
 @asynccontextmanager
@@ -103,7 +109,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.7.0",
+    version="1.8.0",
     lifespan=lifespan,
 )
 
@@ -128,6 +134,7 @@ class AccountCreatePayload(BaseModel):
     mask: Optional[str] = None
     institution_name: Optional[str] = None
     initial_balance: Optional[float] = None
+    zillow_zpid: Optional[str] = None
 
 
 class AccountUpdatePayload(BaseModel):
@@ -140,6 +147,7 @@ class AccountUpdatePayload(BaseModel):
     sync_start_date: Optional[str] = None
     owner: Optional[str] = None
     is_hidden: Optional[int] = None
+    zillow_zpid: Optional[str] = None
 
 
 class DuplicateMergePayload(BaseModel):
@@ -417,7 +425,12 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
         ORDER BY a.is_hidden ASC, a.account_type ASC, a.name ASC
         """
     ).fetchall()
-    return [dict(r) for r in rows]
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["property_meta"] = parse_property_meta(item.get("property_meta"))
+        out.append(item)
+    return out
 
 
 def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -911,12 +924,22 @@ def api_create_account(payload: AccountCreatePayload):
                 )
                 inst_id = int(cur_i.lastrowid)
 
+        zpid_clean: Optional[str] = None
+        zillow_url: Optional[str] = None
+        if payload.zillow_zpid and payload.zillow_zpid.strip():
+            try:
+                zpid_clean = extract_zpid(payload.zillow_zpid)
+                zillow_url = f"https://www.zillow.com/homedetails/{zpid_clean}_zpid/"
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         cur = conn.execute(
             """
             INSERT INTO accounts (
                 institution_id, name, mask, account_type,
-                tracking_mode, sync_cadence, sync_day, owner
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                tracking_mode, sync_cadence, sync_day, owner,
+                zillow_zpid, zillow_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 inst_id,
@@ -927,6 +950,8 @@ def api_create_account(payload: AccountCreatePayload):
                 payload.sync_cadence,
                 payload.sync_day,
                 payload.owner or "Joint",
+                zpid_clean,
+                zillow_url,
             ),
         )
         acct_id = int(cur.lastrowid)
@@ -959,12 +984,159 @@ def api_update_account(account_id: int, payload: AccountUpdatePayload):
             raise HTTPException(status_code=400, detail="sync_start_date must be YYYY-MM-DD or empty")
         fields.append("sync_start_date = ?")
         params.append(cleaned or None)
+    if payload.zillow_zpid is not None:
+        cleaned_z = payload.zillow_zpid.strip()
+        if cleaned_z:
+            try:
+                zpid_clean = extract_zpid(cleaned_z)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            fields.append("zillow_zpid = ?")
+            params.append(zpid_clean)
+            fields.append("zillow_url = ?")
+            params.append(f"https://www.zillow.com/homedetails/{zpid_clean}_zpid/")
+        else:
+            fields.append("zillow_zpid = ?")
+            params.append(None)
+            fields.append("zillow_url = ?")
+            params.append(None)
     if not fields:
         return {"updated": False}
     params.append(account_id)
     with get_db() as conn:
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", params)
     return {"updated": True}
+
+
+class ZillowSettingsPayload(BaseModel):
+    rapidapi_key: Optional[str] = None
+    rapidapi_zillow_host: Optional[str] = None
+
+
+class ZillowPropertyCreatePayload(BaseModel):
+    name: Optional[str] = None
+    zillow_zpid: str
+    sync_cadence: str = "monthly"  # 'monthly' | 'manual'
+    sync_day: int = Field(default=1, ge=1, le=28)
+    owner: str = "Joint"
+    initial_balance: Optional[float] = None
+    fetch_now: bool = True
+
+
+@app.get("/api/zillow/settings")
+def api_zillow_get_settings():
+    s = get_settings()
+    return {
+        "configured": bool(s.rapidapi_key.strip()),
+        "has_api_key": bool(s.rapidapi_key.strip()),
+        "host": s.rapidapi_zillow_host,
+    }
+
+
+@app.put("/api/zillow/settings")
+def api_zillow_save_settings(payload: ZillowSettingsPayload):
+    s = get_settings()
+    with get_db() as conn:
+        if payload.rapidapi_key is not None and payload.rapidapi_key.strip():
+            enc = encrypt_secret(payload.rapidapi_key.strip(), s.secret_key_path)
+            if enc:
+                _upsert_app_setting(conn, "rapidapi_key_encrypted", enc)
+        if payload.rapidapi_zillow_host is not None and payload.rapidapi_zillow_host.strip():
+            _upsert_app_setting(conn, "rapidapi_zillow_host", payload.rapidapi_zillow_host.strip())
+    updated = get_settings()
+    return {
+        "configured": bool(updated.rapidapi_key.strip()),
+        "has_api_key": bool(updated.rapidapi_key.strip()),
+        "host": updated.rapidapi_zillow_host,
+    }
+
+
+@app.post("/api/zillow/properties")
+def api_zillow_create_property(payload: ZillowPropertyCreatePayload):
+    try:
+        zpid_clean = extract_zpid(payload.zillow_zpid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cadence = payload.sync_cadence if payload.sync_cadence in ("monthly", "manual") else "monthly"
+    zillow_url = f"https://www.zillow.com/homedetails/{zpid_clean}_zpid/"
+    acct_name = (payload.name or "").strip() or f"Home (ZPID {zpid_clean})"
+
+    settings = get_settings()
+    with get_db() as conn:
+        existing_inst = conn.execute(
+            "SELECT id FROM institutions WHERE provider = 'manual' AND lower(name) = 'zillow'"
+        ).fetchone()
+        if existing_inst:
+            inst_id = int(existing_inst["id"])
+        else:
+            cur_i = conn.execute(
+                "INSERT INTO institutions (provider, name, status) VALUES ('manual', 'Zillow', 'ok')"
+            )
+            inst_id = int(cur_i.lastrowid)
+
+        cur = conn.execute(
+            """
+            INSERT INTO accounts (
+                institution_id, name, account_type, tracking_mode,
+                sync_cadence, sync_day, owner, zillow_zpid, zillow_url
+            ) VALUES (?, ?, 'asset', 'balance_only', ?, ?, ?, ?, ?)
+            """,
+            (
+                inst_id,
+                acct_name,
+                cadence,
+                payload.sync_day,
+                payload.owner or "Joint",
+                zpid_clean,
+                zillow_url,
+            ),
+        )
+        acct_id = int(cur.lastrowid)
+
+        if payload.initial_balance is not None:
+            conn.execute(
+                """
+                INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+                VALUES (?, ?, ?, 'manual')
+                """,
+                (acct_id, date.today().isoformat(), round(float(payload.initial_balance), 2)),
+            )
+
+        sync_res: Optional[Dict[str, Any]] = None
+        sync_error: Optional[str] = None
+        if payload.fetch_now and settings.rapidapi_key.strip():
+            try:
+                sync_res = sync_zillow_account(conn, acct_id, settings=settings, force=True)
+                # If user didn't pass a custom name, auto-name from Zillow street address!
+                if not (payload.name or "").strip():
+                    street = (sync_res.get("property_meta") or {}).get("street_address")
+                    if street:
+                        conn.execute("UPDATE accounts SET name = ? WHERE id = ?", (street, acct_id))
+                        acct_name = street
+            except (ZillowApiError, ValueError) as exc:
+                sync_error = str(exc)
+
+    return {
+        "id": acct_id,
+        "name": acct_name,
+        "zillow_zpid": zpid_clean,
+        "zillow_url": zillow_url,
+        "sync": sync_res,
+        "sync_error": sync_error,
+    }
+
+
+@app.post("/api/accounts/{account_id}/zillow-refresh")
+def api_zillow_refresh_account(account_id: int):
+    settings = get_settings()
+    with get_db() as conn:
+        try:
+            return sync_zillow_account(conn, account_id, settings=settings, force=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ZillowApiError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/accounts/{account_id}/clear-deleted-tombstones")

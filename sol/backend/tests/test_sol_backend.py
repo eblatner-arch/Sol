@@ -1253,5 +1253,145 @@ def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypa
         assert len(client.get("/api/transactions").json()["transactions"]) == 1
 
 
+def test_zillow_property_tracking_monthly_cadence_and_net_worth(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. extract_zpid parses raw ZPID, Zillow homedetails URL, and query URLs cleanly.
+    2. Adding a Zillow property fetches Zestimate ($638,600) via RapidAPI zillow-scraper-api2,
+       auto-names from street address, stores rent_zestimate & last_sold_price, and balances
+       against a -$500,000 mortgage to produce +$138,600 Net Worth automatically.
+    3. Monthly sync cadence skips calling RapidAPI a second time in the same month (1 call/month),
+       while force=True (1-tap Refresh Zestimate) fetches immediately.
+    """
+    import json
+    from datetime import date
+
+    from fastapi.testclient import TestClient
+
+    from sol.backend import zillow_service
+    from sol.backend.config import get_settings
+    from sol.backend.db import get_db
+    from sol.backend.main import app
+
+    assert zillow_service.extract_zpid("39075378") == "39075378"
+    assert (
+        zillow_service.extract_zpid("https://www.zillow.com/homedetails/3-Park-Gate-Dr-Edison-NJ-08820/39075378_zpid/")
+        == "39075378"
+    )
+    assert zillow_service.extract_zpid("https://example.com/property?zpid=39075378") == "39075378"
+
+    db_file = tmp_path / "zillow_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    call_count = {"n": 0}
+    zestimate_val = {"v": 638600}
+
+    def fake_zillow_http(method, url, headers=None, timeout=25):
+        call_count["n"] += 1
+        assert "zpid=39075378" in url
+        assert headers and headers.get("x-rapidapi-key") == "test-rapidapi-key"
+        payload = {
+            "data": {
+                "zpid": "39075378",
+                "url": "https://www.zillow.com/homedetails/39075378_zpid/",
+                "address": {
+                    "street_address": "3 Park Gate Dr #1003",
+                    "city": "Edison",
+                    "state": "NJ",
+                    "zipcode": "08820",
+                },
+                "property": {
+                    "zpid": 39075378,
+                    "property_type": "Townhouse",
+                    "price": 630000,
+                    "zestimate": zestimate_val["v"],
+                    "rent_zestimate": 3056,
+                    "last_sold_price": 630000,
+                    "bedrooms": 2,
+                    "bathrooms": 3,
+                    "living_area": 1486,
+                    "year_built": 1983,
+                    "street_address": "3 Park Gate Dr #1003",
+                    "city": "Edison",
+                    "state": "NJ",
+                    "zipcode": "08820",
+                },
+            }
+        }
+        return 200, json.dumps(payload).encode("utf-8")
+
+    monkeypatch.setattr(zillow_service, "_default_http", fake_zillow_http)
+
+    with TestClient(app) as client:
+        # Save encrypted RapidAPI key
+        r = client.put("/api/zillow/settings", json={"rapidapi_key": "test-rapidapi-key"})
+        assert r.status_code == 200
+        assert r.json()["configured"] is True
+
+        # Add Mortgage loan (-$500,000)
+        r = client.post(
+            "/api/accounts",
+            json={
+                "name": "Mortgage",
+                "account_type": "loan",
+                "tracking_mode": "balance_only",
+                "initial_balance": -500000.0,
+            },
+        )
+        assert r.status_code == 200
+
+        # Add Zillow property by URL (no nickname -> auto-fills street address)
+        r = client.post(
+            "/api/zillow/properties",
+            json={
+                "zillow_zpid": "https://www.zillow.com/homedetails/39075378_zpid/",
+                "sync_cadence": "monthly",
+                "sync_day": 1,
+                "fetch_now": True,
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        acct_id = body["id"]
+        assert body["name"] == "3 Park Gate Dr #1003"
+        assert body["zillow_zpid"] == "39075378"
+        assert body["sync"]["zestimate"] == 638600.0
+        assert call_count["n"] == 1
+
+        # Verify accounts response includes parsed property_meta & Zestimate balance
+        accts = client.get("/api/accounts").json()["accounts"]
+        prop_acct = next(a for a in accts if a["id"] == acct_id)
+        assert prop_acct["current_balance"] == 638600.0
+        assert prop_acct["property_meta"]["rent_zestimate"] == 3056.0
+        assert prop_acct["property_meta"]["last_sold_price"] == 630000.0
+
+        # Net Worth automatically cancels Home (+$638,600) against Mortgage (-$500,000) = +$138,600
+        dash = client.get("/api/dashboard").json()
+        assert dash["net_worth"]["current_net_worth"] == 138600.0
+
+        # Monthly cadence guard: calling sync_all_zillow_accounts again this month uses 0 API calls
+        settings = get_settings(str(db_file))
+        with get_db(str(db_file)) as conn:
+            res_same_month = zillow_service.sync_all_zillow_accounts(
+                conn, settings=settings, today=date.today(), force=False
+            )
+        assert res_same_month[0]["status"] == "skipped_cadence"
+        assert call_count["n"] == 1
+
+        # 1-tap manual refresh endpoint forces an update (1 API call)
+        zestimate_val["v"] = 642500
+        r = client.post(f"/api/accounts/{acct_id}/zillow-refresh")
+        assert r.status_code == 200
+        assert r.json()["zestimate"] == 642500.0
+        assert call_count["n"] == 2
+
+        dash2 = client.get("/api/dashboard").json()
+        assert dash2["net_worth"]["current_net_worth"] == 142500.0
+
+
+
 
 

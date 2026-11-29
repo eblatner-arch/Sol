@@ -645,8 +645,10 @@ async def nightly_sync_scheduler_loop(stop_event: asyncio.Event) -> None:
     """
     from .gdrive_service import is_connected as gdrive_is_connected
     from .gdrive_service import run_google_drive_backup
+    from .zillow_service import sync_all_zillow_accounts
 
     last_sync_date: Optional[str] = None
+    last_zillow_date: Optional[str] = None
     last_backup_date: Optional[str] = None
     while not stop_event.is_set():
         try:
@@ -660,6 +662,20 @@ async def nightly_sync_scheduler_loop(stop_event: asyncio.Event) -> None:
                 logger.info("Starting scheduled nightly Plaid sync for %s", today_str)
                 with get_db() as conn:
                     sync_all_institutions(conn, force_write=False)
+
+            if is_scheduled_window and settings.rapidapi_key and last_zillow_date != today_str:
+                last_zillow_date = today_str
+
+                def _run_zillow_sync() -> List[Dict[str, Any]]:
+                    with get_db() as conn:
+                        return sync_all_zillow_accounts(conn, settings=settings, force=False)
+
+                try:
+                    zres = await asyncio.to_thread(_run_zillow_sync)
+                    if zres:
+                        logger.info("Scheduled Zillow sync checked %d properties: %s", len(zres), zres)
+                except Exception as zexc:
+                    logger.exception("Scheduled Zillow sync error: %s", zexc)
 
             if (
                 is_scheduled_window

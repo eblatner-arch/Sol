@@ -58,6 +58,8 @@ class Settings:
     drive_folder: str = "Sol Budget (Home Assistant)"
     drive_backup_enabled: bool = True
     drive_retention_days: int = 7
+    rapidapi_key: str = ""
+    rapidapi_zillow_host: str = "zillow-scraper-api2.p.rapidapi.com"
 
 
 def get_settings(db_path_override: Optional[str] = None) -> Settings:
@@ -90,6 +92,15 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
             db_google_secret = decrypt_secret(db_cfg["google_client_secret_encrypted"], secret_key_path) or ""
         except Exception:
             db_google_secret = ""
+
+    db_rapidapi_key = ""
+    if db_cfg.get("rapidapi_key_encrypted"):
+        try:
+            from .crypto import decrypt_secret
+
+            db_rapidapi_key = decrypt_secret(db_cfg["rapidapi_key_encrypted"], secret_key_path) or ""
+        except Exception:
+            db_rapidapi_key = ""
 
     plaid_client_id = (
         os.environ.get("PLAID_CLIENT_ID")
@@ -162,6 +173,18 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
     except (TypeError, ValueError):
         drive_retention_days = 7
 
+    rapidapi_key = (
+        os.environ.get("RAPIDAPI_KEY")
+        or db_rapidapi_key
+        or str(ha_opts.get("rapidapi_key", "")).strip()
+    )
+    rapidapi_zillow_host = (
+        os.environ.get("RAPIDAPI_ZILLOW_HOST")
+        or db_cfg.get("rapidapi_zillow_host", "").strip()
+        or str(ha_opts.get("rapidapi_zillow_host", "zillow-scraper-api2.p.rapidapi.com")).strip()
+        or "zillow-scraper-api2.p.rapidapi.com"
+    )
+
     return Settings(
         database_path=db_path,
         secret_key_path=secret_key_path,
@@ -177,4 +200,6 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         drive_folder=drive_folder,
         drive_backup_enabled=drive_backup_enabled,
         drive_retention_days=max(1, min(90, drive_retention_days)),
+        rapidapi_key=rapidapi_key,
+        rapidapi_zillow_host=rapidapi_zillow_host,
     )
