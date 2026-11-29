@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.0
+- **Create Accounts from CSV (Guided Setup Screen):** Upload a Monarch, Simplifi, or bank CSV (transactions or balance history) and confirm/create every missing account in one clean setup screen before importing:
+  - **Smart Auto-Detection:** Automatically extracts account names, last-4 digits (`mask` like `(...4821)`), bank/provider names, account types (`Checking`, `Savings`, `Credit Card`, `Investment / Retirement`, `Loan / Mortgage`, `Real Estate / Asset`), tracking modes, owners, date ranges, and latest balances.
+  - **Review & Customize Before Creating:** Uncheck closed or unwanted accounts, tweak any name/type/bank/last-4/tracking mode, and optionally toggle **Set "Ignore Plaid Before" to newest CSV date** across all accounts in 1 click. Even if you rename an account in the setup screen, Sol maps the CSV’s original account name to it cleanly so all rows import immediately.
+  - **Available Everywhere You Need It:** Appears automatically inside both **Transactions CSV** and **Balance History CSV** previews whenever unknown accounts are detected, plus standalone **Setup Accounts from CSV…** / **Create from CSV…** buttons in **Import** and **Settings → Accounts & Sync**.
+
 ## 1.12.0
 - **Manual Account → Plaid Takeover (Preserve Imports & Cutoff Date):** Set up all your manual accounts first, import your historical CSV transactions and balance history, set **Ignore Plaid Before** (`sync_start_date`), and then connect Plaid:
   - **Auto-Takeover on Initial Plaid Link:** When Plaid syncs an account that uniquely matches an unlinked manual account (by last-4 digits + account type, or exact name), Sol automatically takes over the manual account — preserving its name, order, imported history, balances, and **Ignore Plaid Before** cutoff date.

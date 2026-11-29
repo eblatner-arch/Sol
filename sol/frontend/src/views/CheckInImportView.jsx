@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
+import CsvAccountSetupModal from '../components/CsvAccountSetupModal';
 
 const COLUMN_FIELDS = [
   { key: 'date_col', label: 'Date Column *' },
@@ -24,7 +25,9 @@ export default function CheckInImportView({
   notify,
 }) {
   const [sectionTab, setSectionTab] = useState('transactions'); // 'transactions' | 'balances' | 'export'
-  const [showQuickAdd, setShowQuickAdd] = useState(accounts.length === 0);
+  const [showQuickAdd, setShowQuickAdd] = useState(false);
+  const [csvSetupModal, setCsvSetupModal] = useState(null);
+  const [accountMap, setAccountMap] = useState({});
   const [snapDate, setSnapDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [showAllAccounts, setShowAllAccounts] = useState(false);
   const [draftBalances, setDraftBalances] = useState({});
@@ -78,6 +81,7 @@ export default function CheckInImportView({
   // Balance CSV Importer State
   const [balCsvFile, setBalCsvFile] = useState(null);
   const [balAcctId, setBalAcctId] = useState('');
+  const [balPreview, setBalPreview] = useState(null);
   const [balImportReport, setBalImportReport] = useState(null);
   const [importingBal, setImportingBal] = useState(false);
 
@@ -137,14 +141,17 @@ export default function CheckInImportView({
       notify(`Created account "${createdName}"`);
       if (onDataChanged) await onDataChanged();
       if (csvFile) {
-        runPreview(csvFile, targetAccountId, preset, customCols, importOpts);
+        runPreview(csvFile, targetAccountId, preset, customCols, importOpts, accountMap);
+      }
+      if (balCsvFile) {
+        runBalancePreview(balCsvFile, balAcctId, accountMap);
       }
     } catch (err) {
       notify(err.message);
     }
   }
 
-  function buildCsvFormData(fileObj, acctId, presetVal, cols, opts) {
+  function buildCsvFormData(fileObj, acctId, presetVal, cols, opts, mapOverride = accountMap) {
     const fd = new FormData();
     fd.append('file', fileObj);
     fd.append('account_id', acctId ? String(acctId) : '');
@@ -155,6 +162,9 @@ export default function CheckInImportView({
     fd.append('merge_matched_duplicates', String(Boolean(opts.merge_matched_duplicates)));
     fd.append('set_sync_cutoff', String(Boolean(opts.set_sync_cutoff)));
     fd.append('skip_dedup', String(Boolean(opts.skip_dedup)));
+    if (mapOverride && Object.keys(mapOverride).length > 0) {
+      fd.append('account_map_json', JSON.stringify(mapOverride));
+    }
     Object.entries(cols).forEach(([k, v]) => {
       if (v) fd.append(k, v);
     });
@@ -166,11 +176,12 @@ export default function CheckInImportView({
     acctId = targetAccountId,
     presetVal = preset,
     cols = customCols,
-    opts = importOpts
+    opts = importOpts,
+    mapOverride = accountMap
   ) {
     if (!fileObj) return;
     try {
-      const fd = buildCsvFormData(fileObj, acctId, presetVal, cols, opts);
+      const fd = buildCsvFormData(fileObj, acctId, presetVal, cols, opts, mapOverride);
       const res = await api.previewCsv(fd);
       setPreviewResult(res);
     } catch (err) {
@@ -183,7 +194,7 @@ export default function CheckInImportView({
     if (!csvFile) return;
     setCommitting(true);
     try {
-      const fd = buildCsvFormData(csvFile, targetAccountId, preset, customCols, importOpts);
+      const fd = buildCsvFormData(csvFile, targetAccountId, preset, customCols, importOpts, accountMap);
       const res = await api.commitCsv(fd);
       const skipNote = res.skipped_missing_account_count > 0
         ? ` · Skipped ${res.skipped_missing_account_count} row(s) for unknown accounts`
@@ -207,6 +218,26 @@ export default function CheckInImportView({
     }
   }
 
+  async function runBalancePreview(fileObj = balCsvFile, acctId = balAcctId, mapOverride = accountMap) {
+    if (!fileObj) {
+      setBalPreview(null);
+      return;
+    }
+    const fd = new FormData();
+    fd.append('file', fileObj);
+    fd.append('account_id', acctId ? String(acctId) : '');
+    if (mapOverride && Object.keys(mapOverride).length > 0) {
+      fd.append('account_map_json', JSON.stringify(mapOverride));
+    }
+    try {
+      const res = await api.previewBalancesCsv(fd);
+      setBalPreview(res);
+    } catch (err) {
+      setBalPreview(null);
+      notify(err.message);
+    }
+  }
+
   async function handleImportBalanceCsv(e) {
     e.preventDefault();
     if (!balCsvFile) return;
@@ -214,9 +245,13 @@ export default function CheckInImportView({
     const fd = new FormData();
     fd.append('file', balCsvFile);
     fd.append('account_id', balAcctId ? String(balAcctId) : '');
+    if (accountMap && Object.keys(accountMap).length > 0) {
+      fd.append('account_map_json', JSON.stringify(accountMap));
+    }
     try {
       const res = await api.importBalancesCsv(fd);
       setBalImportReport(res);
+      setBalPreview(null);
       const skipMsg = res.skipped_missing_account_count > 0
         ? ` · Skipped ${res.skipped_missing_account_count} row(s) for accounts not in Sol`
         : '';
@@ -230,8 +265,22 @@ export default function CheckInImportView({
     }
   }
 
+  async function handleCsvAccountsCreated(res) {
+    const mergedMap = { ...accountMap, ...(res?.account_map || {}) };
+    setAccountMap(mergedMap);
+    if (onDataChanged) await onDataChanged();
+    if (csvFile) {
+      await runPreview(csvFile, targetAccountId, preset, customCols, importOpts, mergedMap);
+    }
+    if (balCsvFile) {
+      await runBalancePreview(balCsvFile, balAcctId, mergedMap);
+    }
+  }
+
   const csvHeaders = previewResult?.summary?.headers || [];
   const resolvedMapping = previewResult?.summary?.resolved_mapping || {};
+  const txCreatableSkipped = (previewResult?.summary?.skipped_accounts || []).filter((s) => s.can_create);
+  const balCreatableSkipped = (balPreview?.skipped_accounts || []).filter((s) => s.can_create);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -248,13 +297,29 @@ export default function CheckInImportView({
           </button>
         </div>
 
-        <button
-          type="button"
-          className={`btn btn-sm ${showQuickAdd ? 'btn-subtle' : ''}`}
-          onClick={() => setShowQuickAdd((v) => !v)}
-        >
-          {showQuickAdd ? 'Close' : '+ New Account'}
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() =>
+              setCsvSetupModal({
+                initialCandidates: null,
+                existingAccounts: [],
+                csvKind: sectionTab === 'balances' ? 'balances' : 'transactions',
+                sourceFilename: '',
+              })
+            }
+          >
+            Setup Accounts from CSV…
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${showQuickAdd ? 'btn-subtle' : ''}`}
+            onClick={() => setShowQuickAdd((v) => !v)}
+          >
+            {showQuickAdd ? 'Close' : '+ New Account'}
+          </button>
+        </div>
       </div>
 
       {/* Collapsible Quick Account Creation Card */}
@@ -633,12 +698,45 @@ export default function CheckInImportView({
                 </div>
 
                 {previewResult.summary.skipped_accounts?.length > 0 && (
-                  <div style={{ fontSize: 12, color: 'var(--ink-secondary)', background: 'var(--bg-subtle)', padding: '8px 12px', borderRadius: 8 }}>
-                    <strong>Skipped accounts not in Sol:</strong>{' '}
-                    {previewResult.summary.skipped_accounts.map((s) => `${s.name} (${s.rows})`).join(' · ')}{' '}
-                    <span style={{ color: 'var(--ink-muted)' }}>
-                      — Create an account above with that exact name if you want those rows imported.
-                    </span>
+                  <div
+                    style={{
+                      fontSize: 12.5,
+                      color: 'var(--ink-secondary)',
+                      background: 'var(--bg-subtle)',
+                      border: '1px solid var(--border-subtle)',
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 220, lineHeight: 1.5 }}>
+                      <strong>
+                        {txCreatableSkipped.length > 0
+                          ? `Accounts in this CSV not in Sol yet (${txCreatableSkipped.length}): `
+                          : 'Skipped rows: '}
+                      </strong>
+                      {previewResult.summary.skipped_accounts.map((s) => `${s.name} (${s.rows})`).join(' · ')}
+                    </div>
+                    {txCreatableSkipped.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() =>
+                          setCsvSetupModal({
+                            initialCandidates: txCreatableSkipped,
+                            existingAccounts: previewResult.summary.matched_accounts || [],
+                            csvKind: 'transactions',
+                            sourceFilename: csvFile?.name || '',
+                          })
+                        }
+                      >
+                        Set Up {txCreatableSkipped.length} Account{txCreatableSkipped.length === 1 ? '' : 's'}…
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -734,7 +832,7 @@ export default function CheckInImportView({
           <div>
             <h2 className="panel-title">Import Historical Balance CSV (Monarch <span className="mono">Date,Balance,Account</span>)</h2>
             <p className="panel-subtitle">
-              Drop your Monarch Balance CSV (<span className="mono">Date,Balance,Account</span>). Snapshots for accounts in Sol are imported cleanly; rows for accounts not in Sol are automatically skipped.
+              Select your Monarch Balance CSV (<span className="mono">Date,Balance,Account</span>). Any accounts not in Sol yet can be confirmed and created right from the preview.
             </p>
           </div>
         </div>
@@ -745,7 +843,11 @@ export default function CheckInImportView({
               <select
                 className="select"
                 value={balAcctId}
-                onChange={(e) => setBalAcctId(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setBalAcctId(val);
+                  if (balCsvFile) runBalancePreview(balCsvFile, val, accountMap);
+                }}
               >
                 <option value="">Match CSV &ldquo;Account&rdquo; column (skip unknown accounts)</option>
                 {accounts.map((a) => (
@@ -759,13 +861,93 @@ export default function CheckInImportView({
                 type="file"
                 accept=".csv,text/csv"
                 className="input"
-                onChange={(e) => setBalCsvFile(e.target.files?.[0] || null)}
+                onChange={(e) => {
+                  const f = e.target.files?.[0] || null;
+                  setBalCsvFile(f);
+                  setBalImportReport(null);
+                  if (f) {
+                    runBalancePreview(f, balAcctId, accountMap);
+                  } else {
+                    setBalPreview(null);
+                  }
+                }}
               />
             </div>
-            <button type="submit" className="btn btn-primary" disabled={!balCsvFile || importingBal}>
-              {importingBal ? 'Importing…' : 'Import Balance History'}
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={!balCsvFile || importingBal || (balPreview && balPreview.ready_count === 0)}
+            >
+              {importingBal
+                ? 'Importing…'
+                : balPreview
+                  ? `Import ${balPreview.ready_count} Snapshot${balPreview.ready_count === 1 ? '' : 's'}`
+                  : 'Import Balance History'}
             </button>
           </div>
+
+          {balPreview && (
+            <div
+              style={{
+                fontSize: 12.5,
+                padding: '10px 14px',
+                borderRadius: 8,
+                background: 'var(--bg-canvas)',
+                border: '1px solid var(--border-hairline)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                <span>CSV Rows: <strong>{balPreview.total_csv_rows}</strong></span>
+                <span className="amt-positive">Ready to Import: <strong>{balPreview.ready_count}</strong></span>
+                {balPreview.matched_accounts?.length > 0 && (
+                  <span>Matched: <strong>{balPreview.matched_accounts.join(', ')}</strong></span>
+                )}
+              </div>
+              {balPreview.skipped_accounts?.length > 0 && (
+                <div
+                  style={{
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-subtle)',
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <strong>
+                      {balCreatableSkipped.length > 0
+                        ? `Accounts in this Balance CSV not in Sol yet (${balCreatableSkipped.length}): `
+                        : 'Skipped rows: '}
+                    </strong>
+                    {balPreview.skipped_accounts.map((s) => `${s.name} (${s.rows})`).join(' · ')}
+                  </div>
+                  {balCreatableSkipped.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() =>
+                        setCsvSetupModal({
+                          initialCandidates: balCreatableSkipped,
+                          existingAccounts: balPreview.matched_accounts || [],
+                          csvKind: 'balances',
+                          sourceFilename: balCsvFile?.name || '',
+                        })
+                      }
+                    >
+                      Set Up {balCreatableSkipped.length} Account{balCreatableSkipped.length === 1 ? '' : 's'}…
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {balImportReport && (
             <div style={{ fontSize: 12.5, padding: '10px 14px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border-hairline)' }}>
@@ -910,6 +1092,18 @@ export default function CheckInImportView({
           </a>
         </div>
       </section>
+      )}
+
+      {csvSetupModal && (
+        <CsvAccountSetupModal
+          initialCandidates={csvSetupModal.initialCandidates}
+          existingAccounts={csvSetupModal.existingAccounts}
+          csvKind={csvSetupModal.csvKind}
+          sourceFilename={csvSetupModal.sourceFilename}
+          onCreated={handleCsvAccountsCreated}
+          onClose={() => setCsvSetupModal(null)}
+          notify={notify}
+        />
       )}
     </div>
   );

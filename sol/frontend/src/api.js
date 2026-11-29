@@ -138,6 +138,8 @@ export const api = {
   getAccounts: () => request('/accounts'),
   createAccount: (payload) =>
     request('/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  bulkCreateAccounts: (payload) =>
+    request('/accounts/bulk-create', { method: 'POST', body: JSON.stringify(payload) }),
   updateAccount: (id, payload) =>
     request(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   reorderAccounts: (orderedIds) =>
@@ -166,10 +168,14 @@ export const api = {
     request('/sync/run', { method: 'POST', body: JSON.stringify(payload) }),
 
   getCsvPresets: () => request('/csv/presets'),
+  detectCsvAccounts: (formData) =>
+    request('/csv/detect-accounts', { method: 'POST', body: formData }),
   previewCsv: (formData) =>
     request('/csv/preview', { method: 'POST', body: formData }),
   commitCsv: (formData) =>
     request('/csv/commit', { method: 'POST', body: formData }),
+  previewBalancesCsv: (formData) =>
+    request('/csv/balances/preview', { method: 'POST', body: formData }),
   importBalancesCsv: (formData) =>
     request('/csv/balances', { method: 'POST', body: formData }),
 

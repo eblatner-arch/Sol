@@ -690,6 +690,185 @@ def resolve_mapping(
     return effective_source, resolved
 
 
+_INSTITUTION_PATTERNS: List[Tuple[str, str]] = [
+    (r"\b(bank of america|bofa|boa)\b", "Bank of America"),
+    (r"\b(american express|amex)\b", "American Express"),
+    (r"\b(capital one|cap ?one|venture|quicksilver|savor)\b", "Capital One"),
+    (r"\b(chase|sapphire|freedom|jpmorgan)\b", "Chase"),
+    (r"\b(wells fargo)\b", "Wells Fargo"),
+    (r"\b(citibank|citi)\b", "Citi"),
+    (r"\b(discover)\b", "Discover"),
+    (r"\b(vanguard)\b", "Vanguard"),
+    (r"\b(fidelity)\b", "Fidelity"),
+    (r"\b(charles schwab|schwab)\b", "Charles Schwab"),
+    (r"\b(ally)\b", "Ally"),
+    (r"\b(marcus|goldman sachs)\b", "Marcus by Goldman Sachs"),
+    (r"\b(sofi)\b", "SoFi"),
+    (r"\b(apple card|apple savings|apple)\b", "Apple"),
+    (r"\b(usaa)\b", "USAA"),
+    (r"\b(navy federal)\b", "Navy Federal"),
+    (r"\b(pnc)\b", "PNC"),
+    (r"\b(td bank)\b", "TD Bank"),
+    (r"\b(u\.?s\.? bank|us bank)\b", "U.S. Bank"),
+    (r"\b(rocket mortgage)\b", "Rocket Mortgage"),
+    (r"\b(robinhood)\b", "Robinhood"),
+    (r"\b(wealthfront)\b", "Wealthfront"),
+    (r"\b(betterment)\b", "Betterment"),
+    (r"\b(e\*?trade)\b", "E*TRADE"),
+    (r"\b(merrill)\b", "Merrill"),
+    (r"\b(barclays)\b", "Barclays"),
+    (r"\b(bilt)\b", "Bilt"),
+    (r"\b(synchrony)\b", "Synchrony"),
+    (r"\b(paypal)\b", "PayPal"),
+    (r"\b(venmo)\b", "Venmo"),
+    (r"\b(coinbase)\b", "Coinbase"),
+    (r"\b(zillow)\b", "Zillow"),
+]
+
+
+def infer_account_defaults(
+    raw_name: str,
+    *,
+    rows: int = 0,
+    min_date: str = "",
+    max_date: str = "",
+    latest_balance: Optional[float] = None,
+    owner_hint: str = "",
+    from_balances_csv: bool = False,
+) -> Dict[str, Any]:
+    """
+    Infers sensible defaults (account_type, institution_name, mask, tracking_mode, owner)
+    from a CSV account name (e.g. Monarch's 'Chase Sapphire (...4821)') so the user can
+    confirm or tweak all detected accounts in one setup screen.
+    """
+    name_clean = (raw_name or "").strip()
+    low = name_clean.lower()
+
+    # Extract last-4 digits mask if present (e.g. '(...4821)', '(4821)', 'xx4821', '*4821', '- 4821')
+    mask = ""
+    mask_patterns = [
+        r"\(\s*(?:\.{2,}|x{2,}|\*+)?\s*(\d{4})\s*\)",
+        r"(?:x{2,}|\*{1,}|#{1,}|-\s*)(\d{4})\b",
+        r"\b(\d{4})\s*$",
+    ]
+    for pat in mask_patterns:
+        m = re.search(pat, name_clean, flags=re.IGNORECASE)
+        if m:
+            candidate = m.group(1)
+            # Avoid mistaking common years/retirement plan numbers like 401k/2025/529
+            if not (1990 <= int(candidate) <= 2035):
+                mask = candidate
+                break
+
+    # Guess bank / institution
+    institution_name = ""
+    for pat, label in _INSTITUTION_PATTERNS:
+        if re.search(pat, low):
+            institution_name = label
+            break
+
+    # Guess account_type
+    if any(k in low for k in ("mortgage", "heloc", "auto loan", "car loan", "student loan", "loan", "lien")):
+        account_type = "loan"
+    elif any(k in low for k in ("property", "real estate", "home value", "primary home", "house", "zillow", "vehicle", "asset")):
+        account_type = "asset"
+    elif any(
+        k in low
+        for k in (
+            "401k",
+            "401(k)",
+            "403b",
+            "457b",
+            "ira",
+            "roth",
+            "brokerage",
+            "vanguard",
+            "fidelity",
+            "schwab",
+            "etrade",
+            "e*trade",
+            "robinhood",
+            "wealthfront",
+            "betterment",
+            "merrill",
+            "hsa",
+            "529",
+            "pension",
+            "espp",
+            "rsu",
+            "invest",
+            "retirement",
+            "crypto",
+            "coinbase",
+            "trust",
+        )
+    ):
+        account_type = "investment"
+    elif any(
+        k in low
+        for k in (
+            "credit",
+            "card",
+            "amex",
+            "american express",
+            "sapphire",
+            "freedom",
+            "venture",
+            "quicksilver",
+            "savor",
+            "discover",
+            "platinum",
+            "gold",
+            "reserve",
+            "visa",
+            "mastercard",
+            "bilt",
+            "barclays",
+            "prime",
+            "delta",
+            "united",
+            "marriott",
+            "hilton",
+            "southwest",
+            "costco",
+            "citi",
+        )
+    ):
+        account_type = "credit"
+    elif any(k in low for k in ("savings", "saving", "hysa", "money market", "emergency fund", "marcus", "cd ")):
+        account_type = "savings"
+    elif any(k in low for k in ("checking", "chk", "debit", "cash", "spend", "everyday")):
+        account_type = "checking"
+    elif latest_balance is not None and latest_balance < 0:
+        account_type = "credit"
+    else:
+        account_type = "checking"
+
+    # If coming from a Balance CSV, investment/loan/asset default to balance_only;
+    # if coming from a Transactions CSV, default to transactions so rows can be imported!
+    tracking_mode = (
+        "balance_only"
+        if (from_balances_csv and account_type in ("investment", "loan", "asset"))
+        else "transactions"
+    )
+
+    return {
+        "csv_name": name_clean,
+        "name": name_clean,
+        "rows": rows,
+        "min_date": min_date,
+        "max_date": max_date,
+        "latest_balance": latest_balance,
+        "inferred_account_type": account_type,
+        "inferred_institution_name": institution_name,
+        "inferred_mask": mask,
+        "inferred_tracking_mode": tracking_mode,
+        "inferred_owner": (owner_hint or "").strip() or "Joint",
+        "suggested_sync_start_date": max_date,
+        "can_create": True,
+    }
+
+
 def parse_and_stage_csv(
     conn: sqlite3.Connection,
     csv_text: str,
@@ -699,12 +878,15 @@ def parse_and_stage_csv(
     auto_create_categories: bool = True,
     clear_existing_categories: bool = False,
     skip_dedup: bool = False,
+    account_map: Optional[Dict[str, int]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]:
     """
     Stages transactions from CSV cleanly:
     - Matches accounts by CSV `Account` column (case-insensitive) when `account_id` is None,
-      or uses `account_id` override if explicitly selected.
-    - SKIPS rows whose account does NOT exist in Sol (never auto-creates unwanted accounts!).
+      or uses `account_id` override if explicitly selected, or `account_map` overrides.
+    - SKIPS rows whose account does NOT exist in Sol (never silently auto-creates unwanted accounts),
+      and returns rich inferred defaults for skipped accounts so the user can create them via the
+      Account Setup screen if desired.
     - Preserves Monarch / Simplifi clean Merchant, Original Statement, Category, Tags, Notes,
       Reviewed status, Pending status, and unique IDs.
     - Optionally auto-creates missing Categories from the CSV's `Category` column.
@@ -720,6 +902,7 @@ def parse_and_stage_csv(
     credit_col = mapping["credit_col"]
     type_col = mapping["type_col"]
     account_col = mapping["account_col"]
+    owner_col = mapping["owner_col"]
     category_col = mapping["category_col"]
     notes_col = mapping["notes_col"]
     tags_col = mapping["tags_col"]
@@ -741,6 +924,11 @@ def parse_and_stage_csv(
     acct_rows = conn.execute("SELECT id, name, account_type, owner FROM accounts").fetchall()
     acct_by_id = {int(r["id"]): dict(r) for r in acct_rows}
     acct_by_name = {r["name"].strip().lower(): dict(r) for r in acct_rows}
+    acct_map_ci: Dict[str, int] = {
+        k.strip().lower(): int(v)
+        for k, v in (account_map or {}).items()
+        if k and v is not None
+    }
 
     known_ids_by_acct = load_known_ids_by_account(conn)
     matcher = TxMatcher(conn)
@@ -776,7 +964,7 @@ def parse_and_stage_csv(
     categories_to_create: Dict[str, Dict[str, str]] = {}
     matched_account_names: set = set()
     skipped_missing_account_rows = 0
-    skipped_account_counts: Dict[str, int] = {}
+    skipped_account_meta: Dict[str, Dict[str, Any]] = {}
 
     occurrence_counters: Dict[Tuple[int, str, float, str], int] = {}
     staged_rows: List[Dict[str, Any]] = []
@@ -789,22 +977,42 @@ def parse_and_stage_csv(
             resolved_acct = acct_by_id.get(int(account_id))
             if not resolved_acct:
                 skipped_missing_account_rows += 1
-                skipped_account_counts[f"Account #{account_id}"] = skipped_account_counts.get(f"Account #{account_id}", 0) + 1
+                lbl = f"Account #{account_id}"
+                meta = skipped_account_meta.setdefault(lbl, {"rows": 0, "can_create": False, "min_date": "", "max_date": "", "owner": ""})
+                meta["rows"] += 1
                 continue
         else:
             csv_acct_name = (row.get(account_col) or "").strip() if account_col else ""
             if csv_acct_name:
-                resolved_acct = acct_by_name.get(csv_acct_name.lower())
+                low_aname = csv_acct_name.lower()
+                mapped_id = acct_map_ci.get(low_aname)
+                resolved_acct = acct_by_id.get(mapped_id) if mapped_id is not None else acct_by_name.get(low_aname)
                 if not resolved_acct:
                     skipped_missing_account_rows += 1
-                    skipped_account_counts[csv_acct_name] = skipped_account_counts.get(csv_acct_name, 0) + 1
+                    meta = skipped_account_meta.setdefault(
+                        csv_acct_name,
+                        {"rows": 0, "can_create": True, "min_date": "", "max_date": "", "owner": ""},
+                    )
+                    meta["rows"] += 1
+                    try:
+                        parsed_dt = parse_flexible_date(row.get(date_col, ""))
+                        if not meta["min_date"] or parsed_dt < meta["min_date"]:
+                            meta["min_date"] = parsed_dt
+                        if not meta["max_date"] or parsed_dt > meta["max_date"]:
+                            meta["max_date"] = parsed_dt
+                    except ValueError:
+                        pass
+                    if not meta["owner"] and owner_col:
+                        own_val = (row.get(owner_col) or "").strip()
+                        if own_val:
+                            meta["owner"] = own_val
                     continue
             else:
                 # CSV has no Account column and user did not select a specific Target Account
                 skipped_missing_account_rows += 1
-                skipped_account_counts["(No Account Column — select a Target Account)"] = (
-                    skipped_account_counts.get("(No Account Column — select a Target Account)", 0) + 1
-                )
+                lbl = "(No Account Column — select a Target Account)"
+                meta = skipped_account_meta.setdefault(lbl, {"rows": 0, "can_create": False, "min_date": "", "max_date": "", "owner": ""})
+                meta["rows"] += 1
                 continue
 
         resolved_acct_id = int(resolved_acct["id"])
@@ -1022,6 +1230,29 @@ def parse_and_stage_csv(
     exact_dup_count = sum(1 for r in staged_rows if r.get("match_reason") == "exact_id")
     fuzzy_match_count = sum(1 for r in staged_rows if r.get("match_reason") == "fuzzy_match")
 
+    skipped_accounts_out: List[Dict[str, Any]] = []
+    for k, meta in sorted(skipped_account_meta.items(), key=lambda item: -item[1]["rows"]):
+        if meta["can_create"]:
+            skipped_accounts_out.append(
+                infer_account_defaults(
+                    k,
+                    rows=meta["rows"],
+                    min_date=meta["min_date"],
+                    max_date=meta["max_date"],
+                    owner_hint=meta["owner"],
+                    from_balances_csv=False,
+                )
+            )
+        else:
+            skipped_accounts_out.append(
+                {
+                    "csv_name": k,
+                    "name": k,
+                    "rows": meta["rows"],
+                    "can_create": False,
+                }
+            )
+
     summary = {
         "detected_source": detected_source,
         "headers": headers,
@@ -1033,10 +1264,7 @@ def parse_and_stage_csv(
         "exact_duplicate_count": exact_dup_count,
         "fuzzy_match_count": fuzzy_match_count,
         "skipped_missing_account_count": skipped_missing_account_rows,
-        "skipped_accounts": [
-            {"name": k, "rows": v}
-            for k, v in sorted(skipped_account_counts.items(), key=lambda item: -item[1])
-        ],
+        "skipped_accounts": skipped_accounts_out,
         "matched_accounts": sorted(matched_account_names),
         "max_date_by_account": max_date_by_acct,
         "warning_count": len(warnings),
@@ -1122,6 +1350,7 @@ def commit_csv_import(
     skip_dedup: bool = False,
     merge_matched_duplicates: bool = True,
     set_sync_cutoff: bool = False,
+    account_map: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     if clear_existing_categories:
         delete_all_categories(conn)
@@ -1135,6 +1364,7 @@ def commit_csv_import(
         auto_create_categories=auto_create_categories,
         clear_existing_categories=False,
         skip_dedup=skip_dedup,
+        account_map=account_map,
     )
 
     created_cat_map: Dict[str, int] = {}
@@ -1247,16 +1477,12 @@ def commit_csv_import(
     }
 
 
-def import_balances_csv(
+def _stage_balances_csv(
     conn: sqlite3.Connection,
     csv_text: str,
     default_account_id: Optional[int] = None,
-) -> Dict[str, Any]:
-    """
-    Imports historical balance snapshots from CSV (matches Monarch's `Date,Balance,Account`
-    CSV format as well as generic `Date,Balance` CSVs).
-    SKIPS rows whose `Account` does not exist in Sol rather than failing or creating unwanted accounts.
-    """
+    account_map: Optional[Dict[str, int]] = None,
+) -> Tuple[List[Tuple[int, str, float]], Dict[int, str], Dict[str, Any]]:
     headers, dict_rows = _read_csv_rows_forgiving(csv_text)
     lower_map = {h.strip().lower(): h for h in headers}
     date_col = next((lower_map[c] for c in ("balance_date", "date") if c in lower_map), None)
@@ -1269,12 +1495,17 @@ def import_balances_csv(
     acct_rows = conn.execute("SELECT id, name, account_type FROM accounts").fetchall()
     acct_by_id = {int(r["id"]): dict(r) for r in acct_rows}
     acct_by_name = {r["name"].strip().lower(): dict(r) for r in acct_rows}
+    acct_map_ci: Dict[str, int] = {
+        k.strip().lower(): int(v)
+        for k, v in (account_map or {}).items()
+        if k and v is not None
+    }
 
     to_upsert: List[Tuple[int, str, float]] = []
     latest_month_by_acct: Dict[int, str] = {}
     matched_accounts: set = set()
     skipped_missing_account_rows = 0
-    skipped_account_counts: Dict[str, int] = {}
+    skipped_account_meta: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
 
     for idx, row in enumerate(dict_rows, start=2):
@@ -1283,18 +1514,42 @@ def import_balances_csv(
             resolved_acct = acct_by_id.get(int(default_account_id))
             if not resolved_acct:
                 skipped_missing_account_rows += 1
-                skipped_account_counts[f"Account #{default_account_id}"] = skipped_account_counts.get(f"Account #{default_account_id}", 0) + 1
+                lbl = f"Account #{default_account_id}"
+                meta = skipped_account_meta.setdefault(
+                    lbl, {"rows": 0, "can_create": False, "min_date": "", "max_date": "", "latest_balance": None}
+                )
+                meta["rows"] += 1
                 continue
         elif acct_col and (row.get(acct_col) or "").strip():
             raw_aname = row[acct_col].strip()
-            resolved_acct = acct_by_name.get(raw_aname.lower())
+            low_aname = raw_aname.lower()
+            mapped_id = acct_map_ci.get(low_aname)
+            resolved_acct = acct_by_id.get(mapped_id) if mapped_id is not None else acct_by_name.get(low_aname)
             if not resolved_acct:
                 skipped_missing_account_rows += 1
-                skipped_account_counts[raw_aname] = skipped_account_counts.get(raw_aname, 0) + 1
+                meta = skipped_account_meta.setdefault(
+                    raw_aname,
+                    {"rows": 0, "can_create": True, "min_date": "", "max_date": "", "latest_balance": None},
+                )
+                meta["rows"] += 1
+                try:
+                    b_dt = parse_flexible_date(row.get(date_col, ""))
+                    b_val = parse_currency_amount(row.get(bal_col, "0"))
+                    if not meta["min_date"] or b_dt < meta["min_date"]:
+                        meta["min_date"] = b_dt
+                    if not meta["max_date"] or b_dt >= meta["max_date"]:
+                        meta["max_date"] = b_dt
+                        meta["latest_balance"] = b_val
+                except ValueError:
+                    pass
                 continue
         else:
             skipped_missing_account_rows += 1
-            skipped_account_counts["(No Account Matched)"] = skipped_account_counts.get("(No Account Matched)", 0) + 1
+            lbl = "(No Account Matched)"
+            meta = skipped_account_meta.setdefault(
+                lbl, {"rows": 0, "can_create": False, "min_date": "", "max_date": "", "latest_balance": None}
+            )
+            meta["rows"] += 1
             continue
 
         try:
@@ -1310,6 +1565,73 @@ def import_balances_csv(
         ym = b_date[:7]
         if ym > latest_month_by_acct.get(aid, ""):
             latest_month_by_acct[aid] = ym
+
+    skipped_accounts_out: List[Dict[str, Any]] = []
+    for k, meta in sorted(skipped_account_meta.items(), key=lambda item: -item[1]["rows"]):
+        if meta["can_create"]:
+            skipped_accounts_out.append(
+                infer_account_defaults(
+                    k,
+                    rows=meta["rows"],
+                    min_date=meta["min_date"],
+                    max_date=meta["max_date"],
+                    latest_balance=meta["latest_balance"],
+                    from_balances_csv=True,
+                )
+            )
+        else:
+            skipped_accounts_out.append(
+                {
+                    "csv_name": k,
+                    "name": k,
+                    "rows": meta["rows"],
+                    "can_create": False,
+                }
+            )
+
+    report = {
+        "total_csv_rows": len(dict_rows),
+        "ready_count": len(to_upsert),
+        "matched_accounts": sorted(matched_accounts),
+        "skipped_missing_account_count": skipped_missing_account_rows,
+        "skipped_accounts": skipped_accounts_out,
+        "warnings": warnings[:25],
+    }
+    return to_upsert, latest_month_by_acct, report
+
+
+def preview_balances_csv(
+    conn: sqlite3.Connection,
+    csv_text: str,
+    default_account_id: Optional[int] = None,
+    account_map: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    _, _, report = _stage_balances_csv(
+        conn,
+        csv_text=csv_text,
+        default_account_id=default_account_id,
+        account_map=account_map,
+    )
+    return report
+
+
+def import_balances_csv(
+    conn: sqlite3.Connection,
+    csv_text: str,
+    default_account_id: Optional[int] = None,
+    account_map: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """
+    Imports historical balance snapshots from CSV (matches Monarch's `Date,Balance,Account`
+    CSV format as well as generic `Date,Balance` CSVs).
+    SKIPS rows whose `Account` does not exist in Sol rather than failing or creating unwanted accounts.
+    """
+    to_upsert, latest_month_by_acct, report = _stage_balances_csv(
+        conn,
+        csv_text=csv_text,
+        default_account_id=default_account_id,
+        account_map=account_map,
+    )
 
     if to_upsert:
         conn.executemany(
@@ -1330,13 +1652,70 @@ def import_balances_csv(
 
     return {
         "upserted": len(to_upsert),
-        "matched_accounts": sorted(matched_accounts),
-        "skipped_missing_account_count": skipped_missing_account_rows,
-        "skipped_accounts": [
-            {"name": k, "rows": v}
-            for k, v in sorted(skipped_account_counts.items(), key=lambda item: -item[1])
-        ],
-        "warnings": warnings[:25],
+        "matched_accounts": report["matched_accounts"],
+        "skipped_missing_account_count": report["skipped_missing_account_count"],
+        "skipped_accounts": report["skipped_accounts"],
+        "warnings": report["warnings"],
+    }
+
+
+def detect_accounts_from_csv(
+    conn: sqlite3.Connection,
+    csv_text: str,
+    filename: str = "",
+) -> Dict[str, Any]:
+    """
+    Inspects any uploaded CSV (Monarch/Simplifi transactions CSV, Monarch balances CSV,
+    or single-account bank CSV) and returns all missing accounts with smart inferred
+    defaults ready for the Account Setup confirmation screen.
+    """
+    headers, dict_rows = _read_csv_rows_forgiving(csv_text)
+    lower_set = {h.strip().lower() for h in headers}
+
+    # Distinguish balance history CSV (`Date, Balance, [Account]`) from transaction CSV
+    is_balance_csv = (
+        ("balance" in lower_set or "current_balance" in lower_set)
+        and not (lower_set & {"merchant", "payee", "description", "original statement", "debit", "credit"})
+    )
+
+    if is_balance_csv:
+        report = preview_balances_csv(conn, csv_text=csv_text)
+        missing = [s for s in report["skipped_accounts"] if s.get("can_create")]
+        existing = report["matched_accounts"]
+        csv_kind = "balances"
+    else:
+        summary, _, _ = parse_and_stage_csv(conn, csv_text=csv_text, auto_create_categories=False)
+        missing = [s for s in summary["skipped_accounts"] if s.get("can_create")]
+        existing = summary["matched_accounts"]
+        csv_kind = "transactions"
+
+    # Fallback for single-account bank CSVs that have no `Account` column:
+    # propose one account derived from the uploaded filename!
+    if not missing and not existing and dict_rows:
+        stem = re.sub(r"\.csv$", "", (filename or "").strip(), flags=re.IGNORECASE)
+        stem = re.sub(r"[_\-]+", " ", stem).strip()
+        stem = re.sub(r"\s+", " ", stem) or "Imported Account"
+        # Check if an account with this filename-derived name already exists
+        exists_row = conn.execute(
+            "SELECT name FROM accounts WHERE lower(name) = lower(?)",
+            (stem,),
+        ).fetchone()
+        if exists_row:
+            existing = [exists_row["name"]]
+        else:
+            missing = [
+                infer_account_defaults(
+                    stem,
+                    rows=len(dict_rows),
+                    from_balances_csv=is_balance_csv,
+                )
+            ]
+
+    return {
+        "csv_kind": csv_kind,
+        "total_rows": len(dict_rows),
+        "missing_accounts": missing,
+        "existing_accounts": existing,
     }
 
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
 import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
 import { useConfirm } from '../components/ConfirmDialog';
+import CsvAccountSetupModal from '../components/CsvAccountSetupModal';
 import GoogleDriveBackupCard from '../components/GoogleDriveBackupCard';
 import SheetModal from '../components/SheetModal';
 import ZillowPropertiesCard from '../components/ZillowPropertiesCard';
@@ -25,6 +26,7 @@ export default function SettingsView({
   // Collapsible Forms (Progressive Disclosure)
   const [showPlaidKeys, setShowPlaidKeys] = useState(false);
   const [showAddAcct, setShowAddAcct] = useState(false);
+  const [showCsvAccountSetup, setShowCsvAccountSetup] = useState(false);
   const [showRuleForm, setShowRuleForm] = useState(false);
   const [plaidForm, setPlaidForm] = useState({
     plaid_client_id: '',
@@ -794,13 +796,22 @@ export default function SettingsView({
                   Reorder accounts, change types, or attach a Plaid connection to a manual account so Plaid takes over while keeping your imported history and cutoff date.
                 </p>
               </div>
-              <button
-                type="button"
-                className={`btn btn-sm ${showAddAcct ? 'btn-subtle' : 'btn-primary'}`}
-                onClick={() => setShowAddAcct((v) => !v)}
-              >
-                {showAddAcct ? 'Close' : '+ Add Manual Account'}
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowCsvAccountSetup(true)}
+                >
+                  Create from CSV…
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${showAddAcct ? 'btn-subtle' : 'btn-primary'}`}
+                  onClick={() => setShowAddAcct((v) => !v)}
+                >
+                  {showAddAcct ? 'Close' : '+ Add Manual Account'}
+                </button>
+              </div>
             </div>
 
             {showAddAcct && (
@@ -1788,6 +1799,16 @@ export default function SettingsView({
             </div>
           </form>
         </SheetModal>
+      )}
+      {showCsvAccountSetup && (
+        <CsvAccountSetupModal
+          onCreated={async () => {
+            await loadSettingsData();
+            if (onDataChanged) await onDataChanged();
+          }}
+          onClose={() => setShowCsvAccountSetup(false)}
+          notify={notify}
+        />
       )}
     </div>
   );

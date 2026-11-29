@@ -36,6 +36,7 @@ from .csv_service import (
     CSV_PRESETS,
     build_export_bundle_zip,
     commit_csv_import,
+    detect_accounts_from_csv,
     export_balances_csv,
     export_monarch_balances_csv,
     export_monarch_csv,
@@ -43,6 +44,7 @@ from .csv_service import (
     export_transactions_csv,
     import_balances_csv,
     parse_and_stage_csv,
+    preview_balances_csv,
 )
 from .db import connect_db, delete_all_categories, get_db, init_db, seed_default_categories
 from .dedup_service import (
@@ -117,7 +119,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.12.0",
+    version="1.13.0",
     lifespan=lifespan,
 )
 
@@ -144,6 +146,24 @@ class AccountCreatePayload(BaseModel):
     institution_name: Optional[str] = None
     initial_balance: Optional[float] = None
     zillow_zpid: Optional[str] = None
+
+
+class BulkAccountCreateItem(BaseModel):
+    csv_name: Optional[str] = None
+    name: str
+    account_type: str = "checking"
+    tracking_mode: str = "transactions"
+    sync_cadence: str = "manual"
+    sync_day: int = Field(default=1, ge=1, le=28)
+    sync_start_date: Optional[str] = None
+    owner: str = "Joint"
+    mask: Optional[str] = None
+    institution_name: Optional[str] = None
+    initial_balance: Optional[float] = None
+
+
+class BulkAccountCreatePayload(BaseModel):
+    accounts: List[BulkAccountCreateItem]
 
 
 class AccountUpdatePayload(BaseModel):
@@ -1166,6 +1186,106 @@ def api_create_account(payload: AccountCreatePayload):
             )
 
         return {"id": acct_id}
+
+
+@app.post("/api/accounts/bulk-create")
+def api_bulk_create_accounts(payload: BulkAccountCreatePayload):
+    if not payload.accounts:
+        return {"created": [], "existing": [], "account_map": {}}
+
+    created: List[Dict[str, Any]] = []
+    existing: List[Dict[str, Any]] = []
+    account_map: Dict[str, int] = {}
+
+    with get_db() as conn:
+        next_sort_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM accounts").fetchone()
+        next_sort = int(next_sort_row["m"] if next_sort_row else 0)
+
+        for item in payload.accounts:
+            clean_name = (item.name or "").strip()
+            if not clean_name:
+                continue
+
+            csv_key = (item.csv_name or clean_name).strip()
+            dup = conn.execute(
+                "SELECT id, name FROM accounts WHERE lower(name) = lower(?)",
+                (clean_name,),
+            ).fetchone()
+            if dup:
+                aid = int(dup["id"])
+                existing.append({"id": aid, "name": dup["name"], "csv_name": csv_key})
+                account_map[csv_key] = aid
+                continue
+
+            sync_start_clean: Optional[str] = None
+            if item.sync_start_date and item.sync_start_date.strip():
+                cleaned_sd = item.sync_start_date.strip()
+                if not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned_sd):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid Ignore Plaid Before date for '{clean_name}' (use YYYY-MM-DD).",
+                    )
+                sync_start_clean = cleaned_sd
+
+            inst_id: Optional[int] = None
+            if item.institution_name and item.institution_name.strip():
+                iname = item.institution_name.strip()
+                existing_inst = conn.execute(
+                    "SELECT id FROM institutions WHERE provider = 'manual' AND lower(name) = lower(?)",
+                    (iname,),
+                ).fetchone()
+                if existing_inst:
+                    inst_id = int(existing_inst["id"])
+                else:
+                    cur_i = conn.execute(
+                        "INSERT INTO institutions (provider, name, status) VALUES ('manual', ?, 'ok')",
+                        (iname,),
+                    )
+                    inst_id = int(cur_i.lastrowid)
+
+            mask_clean = (item.mask or "").strip()[:4] or None
+            acct_type = (item.account_type or "checking").strip().lower()
+            if acct_type not in ("checking", "savings", "credit", "investment", "loan", "asset"):
+                acct_type = "checking"
+            tracking = item.tracking_mode if item.tracking_mode in ("transactions", "balance_only") else "transactions"
+            cadence = item.sync_cadence if item.sync_cadence in ("daily", "monthly", "manual") else "manual"
+
+            next_sort += 10
+            cur = conn.execute(
+                """
+                INSERT INTO accounts (
+                    institution_id, name, mask, account_type,
+                    tracking_mode, sync_cadence, sync_day, sync_start_date, owner, sort_order
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    inst_id,
+                    clean_name,
+                    mask_clean,
+                    acct_type,
+                    tracking,
+                    cadence,
+                    item.sync_day,
+                    sync_start_clean,
+                    (item.owner or "Joint").strip() or "Joint",
+                    next_sort,
+                ),
+            )
+            aid = int(cur.lastrowid)
+
+            if item.initial_balance is not None:
+                conn.execute(
+                    """
+                    INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+                    VALUES (?, ?, ?, 'manual')
+                    """,
+                    (aid, date.today().strftime("%Y-%m-%d"), round(float(item.initial_balance), 2)),
+                )
+
+            created.append({"id": aid, "name": clean_name, "csv_name": csv_key})
+            account_map[csv_key] = aid
+
+    return {"created": created, "existing": existing, "account_map": account_map}
 
 
 @app.post("/api/accounts/reorder")
@@ -2711,9 +2831,33 @@ def _parse_form_bool(raw_val: Any, default: bool = False) -> bool:
     return str(raw_val).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _parse_optional_account_map(raw_val: Optional[str]) -> Optional[Dict[str, int]]:
+    val = (raw_val or "").strip()
+    if not val:
+        return None
+    try:
+        parsed = json.loads(val)
+        if not isinstance(parsed, dict):
+            return None
+        return {str(k): int(v) for k, v in parsed.items() if k and v is not None}
+    except (ValueError, TypeError):
+        return None
+
+
 @app.get("/api/csv/presets")
 def api_csv_presets():
     return {"presets": CSV_PRESETS}
+
+
+@app.post("/api/csv/detect-accounts")
+async def api_csv_detect_accounts(file: UploadFile = File(...)):
+    raw_bytes = await file.read()
+    csv_text = raw_bytes.decode("utf-8", errors="replace")
+    with get_db() as conn:
+        try:
+            return detect_accounts_from_csv(conn, csv_text=csv_text, filename=file.filename or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/csv/preview")
@@ -2739,10 +2883,12 @@ async def api_csv_preview(
     auto_create_categories: str = Form("true"),
     clear_existing_categories: str = Form("false"),
     skip_dedup: str = Form("false"),
+    account_map_json: str = Form(""),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
     resolved_acct_id = _parse_optional_account_id(account_id)
+    acct_map = _parse_optional_account_map(account_map_json)
     custom = {
         "date_col": date_col,
         "merchant_col": merchant_col,
@@ -2771,6 +2917,7 @@ async def api_csv_preview(
                 auto_create_categories=_parse_form_bool(auto_create_categories, True),
                 clear_existing_categories=_parse_form_bool(clear_existing_categories, False),
                 skip_dedup=_parse_form_bool(skip_dedup, False),
+                account_map=acct_map,
             )
             return {
                 "summary": summary,
@@ -2807,10 +2954,12 @@ async def api_csv_commit(
     skip_dedup: str = Form("false"),
     merge_matched_duplicates: str = Form("true"),
     set_sync_cutoff: str = Form("false"),
+    account_map_json: str = Form(""),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
     resolved_acct_id = _parse_optional_account_id(account_id)
+    acct_map = _parse_optional_account_map(account_map_json)
     custom = {
         "date_col": date_col,
         "merchant_col": merchant_col,
@@ -2842,6 +2991,29 @@ async def api_csv_commit(
                 skip_dedup=_parse_form_bool(skip_dedup, False),
                 merge_matched_duplicates=_parse_form_bool(merge_matched_duplicates, True),
                 set_sync_cutoff=_parse_form_bool(set_sync_cutoff, False),
+                account_map=acct_map,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/csv/balances/preview")
+async def api_csv_balances_preview(
+    file: UploadFile = File(...),
+    account_id: str = Form(""),
+    account_map_json: str = Form(""),
+):
+    raw_bytes = await file.read()
+    csv_text = raw_bytes.decode("utf-8", errors="replace")
+    resolved_acct_id = _parse_optional_account_id(account_id)
+    acct_map = _parse_optional_account_map(account_map_json)
+    with get_db() as conn:
+        try:
+            return preview_balances_csv(
+                conn,
+                csv_text=csv_text,
+                default_account_id=resolved_acct_id,
+                account_map=acct_map,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2851,13 +3023,20 @@ async def api_csv_commit(
 async def api_csv_balances(
     file: UploadFile = File(...),
     account_id: str = Form(""),
+    account_map_json: str = Form(""),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
     resolved_acct_id = _parse_optional_account_id(account_id)
+    acct_map = _parse_optional_account_map(account_map_json)
     with get_db() as conn:
         try:
-            return import_balances_csv(conn, csv_text=csv_text, default_account_id=resolved_acct_id)
+            return import_balances_csv(
+                conn,
+                csv_text=csv_text,
+                default_account_id=resolved_acct_id,
+                account_map=acct_map,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

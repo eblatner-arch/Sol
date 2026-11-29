@@ -573,7 +573,7 @@ def test_monarch_and_simplifi_csv_import_export_bundles_and_category_plan_visibi
         )
         assert res["inserted"] == 5
         assert res["skipped_missing_account_count"] == 1
-        assert res["skipped_accounts"] == [{"name": "Closed Old Card", "rows": 1}]
+        assert [(s["name"], s["rows"]) for s in res["skipped_accounts"]] == [("Closed Old Card", 1)]
         assert res["categories_created"] == 5
 
         # Verify 'Property Tax/Sewer' stayed intact and 'Transfer' marked is_transfer=1
@@ -1892,6 +1892,174 @@ def test_manual_account_plaid_takeover_preserves_imports_and_cutoff(tmp_path, mo
             assert cc_row["sync_cadence"] == "daily"
             # No duplicate account was created!
             assert conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 2
+
+
+def test_csv_account_detection_setup_and_import_workflow(tmp_path, monkeypatch):
+    """
+    Verifies the end-to-end Monarch CSV -> Account Setup confirmation -> Bulk Create -> Import flow
+    for both Transactions CSV and Balance History CSV (including renamed accounts via account_map_json).
+    """
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from sol.backend.main import app
+
+    db_file = tmp_path / "csv_setup_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    monarch_tx_csv = "\n".join(
+        [
+            "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner",
+            "2026-03-10,Whole Foods,Groceries,Chase Sapphire Reserve (...4821),WHOLEFDS #102,, -95.40,,Joint",
+            "2026-03-15,Employer Payroll,Paycheck,BOA Checking,DIRECT DEP,, 4200.00,,Eric",
+            "2026-03-20,Dividend Reinvest,Interest & Dividends,Vanguard 401(k),VANGUARD DIV,, 125.00,,Joint",
+        ]
+    )
+
+    monarch_bal_csv = "\n".join(
+        [
+            "Date,Balance,Account",
+            "2026-02-28,-418000.00,Rocket Mortgage",
+            "2026-03-31,-415000.00,Rocket Mortgage",
+            "2026-03-31,12500.00,BOA Checking",
+        ]
+    )
+
+    with TestClient(app) as client:
+        # 1. Preview Monarch Transactions CSV with 0 accounts in Sol
+        prev = client.post(
+            "/api/csv/preview",
+            files={"file": ("monarch_transactions.csv", monarch_tx_csv.encode("utf-8"), "text/csv")},
+            data={"preset": "monarch"},
+        )
+        assert prev.status_code == 200
+        skipped = prev.json()["summary"]["skipped_accounts"]
+        assert len(skipped) == 3
+        by_csv = {s["csv_name"]: s for s in skipped}
+        assert by_csv["Chase Sapphire Reserve (...4821)"]["inferred_account_type"] == "credit"
+        assert by_csv["Chase Sapphire Reserve (...4821)"]["inferred_institution_name"] == "Chase"
+        assert by_csv["Chase Sapphire Reserve (...4821)"]["inferred_mask"] == "4821"
+        assert by_csv["Chase Sapphire Reserve (...4821)"]["can_create"] is True
+
+        assert by_csv["BOA Checking"]["inferred_account_type"] == "checking"
+        assert by_csv["BOA Checking"]["inferred_institution_name"] == "Bank of America"
+        assert by_csv["BOA Checking"]["inferred_owner"] == "Eric"
+
+        assert by_csv["Vanguard 401(k)"]["inferred_account_type"] == "investment"
+        assert by_csv["Vanguard 401(k)"]["inferred_institution_name"] == "Vanguard"
+
+        # Standalone detect-accounts endpoint also works cleanly
+        det = client.post(
+            "/api/csv/detect-accounts",
+            files={"file": ("monarch_transactions.csv", monarch_tx_csv.encode("utf-8"), "text/csv")},
+        )
+        assert det.status_code == 200
+        assert det.json()["csv_kind"] == "transactions"
+        assert len(det.json()["missing_accounts"]) == 3
+
+        # 2. Confirm & bulk-create accounts (renaming "BOA Checking" -> "Primary Checking" + setting cutoffs!)
+        bulk_resp = client.post(
+            "/api/accounts/bulk-create",
+            json={
+                "accounts": [
+                    {
+                        "csv_name": "Chase Sapphire Reserve (...4821)",
+                        "name": "Chase Sapphire Reserve (...4821)",
+                        "account_type": "credit",
+                        "institution_name": "Chase",
+                        "mask": "4821",
+                        "tracking_mode": "transactions",
+                        "sync_start_date": "2026-03-10",
+                    },
+                    {
+                        "csv_name": "BOA Checking",
+                        "name": "Primary Checking",
+                        "account_type": "checking",
+                        "institution_name": "Bank of America",
+                        "tracking_mode": "transactions",
+                        "sync_start_date": "2026-03-15",
+                        "owner": "Eric",
+                    },
+                    {
+                        "csv_name": "Vanguard 401(k)",
+                        "name": "Vanguard 401(k)",
+                        "account_type": "investment",
+                        "institution_name": "Vanguard",
+                        "tracking_mode": "transactions",
+                    },
+                ]
+            },
+        )
+        assert bulk_resp.status_code == 200
+        bulk = bulk_resp.json()
+        assert len(bulk["created"]) == 3
+        acct_map = bulk["account_map"]
+        assert set(acct_map.keys()) == {
+            "Chase Sapphire Reserve (...4821)",
+            "BOA Checking",
+            "Vanguard 401(k)",
+        }
+
+        # 3. Commit Transactions CSV using account_map_json -> all 3 rows import, 0 skipped!
+        commit_resp = client.post(
+            "/api/csv/commit",
+            files={"file": ("monarch_transactions.csv", monarch_tx_csv.encode("utf-8"), "text/csv")},
+            data={"preset": "monarch", "account_map_json": json.dumps(acct_map)},
+        )
+        assert commit_resp.status_code == 200
+        cjson = commit_resp.json()
+        assert cjson["inserted"] == 3
+        assert cjson["skipped_missing_account_count"] == 0
+
+        # 4. Preview Monarch Balance CSV -> BOA Checking matches via account_map, Rocket Mortgage detected!
+        bprev = client.post(
+            "/api/csv/balances/preview",
+            files={"file": ("monarch_balances.csv", monarch_bal_csv.encode("utf-8"), "text/csv")},
+            data={"account_map_json": json.dumps(acct_map)},
+        )
+        assert bprev.status_code == 200
+        bp = bprev.json()
+        assert bp["ready_count"] == 1
+        assert bp["matched_accounts"] == ["Primary Checking"]
+        assert len(bp["skipped_accounts"]) == 1
+        rm = bp["skipped_accounts"][0]
+        assert rm["csv_name"] == "Rocket Mortgage"
+        assert rm["inferred_account_type"] == "loan"
+        assert rm["inferred_institution_name"] == "Rocket Mortgage"
+        assert rm["inferred_tracking_mode"] == "balance_only"
+        assert rm["latest_balance"] == -415000.0
+
+        # Create Rocket Mortgage & import all 3 balance snapshots
+        bulk2 = client.post(
+            "/api/accounts/bulk-create",
+            json={
+                "accounts": [
+                    {
+                        "csv_name": "Rocket Mortgage",
+                        "name": "Rocket Mortgage",
+                        "account_type": "loan",
+                        "institution_name": "Rocket Mortgage",
+                        "tracking_mode": "balance_only",
+                    }
+                ]
+            },
+        )
+        assert bulk2.status_code == 200
+        acct_map.update(bulk2.json()["account_map"])
+
+        bimp = client.post(
+            "/api/csv/balances",
+            files={"file": ("monarch_balances.csv", monarch_bal_csv.encode("utf-8"), "text/csv")},
+            data={"account_map_json": json.dumps(acct_map)},
+        )
+        assert bimp.status_code == 200
+        assert bimp.json()["upserted"] == 3
+        assert bimp.json()["skipped_missing_account_count"] == 0
+
 
 
 
