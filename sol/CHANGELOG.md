@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.2
+- **Safari-Safe Drawer Swipe:** You can now swipe right from anywhere in the left ~70% of the screen (or across the top header) to pull out the hamburger menu without touching iOS Safari's reserved 0–22px browser-back bezel. Automatically stays out of the way of swipeable transaction rows, horizontal pill rails, tables, and form inputs, and locks horizontal overscroll (`overscroll-behavior-x: none`).
+
 ## 1.6.1
 - **Fixed Inconsistent / Broken Delete Buttons in Home Assistant Ingress:** Replaced all 11 native `window.confirm()` browser popups (which iOS Safari / Home Assistant iframes inconsistently suppress and silently return `false` for) with a dedicated in-app swipe-to-dismiss `ConfirmDialog` sheet. Every delete, merge, and reset action now responds reliably on the first tap.
 

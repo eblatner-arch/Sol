@@ -69,7 +69,7 @@ export default function SwipeableTxRow({
     .filter(Boolean);
 
   return (
-    <div style={{ position: 'relative', overflow: 'hidden', borderBottom: '1px solid var(--border-hairline)' }}>
+    <div className="swipe-tx-row" style={{ position: 'relative', overflow: 'hidden', borderBottom: '1px solid var(--border-hairline)' }}>
       {/* Underneath Swipe Tray (Right = Review, Left = Categorize / Split / Hide Budget) */}
       <div
         aria-hidden="true"

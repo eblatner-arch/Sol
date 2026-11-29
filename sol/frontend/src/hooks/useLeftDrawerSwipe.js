@@ -2,22 +2,48 @@ import { useEffect, useRef, useState } from 'react';
 
 const DRAWER_WIDTH = 276;
 
+function isHorizontallyScrollable(el) {
+  let node = el;
+  while (node && node !== document.body) {
+    if (node.classList?.contains('pill-rail') || node.classList?.contains('segmented') || node.classList?.contains('table-wrap')) {
+      if (node.scrollWidth > node.clientWidth + 4) return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 /**
- * Interactive slide-out left navigation drawer gesture:
- * - Swipe right from the left edge (<= 38px) when closed to interactively pull out the menu
- * - Swipe left anywhere when open to smoothly dismiss the drawer
+ * Safari-friendly slide-out left navigation drawer gesture:
+ * - Swipe right from ANYWHERE on the page (no need to touch iOS Safari's reserved 0–22px back bezel!)
+ *   except inside swipeable transaction rows, horizontally-scrollable rails/tables, or form controls.
+ * - Swiping right across the topbar always opens the drawer even on the Transactions screen.
+ * - Swipe left anywhere when open to smoothly close the drawer.
+ * - Uses non-passive touchmove with preventDefault() once locked horizontally to prevent Safari bounce/back hijack.
  */
 export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
   const ref = useRef({ active: false, locked: false, mode: null, startX: 0, startY: 0, startTime: 0 });
-  const [dragOffset, setDragOffset] = useState(null); // null = idle; number in [0, DRAWER_WIDTH] = current open px
+  const [dragOffset, setDragOffset] = useState(null);
 
   useEffect(() => {
     function onTouchStart(e) {
       if (e.touches.length !== 1) return;
       if (document.querySelector('.sheet-backdrop')) return;
       const t = e.touches[0];
+      const target = e.target;
 
-      if (!isOpen && t.clientX > 38) return;
+      if (!isOpen) {
+        // Ignore Safari's OS-reserved bezel edge (0..18px) when starting on a tx row,
+        // and allow comfortable mid-screen right-swipes (starting anywhere up to 75% screen width)
+        // so users never have to trigger iOS Safari's back gesture!
+        const inTopbar = Boolean(target?.closest?.('.topbar'));
+        if (!inTopbar) {
+          if (target?.closest?.('.swipe-tx-row')) return;
+          if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+          if (isHorizontallyScrollable(target)) return;
+          if (t.clientX > Math.max(220, window.innerWidth * 0.72)) return;
+        }
+      }
 
       ref.current = {
         active: true,
@@ -37,9 +63,9 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
       const dy = t.clientY - s.startY;
 
       if (!s.locked) {
-        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-        const validDir = (s.mode === 'opening' && dx > 8) || (s.mode === 'closing' && dx < -8);
-        if (validDir && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        const validDir = (s.mode === 'opening' && dx > 10) || (s.mode === 'closing' && dx < -10);
+        if (validDir && Math.abs(dx) > Math.abs(dy) * 1.45) {
           s.locked = true;
         } else {
           s.active = false;
@@ -47,6 +73,8 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
           return;
         }
       }
+
+      if (e.cancelable) e.preventDefault();
 
       if (s.mode === 'opening') {
         setDragOffset(Math.min(DRAWER_WIDTH, Math.max(0, dx)));
@@ -64,10 +92,10 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
       setDragOffset((prev) => {
         if (prev === null) return null;
         if (s.mode === 'opening') {
-          if (prev > DRAWER_WIDTH * 0.34 || (prev > 42 && prev / elapsed > 0.4)) {
+          if (prev > DRAWER_WIDTH * 0.3 || (prev > 44 && prev / elapsed > 0.38)) {
             setTimeout(() => onOpen(), 0);
           }
-        } else if (prev < DRAWER_WIDTH * 0.68 || (DRAWER_WIDTH - prev > 42 && (DRAWER_WIDTH - prev) / elapsed > 0.4)) {
+        } else if (prev < DRAWER_WIDTH * 0.7 || (DRAWER_WIDTH - prev > 44 && (DRAWER_WIDTH - prev) / elapsed > 0.38)) {
           setTimeout(() => onClose(), 0);
         }
         return null;
@@ -75,7 +103,7 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
     }
 
     window.addEventListener('touchstart', onTouchStart, { passive: true });
-    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
     window.addEventListener('touchcancel', onTouchEnd, { passive: true });
     return () => {
