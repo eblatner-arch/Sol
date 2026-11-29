@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,11 @@ from .budget_service import (
     upsert_monthly_budget,
 )
 from .config import get_settings
+from .continuity_service import (
+    build_family_financial_guide_html,
+    export_accounts_directory_csv,
+    export_recurring_csv,
+)
 from .crypto import decrypt_secret, encrypt_secret
 from .csv_service import (
     CSV_PRESETS,
@@ -109,7 +114,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.8.0",
+    version="1.9.0",
     lifespan=lifespan,
 )
 
@@ -147,7 +152,13 @@ class AccountUpdatePayload(BaseModel):
     sync_start_date: Optional[str] = None
     owner: Optional[str] = None
     is_hidden: Optional[int] = None
+    sort_order: Optional[int] = None
+    institution_name: Optional[str] = None
     zillow_zpid: Optional[str] = None
+
+
+class AccountReorderPayload(BaseModel):
+    ordered_ids: List[int]
 
 
 class DuplicateMergePayload(BaseModel):
@@ -422,7 +433,7 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             ORDER BY ab2.balance_date DESC, ab2.id DESC
             LIMIT 1
         )
-        ORDER BY a.is_hidden ASC, a.account_type ASC, a.name ASC
+        ORDER BY a.is_hidden ASC, a.sort_order ASC, a.account_type ASC, a.name ASC
         """
     ).fetchall()
     out: List[Dict[str, Any]] = []
@@ -933,13 +944,16 @@ def api_create_account(payload: AccountCreatePayload):
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        next_sort_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 10 AS next_ord FROM accounts").fetchone()
+        next_sort = int(next_sort_row["next_ord"] if next_sort_row else 10)
+
         cur = conn.execute(
             """
             INSERT INTO accounts (
                 institution_id, name, mask, account_type,
                 tracking_mode, sync_cadence, sync_day, owner,
-                zillow_zpid, zillow_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                sort_order, zillow_zpid, zillow_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 inst_id,
@@ -950,6 +964,7 @@ def api_create_account(payload: AccountCreatePayload):
                 payload.sync_cadence,
                 payload.sync_day,
                 payload.owner or "Joint",
+                next_sort,
                 zpid_clean,
                 zillow_url,
             ),
@@ -969,11 +984,24 @@ def api_create_account(payload: AccountCreatePayload):
         return {"id": acct_id}
 
 
+@app.post("/api/accounts/reorder")
+def api_reorder_accounts(payload: AccountReorderPayload):
+    if not payload.ordered_ids:
+        return {"reordered": 0}
+    with get_db() as conn:
+        for idx, aid in enumerate(payload.ordered_ids, start=1):
+            conn.execute(
+                "UPDATE accounts SET sort_order = ? WHERE id = ?",
+                (idx * 10, int(aid)),
+            )
+    return {"reordered": len(payload.ordered_ids)}
+
+
 @app.patch("/api/accounts/{account_id}")
 def api_update_account(account_id: int, payload: AccountUpdatePayload):
     fields = []
     params: List[Any] = []
-    for key in ("name", "mask", "account_type", "tracking_mode", "sync_cadence", "sync_day", "owner", "is_hidden"):
+    for key in ("name", "mask", "account_type", "tracking_mode", "sync_cadence", "sync_day", "owner", "is_hidden", "sort_order"):
         val = getattr(payload, key)
         if val is not None:
             fields.append(f"{key} = ?")
@@ -1000,10 +1028,43 @@ def api_update_account(account_id: int, payload: AccountUpdatePayload):
             params.append(None)
             fields.append("zillow_url = ?")
             params.append(None)
-    if not fields:
-        return {"updated": False}
-    params.append(account_id)
+
     with get_db() as conn:
+        if payload.institution_name is not None:
+            iname = payload.institution_name.strip()
+            cur_row = conn.execute(
+                """
+                SELECT a.institution_id, i.provider
+                FROM accounts a
+                LEFT JOIN institutions i ON i.id = a.institution_id
+                WHERE a.id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+            # Only reassign institution_id for non-Plaid accounts (Plaid accounts stay bound to their Plaid Item)
+            if cur_row and cur_row["provider"] != "plaid":
+                if not iname:
+                    fields.append("institution_id = ?")
+                    params.append(None)
+                else:
+                    existing_inst = conn.execute(
+                        "SELECT id FROM institutions WHERE provider = 'manual' AND lower(name) = lower(?)",
+                        (iname,),
+                    ).fetchone()
+                    if existing_inst:
+                        new_inst_id = int(existing_inst["id"])
+                    else:
+                        cur_i = conn.execute(
+                            "INSERT INTO institutions (provider, name, status) VALUES ('manual', ?, 'ok')",
+                            (iname,),
+                        )
+                        new_inst_id = int(cur_i.lastrowid)
+                    fields.append("institution_id = ?")
+                    params.append(new_inst_id)
+
+        if not fields:
+            return {"updated": False}
+        params.append(account_id)
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", params)
     return {"updated": True}
 
@@ -2696,6 +2757,43 @@ def api_export_balances_csv(account_id: Optional[int] = Query(default=None)):
     with get_db() as conn:
         csv_data = export_balances_csv(conn, account_id=account_id)
     filename = f"sol-balances-{date.today().isoformat()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/family-guide.html")
+def api_export_family_guide_html(download: bool = Query(default=False)):
+    day_str = date.today().isoformat()
+    with get_db() as conn:
+        html_doc = build_family_financial_guide_html(conn, backup_date=day_str)
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="00-START-HERE-Family-Financial-Guide-{day_str}.html"'
+    return HTMLResponse(content=html_doc, headers=headers)
+
+
+@app.get("/api/export/accounts-directory.csv")
+def api_export_accounts_directory_csv():
+    day_str = date.today().isoformat()
+    with get_db() as conn:
+        csv_data = export_accounts_directory_csv(conn)
+    filename = f"Accounts-Directory-{day_str}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/recurring.csv")
+def api_export_recurring_csv():
+    day_str = date.today().isoformat()
+    with get_db() as conn:
+        csv_data = export_recurring_csv(conn)
+    filename = f"Recurring-Bills-and-Subscriptions-{day_str}.csv"
     return PlainTextResponse(
         content=csv_data,
         media_type="text/csv; charset=utf-8",

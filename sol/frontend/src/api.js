@@ -137,6 +137,8 @@ export const api = {
     request('/accounts', { method: 'POST', body: JSON.stringify(payload) }),
   updateAccount: (id, payload) =>
     request(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  reorderAccounts: (orderedIds) =>
+    request('/accounts/reorder', { method: 'POST', body: JSON.stringify({ ordered_ids: orderedIds }) }),
   deleteAccount: (id) =>
     request(`/accounts/${id}`, { method: 'DELETE' }),
   clearAccountTombstones: (id) =>

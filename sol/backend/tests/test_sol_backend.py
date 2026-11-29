@@ -1204,6 +1204,9 @@ def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypa
         assert last_res["backup_date"] == "2026-11-29"
         uploaded_names = {u["name"] for u in last_res["uploaded"]}
         assert uploaded_names == {
+            "00-START-HERE-Family-Financial-Guide.html",
+            "Accounts-Directory-2026-11-29.csv",
+            "Recurring-Bills-and-Subscriptions-2026-11-29.csv",
             "sol-2026-11-29.backup",
             "sol-monarch-2026-11-29.zip",
             "sol-monarch-transactions-2026-11-29.csv",
@@ -1390,6 +1393,115 @@ def test_zillow_property_tracking_monthly_cadence_and_net_worth(tmp_path, monkey
 
         dash2 = client.get("/api/dashboard").json()
         assert dash2["net_worth"]["current_net_worth"] == 142500.0
+
+
+def test_account_reorder_type_change_and_family_continuity_exports(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. Reordering accounts via POST /api/accounts/reorder persists order in GET /api/accounts.
+    2. Changing account_type and institution_name via PATCH /api/accounts/{id} updates cleanly.
+    3. GET /api/export/family-guide.html, /api/export/accounts-directory.csv, and /api/export/recurring.csv
+       include all accounts (with where they are held), recurring bills (autopay vs manual + schedule),
+       and Monarch/Simplifi continuation instructions.
+    """
+    from fastapi.testclient import TestClient
+
+    from sol.backend.main import app
+
+    db_file = tmp_path / "continuity_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    with TestClient(app) as client:
+        a1 = client.post(
+            "/api/accounts",
+            json={"name": "Checking", "institution_name": "Chase", "account_type": "checking", "initial_balance": 5000.0},
+        ).json()["id"]
+        a2 = client.post(
+            "/api/accounts",
+            json={"name": "Retirement", "institution_name": "Vanguard", "account_type": "savings", "initial_balance": 120000.0},
+        ).json()["id"]
+        a3 = client.post(
+            "/api/accounts",
+            json={"name": "Home Loan", "institution_name": "Rocket Mortgage", "account_type": "loan", "initial_balance": -450000.0},
+        ).json()["id"]
+
+        # Reorder to [a3, a1, a2]
+        r = client.post("/api/accounts/reorder", json={"ordered_ids": [a3, a1, a2]})
+        assert r.status_code == 200
+        ids = [a["id"] for a in client.get("/api/accounts").json()["accounts"]]
+        assert ids == [a3, a1, a2]
+
+        # Change account_type from savings -> investment and update institution_name
+        r = client.patch(
+            f"/api/accounts/{a2}",
+            json={"account_type": "investment", "institution_name": "Fidelity Investments"},
+        )
+        assert r.status_code == 200
+        accts = {a["id"]: a for a in client.get("/api/accounts").json()["accounts"]}
+        assert accts[a2]["account_type"] == "investment"
+        assert accts[a2]["institution_name"] == "Fidelity Investments"
+
+        # Add 2 recurring bills (1 autopay, 1 manual pay quarterly)
+        assert client.post(
+            "/api/bills",
+            json={
+                "name": "Netflix",
+                "expected_amount": 22.99,
+                "frequency": "monthly",
+                "due_day": 15,
+                "is_autopay": 1,
+                "is_subscription": 1,
+                "account_id": a1,
+            },
+        ).status_code == 200
+        assert client.post(
+            "/api/bills",
+            json={
+                "name": "Property Tax",
+                "expected_amount": 2600.0,
+                "frequency": "monthly",
+                "interval_count": 3,
+                "anchor_date": "2026-02-01",
+                "is_autopay": 0,
+                "is_subscription": 0,
+                "account_id": a1,
+            },
+        ).status_code == 200
+
+        # Check Accounts Directory CSV
+        dir_resp = client.get("/api/export/accounts-directory.csv")
+        assert dir_resp.status_code == 200
+        dir_csv = dir_resp.text
+        assert "Institution (Where Held)" in dir_csv
+        assert "Fidelity Investments" in dir_csv
+        assert "Rocket Mortgage" in dir_csv
+        assert "Investment / Retirement" in dir_csv
+
+        # Check Recurring CSV
+        rec_resp = client.get("/api/export/recurring.csv")
+        assert rec_resp.status_code == 200
+        rec_csv = rec_resp.text
+        assert "Netflix" in rec_csv
+        assert "Property Tax" in rec_csv
+        assert "No (Manual Pay)" in rec_csv
+        assert "Yes (Autopay)" in rec_csv
+        assert "Quarterly" in rec_csv
+
+        # Check Family Financial Guide HTML
+        guide_resp = client.get("/api/export/family-guide.html")
+        assert guide_resp.status_code == 200
+        html_body = guide_resp.text
+        assert "Household Financial Guide" in html_body
+        assert "Fidelity Investments" in html_body
+        assert "Rocket Mortgage" in html_body
+        assert "Property Tax" in html_body
+        assert "Bills NOT on Autopay" in html_body
+        assert "Monarch Money" in html_body
+        assert "Quicken Simplifi" in html_body
+
 
 
 

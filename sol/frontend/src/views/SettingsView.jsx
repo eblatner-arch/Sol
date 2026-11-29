@@ -236,6 +236,20 @@ export default function SettingsView({
     }
   }
 
+  async function handleMoveAccount(index, delta) {
+    const target = index + delta;
+    if (target < 0 || target >= accounts.length) return;
+    const reordered = [...accounts];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(target, 0, moved);
+    try {
+      await api.reorderAccounts(reordered.map((a) => a.id));
+      if (onDataChanged) await onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
   async function handleDeleteAccount(acct) {
     const ok = await confirm({
       title: `Remove "${acct.name}"?`,
@@ -758,9 +772,34 @@ export default function SettingsView({
                   No accounts yet. Link a bank above or add a manual account.
                 </div>
               ) : (
-                accounts.map((a) => (
+                accounts.map((a, idx) => (
                   <div key={a.id} className="account-card-row" style={{ opacity: a.is_hidden ? 0.55 : 1 }}>
                     <div className="account-card-top">
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          style={{ padding: '2px 7px', lineHeight: 1.1, fontSize: 11 }}
+                          disabled={idx === 0}
+                          onClick={() => handleMoveAccount(idx, -1)}
+                          aria-label={`Move ${a.name} up`}
+                          title="Move up"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          style={{ padding: '2px 7px', lineHeight: 1.1, fontSize: 11 }}
+                          disabled={idx === accounts.length - 1}
+                          onClick={() => handleMoveAccount(idx, 1)}
+                          aria-label={`Move ${a.name} down`}
+                          title="Move down"
+                        >
+                          ↓
+                        </button>
+                      </div>
+
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <input
                           key={`an-${a.id}-${a.name}`}
@@ -774,7 +813,7 @@ export default function SettingsView({
                           }}
                         />
                         <div style={{ fontSize: 12, color: 'var(--ink-muted)', paddingLeft: 4, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                          <span>{a.account_type} · {a.institution_name || 'Manual'}{a.mask ? ` ··${a.mask}` : ''}</span>
+                          <span>{a.institution_name || (a.zillow_zpid ? 'Zillow' : 'Manual')}{a.mask ? ` ··${a.mask}` : ''}</span>
                           {a.dismissed_tx_count > 0 && (
                             <button
                               type="button"
@@ -807,6 +846,42 @@ export default function SettingsView({
                     </div>
 
                     <div className="account-card-controls">
+                      <div className="field">
+                        <label>Account Type</label>
+                        <select
+                          className="select"
+                          style={{ padding: '6px 9px', fontSize: 13 }}
+                          value={a.account_type || 'checking'}
+                          onChange={(e) => patchAccount(a.id, { account_type: e.target.value })}
+                        >
+                          <option value="checking">Checking</option>
+                          <option value="savings">Savings</option>
+                          <option value="credit">Credit Card</option>
+                          <option value="investment">Investment / Retirement</option>
+                          <option value="loan">Loan / Mortgage</option>
+                          <option value="asset">Real Estate / Asset</option>
+                        </select>
+                      </div>
+
+                      {a.institution_provider !== 'plaid' && (
+                        <div className="field">
+                          <label>Where Held (Bank / Provider)</label>
+                          <input
+                            key={`inst-${a.id}-${a.institution_name || ''}`}
+                            className="input"
+                            style={{ padding: '6px 9px', fontSize: 13 }}
+                            placeholder="e.g. Vanguard, Chase, Zillow"
+                            defaultValue={a.institution_name || ''}
+                            onBlur={(e) => {
+                              const nextVal = e.target.value.trim();
+                              if (nextVal !== (a.institution_name || '')) {
+                                patchAccount(a.id, { institution_name: nextVal });
+                              }
+                            }}
+                          />
+                        </div>
+                      )}
+
                       <div className="field">
                         <label>Tracking</label>
                         <select
@@ -1225,6 +1300,31 @@ export default function SettingsView({
             }}
             notify={notify}
           />
+
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Family Financial Guide &amp; Continuity Packet</h2>
+                <p className="panel-subtitle">
+                  A plain-English guide listing every account &amp; where it is held, every recurring bill/subscription (autopay vs. manual), our budget categories, and step-by-step instructions to continue in Monarch Money or Quicken Simplifi. Automatically included in every daily Google Drive backup.
+                </p>
+              </div>
+            </div>
+            <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <a className="btn btn-primary" href="./api/export/family-guide.html" target="_blank" rel="noreferrer" style={{ textDecoration: 'none' }}>
+                Open Family Financial Guide (View / Print PDF) ↗
+              </a>
+              <a className="btn btn-subtle" href="./api/export/family-guide.html?download=1" download style={{ textDecoration: 'none' }}>
+                ⬇ Download Guide (.html)
+              </a>
+              <a className="btn btn-subtle" href="./api/export/accounts-directory.csv" download style={{ textDecoration: 'none' }}>
+                ↓ Accounts Directory (.csv)
+              </a>
+              <a className="btn btn-subtle" href="./api/export/recurring.csv" download style={{ textDecoration: 'none' }}>
+                ↓ Recurring Bills &amp; Subs (.csv)
+              </a>
+            </div>
+          </section>
 
           <section className="panel">
             <div className="panel-header">

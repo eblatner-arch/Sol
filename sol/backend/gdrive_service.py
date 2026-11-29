@@ -41,6 +41,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import Settings, get_settings
+from .continuity_service import (
+    build_family_financial_guide_html,
+    export_accounts_directory_csv,
+    export_recurring_csv,
+)
 from .crypto import decrypt_secret, encrypt_secret
 from .csv_service import build_export_bundle_zip, export_monarch_csv, export_simplifi_csv
 from .db import connect_db, init_db
@@ -54,7 +59,7 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 DEVICE_URL = "https://oauth2.googleapis.com/device/code"
 
 DATE_FOLDER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-BACKUP_VERSION = "1.7.0"
+BACKUP_VERSION = "1.9.0"
 
 _STATE_LOCK = threading.RLock()
 _BACKUP_LOCK = threading.Lock()
@@ -698,15 +703,19 @@ def build_daily_backup_artifacts(
     backup_date: Optional[str] = None,
 ) -> Tuple[str, List[Tuple[str, str, bytes]], Dict[str, Any]]:
     """
-    Generates all 5 files for a daily snapshot:
-      1. Full `.backup` archive (hot SQLite DB + `.secret_key` + `manifest.json`)
-      2. Monarch Money full `.zip` (combined + per-account transactions & balances)
-      3. Monarch Money combined transactions `.csv`
-      4. Quicken Simplifi full `.zip` (combined + per-account import templates & full CSVs)
-      5. Quicken Simplifi combined transactions `.csv`
+    Generates all 8 files for a daily snapshot:
+      1. `00-START-HERE-Family-Financial-Guide.html` — Human-readable spouse/family continuity guide
+      2. `Accounts-Directory-YYYY-MM-DD.csv` — Complete directory of all accounts & where they are held
+      3. `Recurring-Bills-and-Subscriptions-YYYY-MM-DD.csv` — All recurring bills, schedules & autopay status
+      4. `sol-YYYY-MM-DD.backup` — Full hot SQLite DB + `.secret_key` + `manifest.json`
+      5. `sol-monarch-YYYY-MM-DD.zip` — Monarch Money full bundle (combined + per-account tx & balances)
+      6. `sol-monarch-transactions-YYYY-MM-DD.csv` — Monarch Money combined transactions CSV
+      7. `sol-simplifi-YYYY-MM-DD.zip` — Quicken Simplifi full bundle (per-account import templates + full)
+      8. `sol-simplifi-transactions-YYYY-MM-DD.csv` — Quicken Simplifi combined transactions CSV
     """
     s = settings or get_settings()
     day_str = backup_date or date.today().isoformat()
+    ref_d = date.fromisoformat(day_str)
 
     backup_bytes, manifest = build_full_backup_archive(
         db_path=s.database_path,
@@ -716,6 +725,9 @@ def build_daily_backup_artifacts(
 
     conn = connect_db(s.database_path)
     try:
+        family_guide_html = build_family_financial_guide_html(conn, backup_date=day_str).encode("utf-8")
+        accounts_dir_csv = export_accounts_directory_csv(conn).encode("utf-8")
+        recurring_csv = export_recurring_csv(conn, ref_date=ref_d).encode("utf-8")
         monarch_zip = build_export_bundle_zip(conn, fmt="monarch")
         monarch_csv = export_monarch_csv(conn, account_id=None).encode("utf-8")
         simplifi_zip = build_export_bundle_zip(conn, fmt="simplifi")
@@ -724,6 +736,9 @@ def build_daily_backup_artifacts(
         conn.close()
 
     artifacts: List[Tuple[str, str, bytes]] = [
+        ("00-START-HERE-Family-Financial-Guide.html", "text/html", family_guide_html),
+        (f"Accounts-Directory-{day_str}.csv", "text/csv", accounts_dir_csv),
+        (f"Recurring-Bills-and-Subscriptions-{day_str}.csv", "text/csv", recurring_csv),
         (f"sol-{day_str}.backup", "application/octet-stream", backup_bytes),
         (f"sol-monarch-{day_str}.zip", "application/zip", monarch_zip),
         (f"sol-monarch-transactions-{day_str}.csv", "text/csv", monarch_csv),

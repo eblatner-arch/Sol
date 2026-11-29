@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.0
+- **Reorder Accounts & Change Account Type:** Every account card in **Settings → Accounts & Sync** now includes **↑ / ↓** reorder buttons (`POST /api/accounts/reorder`, persisted via `accounts.sort_order` across Dashboard, Check-In, and Settings), an **Account Type** selector (`Checking`, `Savings`, `Credit Card`, `Investment`, `Loan / Mortgage`, `Real Estate / Asset`), and an editable **Where Held (Bank / Provider)** field for non-Plaid accounts.
+- **Family Financial Guide & Continuity Packet (Auto-Backed Up Daily to Google Drive):** Every daily Google Drive snapshot now includes 3 plain-English continuity files right at the top of the folder:
+  - `00-START-HERE-Family-Financial-Guide.html` — Print-ready, zero-jargon guide with Net Worth summary, every account & where it is held, every recurring bill/subscription (highlighting manual-pay vs. autopay), monthly budget categories, and step-by-step instructions to seamlessly continue in **Monarch Money**, **Quicken Simplifi**, or **Sol**.
+  - `Accounts-Directory-YYYY-MM-DD.csv` — Complete spreadsheet of all accounts, institutions, last 4 digits, types, owners, balances, and Zillow URLs.
+  - `Recurring-Bills-and-Subscriptions-YYYY-MM-DD.csv` — Complete spreadsheet of all recurring bills/subscriptions, occurrence schedules, next due dates, monthly/annual costs, autopay status, and payment accounts.
+- Also available on-demand anytime in **Settings → Exports & Backups** (view/print as PDF or download).
+
 ## 1.8.0
 - **Zillow Property Tracking (`zillow-scraper-api2` via RapidAPI):** Add properties by ZPID or by pasting any Zillow URL right in **Settings → Accounts & Sync**. Tracks each property as an `asset` account (`balance_only`) so its live Zestimate automatically offsets your mortgage inside Net Worth — zero extra mortgage-linking required.
 - **1-Call/Month Automated Zestimate Refresh:** Respects per-property monthly refresh schedule (default 1st of month, or manual-only) inside the nightly scheduler so it stays well within RapidAPI’s free tier, plus a 1-tap **Refresh Zestimate** button, **Rent Zestimate**, **Last Sold / Gain**, and a direct **Zillow ↗** link.

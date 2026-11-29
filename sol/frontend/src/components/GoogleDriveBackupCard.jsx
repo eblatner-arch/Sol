@@ -248,7 +248,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
           </div>
           <p className="panel-subtitle">
             Runs nightly at <strong>{formatScheduleTime(status?.sync_hour, status?.sync_minute)}</strong> and keeps a rolling{' '}
-            <strong>{status?.retention_days ?? 7}-day</strong> archive: full <span className="mono">.backup</span> + Monarch &amp; Simplifi CSVs &amp; ZIPs.
+            <strong>{status?.retention_days ?? 7}-day</strong> archive: Family Financial Guide, Accounts &amp; Recurring lists, full <span className="mono">.backup</span>, plus Monarch &amp; Simplifi CSVs &amp; ZIPs.
           </p>
         </div>
         <button
@@ -423,7 +423,10 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
         {/* What Gets Backed Up Summary */}
         <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.55 }}>
           Each daily folder (<span className="mono">YYYY-MM-DD/</span>) contains:{' '}
-          <strong style={{ color: 'var(--ink-secondary)' }}>Full Sol .backup</strong> (hot DB + key),{' '}
+          <strong style={{ color: 'var(--ink-secondary)' }}>00-START-HERE Family Financial Guide (.html)</strong>,{' '}
+          <strong style={{ color: 'var(--ink-secondary)' }}>Accounts Directory (.csv)</strong>,{' '}
+          <strong style={{ color: 'var(--ink-secondary)' }}>Recurring Bills (.csv)</strong>,{' '}
+          <strong style={{ color: 'var(--ink-secondary)' }}>Full Sol .backup</strong>,{' '}
           <strong style={{ color: 'var(--ink-secondary)' }}>Monarch .zip &amp; .csv</strong>, and{' '}
           <strong style={{ color: 'var(--ink-secondary)' }}>Simplifi .zip &amp; .csv</strong>. Older folders beyond{' '}
           {status?.retention_days ?? 7} days are automatically moved to Drive Trash.
