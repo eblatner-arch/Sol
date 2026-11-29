@@ -1,7 +1,7 @@
 name: "Sol Household Budget"
-version: "1.6.2"
+version: "1.7.0"
 slug: "sol"
-description: "Self-hosted household budget, CSV ledger, top bills & subscriptions, custom category groups, and Plaid sync."
+description: "Self-hosted household budget, CSV ledger, top bills & subscriptions, custom category groups, Plaid sync, and Google Drive daily backups."
 url: "https://github.com/eblatner-arch/Sol"
 arch:
   - aarch64
@@ -22,6 +22,11 @@ options:
   sync_hour: 3
   sync_minute: 17
   timezone: "America/Los_Angeles"
+  google_client_id: ""
+  google_client_secret: ""
+  drive_folder: "Sol Budget (Home Assistant)"
+  drive_backup_enabled: true
+  drive_retention_days: 7
 schema:
   plaid_client_id: "str?"
   plaid_secret: "password?"
@@ -30,3 +35,8 @@ schema:
   sync_hour: "int(0,23)"
   sync_minute: "int(0,59)"
   timezone: "str?"
+  google_client_id: "str?"
+  google_client_secret: "password?"
+  drive_folder: "str?"
+  drive_backup_enabled: "bool?"
+  drive_retention_days: "int(1,90)?"

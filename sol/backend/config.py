@@ -53,6 +53,11 @@ class Settings:
     sync_hour: int
     sync_minute: int
     plaid_trial_item_cap: int = 10
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    drive_folder: str = "Sol Budget (Home Assistant)"
+    drive_backup_enabled: bool = True
+    drive_retention_days: int = 7
 
 
 def get_settings(db_path_override: Optional[str] = None) -> Settings:
@@ -67,7 +72,7 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
 
     db_cfg = _load_db_app_settings(db_path)
 
-    # Decrypt DB-stored plaid_secret if saved via Web UI
+    # Decrypt DB-stored secrets if saved via Web UI
     db_plaid_secret = ""
     if db_cfg.get("plaid_secret_encrypted"):
         try:
@@ -76,6 +81,15 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
             db_plaid_secret = decrypt_secret(db_cfg["plaid_secret_encrypted"], secret_key_path) or ""
         except Exception:
             db_plaid_secret = ""
+
+    db_google_secret = ""
+    if db_cfg.get("google_client_secret_encrypted"):
+        try:
+            from .crypto import decrypt_secret
+
+            db_google_secret = decrypt_secret(db_cfg["google_client_secret_encrypted"], secret_key_path) or ""
+        except Exception:
+            db_google_secret = ""
 
     plaid_client_id = (
         os.environ.get("PLAID_CLIENT_ID")
@@ -116,6 +130,38 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         or ha_opts.get("plaid_trial_item_cap", 10)
     )
 
+    google_client_id = (
+        os.environ.get("GOOGLE_CLIENT_ID")
+        or db_cfg.get("google_client_id", "").strip()
+        or str(ha_opts.get("google_client_id", "")).strip()
+    )
+    google_client_secret = (
+        os.environ.get("GOOGLE_CLIENT_SECRET")
+        or db_google_secret
+        or str(ha_opts.get("google_client_secret", "")).strip()
+    )
+    drive_folder = (
+        os.environ.get("DRIVE_FOLDER")
+        or db_cfg.get("drive_folder", "").strip()
+        or str(ha_opts.get("drive_folder", "Sol Budget (Home Assistant)")).strip()
+        or "Sol Budget (Home Assistant)"
+    )
+
+    drive_enabled_raw = os.environ.get("DRIVE_BACKUP_ENABLED") or db_cfg.get("drive_backup_enabled")
+    if drive_enabled_raw is not None:
+        drive_backup_enabled = str(drive_enabled_raw).lower() in ("1", "true", "yes", "on")
+    else:
+        drive_backup_enabled = bool(ha_opts.get("drive_backup_enabled", True))
+
+    try:
+        drive_retention_days = int(
+            os.environ.get("DRIVE_RETENTION_DAYS")
+            or db_cfg.get("drive_retention_days")
+            or ha_opts.get("drive_retention_days", 7)
+        )
+    except (TypeError, ValueError):
+        drive_retention_days = 7
+
     return Settings(
         database_path=db_path,
         secret_key_path=secret_key_path,
@@ -126,4 +172,9 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         sync_hour=max(0, min(23, sync_hour)),
         sync_minute=max(0, min(59, sync_minute)),
         plaid_trial_item_cap=trial_cap,
+        google_client_id=google_client_id,
+        google_client_secret=google_client_secret,
+        drive_folder=drive_folder,
+        drive_backup_enabled=drive_backup_enabled,
+        drive_retention_days=max(1, min(90, drive_retention_days)),
     )

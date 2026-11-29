@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.0
+- **Automated Daily Google Drive Backups (7-Day Rolling Retention):** Connects via Google OAuth Device Flow (`drive.file` least-privilege scope — reuses the exact same TVs & Limited Input Client ID & Secret as your Flight Tracker & OOOI Flight Logger add-ons). Runs automatically every night on schedule and keeps the newest 7 daily folders (`YYYY-MM-DD/`), moving older snapshots cleanly to Drive Trash.
+- **Full `.backup` + Monarch & Simplifi CSV/ZIP Snapshots:** Every daily Drive snapshot saves all 5 files: the complete `sol-YYYY-MM-DD.backup` archive (consistent hot SQLite DB + `.secret_key` + SHA-256 `manifest.json`), Monarch full `.zip` & combined `.csv`, and Simplifi full `.zip` & combined `.csv`.
+- **1-Tap Restore from Google Drive or Local `.backup` / `.db`:** Browse your Drive backup history right inside **Settings → Exports & Backups**, download local `.backup` archives anytime, and restore with automatic SQLite integrity checks and `.pre-restore` safety copies.
+
 ## 1.6.2
 - **Safari-Safe Drawer Swipe:** You can now swipe right from anywhere in the left ~70% of the screen (or across the top header) to pull out the hamburger menu without touching iOS Safari's reserved 0–22px browser-back bezel. Automatically stays out of the way of swipeable transaction rows, horizontal pill rails, tables, and form inputs, and locks horizontal overscroll (`overscroll-behavior-x: none`).
 

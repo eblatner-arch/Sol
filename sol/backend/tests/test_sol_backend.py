@@ -977,4 +977,281 @@ def test_recurring_occurrences_weekly_months_years_and_custom_dates(tmp_path: Pa
         assert apr_names["Car Registration"]["planned_amount"] == 300.0
 
 
+def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. GET /api/export/full.backup produces a valid .backup zip with hot budget.db, .secret_key & manifest.json.
+    2. POST /api/backup/restore restores wiped ledger data and rejects corrupt uploads cleanly.
+    3. Google Drive daily backup uploads all 5 files (.backup, Monarch .zip & .csv, Simplifi .zip & .csv)
+       into a dated YYYY-MM-DD subfolder and prunes folders beyond 7-day retention into Drive Trash.
+    4. Restore from Google Drive downloads the .backup file and recovers all accounts/transactions.
+    """
+    import io
+    import json
+    import re
+    import urllib.parse
+    import zipfile
+
+    from fastapi.testclient import TestClient
+
+    from sol.backend import gdrive_service
+    from sol.backend.config import get_settings
+    from sol.backend.main import app
+
+    db_file = tmp_path / "gdrive_backup.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    with TestClient(app) as client:
+        # Seed household data
+        r = client.post("/api/accounts", json={"name": "Primary Checking", "account_type": "checking", "initial_balance": 2500.0})
+        assert r.status_code == 200
+        acct_id = r.json()["id"]
+
+        r = client.post(
+            "/api/transactions",
+            json={
+                "account_id": acct_id,
+                "tx_date": "2026-11-28",
+                "amount": -42.50,
+                "merchant_raw": "TRADER JOES #123",
+                "merchant_clean": "Trader Joe's",
+                "notes": "Weekly groceries",
+            },
+        )
+        assert r.status_code == 200
+
+        # Configure Google Drive settings via API (encrypted secret in app_settings)
+        r = client.put(
+            "/api/gdrive/settings",
+            json={
+                "google_client_id": "test-client-id.apps.googleusercontent.com",
+                "google_client_secret": "test-client-secret",
+                "drive_folder": "Sol Budget (Home Assistant)",
+                "drive_backup_enabled": True,
+                "drive_retention_days": 7,
+            },
+        )
+        assert r.status_code == 200
+        st = r.json()
+        assert st["configured"] is True
+        assert st["retention_days"] == 7
+        assert st["folder"] == "Sol Budget (Home Assistant)"
+
+        # 1. Local full .backup export
+        b_resp = client.get("/api/export/full.backup")
+        assert b_resp.status_code == 200
+        backup_bytes = b_resp.content
+        with zipfile.ZipFile(io.BytesIO(backup_bytes), "r") as zf:
+            names = set(zf.namelist())
+            assert "budget.db" in names
+            assert "manifest.json" in names
+            assert ".secret_key" in names
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            assert manifest["counts"]["accounts"] == 1
+            assert manifest["counts"]["transactions"] == 1
+
+        # 2. Corrupt file restore rejected without destroying live DB
+        bad_resp = client.post(
+            "/api/backup/restore",
+            files={"file": ("corrupt.backup", b"not-a-valid-backup-file", "application/octet-stream")},
+        )
+        assert bad_resp.status_code == 400
+        assert len(client.get("/api/accounts").json()["accounts"]) == 1
+
+        # Wipe data, then restore from local .backup
+        assert client.post("/api/demo/reset").status_code == 200
+        assert len(client.get("/api/accounts").json()["accounts"]) == 0
+
+        ok_resp = client.post(
+            "/api/backup/restore",
+            files={"file": ("sol-2026-11-29.backup", backup_bytes, "application/octet-stream")},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["counts"]["transactions"] == 1
+        assert len(client.get("/api/accounts").json()["accounts"]) == 1
+
+        # 3. Mock Google Drive v3 API & run 9 days of backups to verify 7-day rolling retention
+        settings = get_settings(str(db_file))
+        gdrive_service._update_state(
+            settings,
+            **gdrive_service._store_refresh_token(settings, "mock-refresh-token"),
+            access_token="mock-access-token",
+            access_exp=9999999999.0,
+            email="household@example.com",
+        )
+
+        # In-memory fake Google Drive
+        drive_entries: dict[str, dict] = {}
+        id_counter = {"n": 0}
+
+        def next_id() -> str:
+            id_counter["n"] += 1
+            return f"gd_{id_counter['n']}"
+
+        def fake_http(method: str, url: str, data=None, headers=None, timeout=60):
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            path = parsed.path
+
+            # Download media
+            if method == "GET" and path.startswith("/drive/v3/files/") and qs.get("alt") == ["media"]:
+                fid = path.split("/")[-1]
+                return 200, drive_entries[fid]["content"]
+
+            # Get single file/folder metadata
+            if method == "GET" and path.startswith("/drive/v3/files/") and len(path.split("/")) == 5:
+                fid = path.split("/")[-1]
+                ent = drive_entries.get(fid)
+                if not ent:
+                    raise gdrive_service.DriveHttpError(404, '{"error":{"message":"Not found"}}')
+                return 200, json.dumps(
+                    {
+                        "id": ent["id"],
+                        "name": ent["name"],
+                        "trashed": ent["trashed"],
+                        "parents": ent["parents"],
+                        "mimeType": ent["mimeType"],
+                    }
+                ).encode("utf-8")
+
+            # List query
+            if method == "GET" and path == "/drive/v3/files":
+                q = (qs.get("q") or [""])[0]
+                matches = []
+                name_m = re.search(r"name = '([^']+)'", q)
+                parent_m = re.search(r"'([^']+)' in parents", q)
+                mime_m = re.search(r"mimeType = '([^']+)'", q)
+                for ent in drive_entries.values():
+                    if ent["trashed"]:
+                        continue
+                    if name_m and ent["name"] != name_m.group(1):
+                        continue
+                    if parent_m and parent_m.group(1) not in ent["parents"]:
+                        continue
+                    if mime_m and ent["mimeType"] != mime_m.group(1):
+                        continue
+                    matches.append(
+                        {
+                            "id": ent["id"],
+                            "name": ent["name"],
+                            "mimeType": ent["mimeType"],
+                            "size": str(len(ent.get("content") or b"")),
+                            "modifiedTime": "2026-11-29T03:17:00Z",
+                        }
+                    )
+                return 200, json.dumps({"files": matches}).encode("utf-8")
+
+            # Create folder
+            if method == "POST" and path == "/drive/v3/files":
+                meta = json.loads(data.decode("utf-8"))
+                fid = next_id()
+                drive_entries[fid] = {
+                    "id": fid,
+                    "name": meta["name"],
+                    "mimeType": meta["mimeType"],
+                    "parents": meta.get("parents") or [],
+                    "trashed": False,
+                    "content": b"",
+                }
+                return 200, json.dumps({"id": fid}).encode("utf-8")
+
+            # Multipart file upload
+            if method == "POST" and path == "/upload/drive/v3/files":
+                ctype = (headers or {}).get("Content-Type", "")
+                bm = re.search(r"boundary=([^\s;]+)", ctype)
+                boundary = bm.group(1).encode("utf-8")
+                parts = data.split(b"--" + boundary)
+                meta_part = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+                file_part = parts[2].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+                meta = json.loads(meta_part.decode("utf-8"))
+                fid = next_id()
+                drive_entries[fid] = {
+                    "id": fid,
+                    "name": meta["name"],
+                    "mimeType": meta["mimeType"],
+                    "parents": meta.get("parents") or [],
+                    "trashed": False,
+                    "content": file_part,
+                }
+                return 200, json.dumps({"id": fid}).encode("utf-8")
+
+            # Media replace
+            if method == "PATCH" and path.startswith("/upload/drive/v3/files/"):
+                fid = path.split("/")[-1]
+                drive_entries[fid]["content"] = data
+                return 200, json.dumps({"id": fid}).encode("utf-8")
+
+            # Trash / metadata patch
+            if method == "PATCH" and path.startswith("/drive/v3/files/"):
+                fid = path.split("/")[-1]
+                patch = json.loads(data.decode("utf-8"))
+                if "trashed" in patch:
+                    drive_entries[fid]["trashed"] = bool(patch["trashed"])
+                return 200, json.dumps({"id": fid, "trashed": drive_entries[fid]["trashed"]}).encode("utf-8")
+
+            raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+        # Run backups across 9 consecutive dates -> should keep newest 7 and trash oldest 2
+        dates = [f"2026-11-{d:02d}" for d in range(21, 30)]
+        last_res = None
+        for day in dates:
+            last_res = gdrive_service.run_google_drive_backup(settings, backup_date=day, http_fn=fake_http)
+
+        assert last_res is not None
+        assert last_res["backup_date"] == "2026-11-29"
+        uploaded_names = {u["name"] for u in last_res["uploaded"]}
+        assert uploaded_names == {
+            "sol-2026-11-29.backup",
+            "sol-monarch-2026-11-29.zip",
+            "sol-monarch-transactions-2026-11-29.csv",
+            "sol-simplifi-2026-11-29.zip",
+            "sol-simplifi-transactions-2026-11-29.csv",
+        }
+
+        # Verify Monarch & Simplifi CSV contents uploaded on Drive
+        by_name = {e["name"]: e for e in drive_entries.values() if not e["trashed"]}
+        assert "Trader Joe's" in by_name["sol-monarch-transactions-2026-11-29.csv"]["content"].decode("utf-8")
+        assert "Trader Joe's" in by_name["sol-simplifi-transactions-2026-11-29.csv"]["content"].decode("utf-8")
+        with zipfile.ZipFile(io.BytesIO(by_name["sol-monarch-2026-11-29.zip"]["content"]), "r") as zf:
+            assert "All_Accounts_Transactions.csv" in zf.namelist()
+            assert "Accounts/Primary_Checking_Transactions.csv" in zf.namelist()
+        with zipfile.ZipFile(io.BytesIO(by_name["sol-simplifi-2026-11-29.zip"]["content"]), "r") as zf:
+            assert "All_Accounts_Simplifi_Full.csv" in zf.namelist()
+            assert "Accounts_Import_Template/Primary_Checking_Simplifi_Import.csv" in zf.namelist()
+
+        # Verify exactly 7 snapshots survive (2026-11-23..2026-11-29) and oldest 2 were trashed
+        listed = gdrive_service.list_drive_backups(settings, http_fn=fake_http)
+        surviving_dates = [s["date"] for s in listed["snapshots"]]
+        assert surviving_dates == [
+            "2026-11-29",
+            "2026-11-28",
+            "2026-11-27",
+            "2026-11-26",
+            "2026-11-25",
+            "2026-11-24",
+            "2026-11-23",
+        ]
+        trashed_folders = {e["name"] for e in drive_entries.values() if e["trashed"]}
+        assert trashed_folders == {"2026-11-21", "2026-11-22"}
+
+        # 4. Wipe DB and restore directly from Google Drive's newest .backup snapshot
+        assert client.post("/api/demo/reset").status_code == 200
+        assert len(client.get("/api/transactions").json()["transactions"]) == 0
+
+        newest = listed["snapshots"][0]
+        restored = gdrive_service.restore_from_google_drive(
+            settings,
+            file_id=newest["backup_file_id"],
+            folder_id=newest["folder_id"],
+            http_fn=fake_http,
+        )
+        assert restored["status"] == "restored"
+        assert restored["counts"]["transactions"] == 1
+        assert len(client.get("/api/transactions").json()["transactions"]) == 1
+
+
+
 

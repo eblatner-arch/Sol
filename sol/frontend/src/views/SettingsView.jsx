@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
 import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
 import { useConfirm } from '../components/ConfirmDialog';
+import GoogleDriveBackupCard from '../components/GoogleDriveBackupCard';
 import SheetModal from '../components/SheetModal';
 import { openPlaidLinkModal } from '../plaidLink';
 
@@ -374,6 +375,38 @@ export default function SettingsView({
       if (onDataChanged) onDataChanged();
     } catch (err) {
       notify(err.message);
+    }
+  }
+
+  const restoreInputRef = useRef(null);
+  const [restoringLocal, setRestoringLocal] = useState(false);
+
+  async function handleRestoreLocalFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const ok = await confirm({
+      title: 'Restore Backup File?',
+      message: `Replace your current Sol database with "${file.name}"?\n\nA local safety copy (budget.db.pre-restore) is saved automatically first.`,
+      confirmLabel: 'Restore Backup',
+      danger: true,
+    });
+    if (!ok) return;
+
+    setRestoringLocal(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await api.restoreLocalBackup(fd);
+      const txCount = res.counts?.transactions ?? 0;
+      const acctCount = res.counts?.accounts ?? 0;
+      notify(`Restored backup (${acctCount} accounts, ${txCount} transactions)`);
+      await loadSettingsData();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setRestoringLocal(false);
     }
   }
 
@@ -1172,9 +1205,17 @@ export default function SettingsView({
         </section>
       )}
 
-      {/* SUBTAB 4: ZERO LOCK-IN EXPORTS & BACKUPS (MONARCH, SIMPLIFI & SOL) */}
+      {/* SUBTAB 4: ZERO LOCK-IN EXPORTS & BACKUPS (GOOGLE DRIVE, MONARCH, SIMPLIFI & SOL) */}
       {subTab === 'backups' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <GoogleDriveBackupCard
+            onDataChanged={async () => {
+              await loadSettingsData();
+              if (onDataChanged) await onDataChanged();
+            }}
+            notify={notify}
+          />
+
           <section className="panel">
             <div className="panel-header">
               <div>
@@ -1222,19 +1263,37 @@ export default function SettingsView({
           <section className="panel">
             <div className="panel-header">
               <div>
-                <h2 className="panel-title">Sol Native Archive &amp; SQLite Database Backup</h2>
+                <h2 className="panel-title">Sol Native Archive &amp; Full .backup</h2>
                 <p className="panel-subtitle">
-                  Your live database lives at <span className="mono">/data/budget.db</span> (automatically included in Home Assistant OS backups).
+                  Your live database lives at <span className="mono">/data/budget.db</span> (automatically included in Home Assistant OS backups). Download a complete <span className="mono">.backup</span> archive (DB + key + manifest) or restore one here.
                 </p>
               </div>
             </div>
             <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                <a className="btn" href="./api/export/sol.zip" download style={{ textDecoration: 'none' }}>
-                  ⬇ Sol Full Bundle (.zip — All + Per-Account CSVs)
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                <a className="btn btn-primary" href="./api/export/full.backup" download style={{ textDecoration: 'none' }}>
+                  ⬇ Full Sol Backup (.backup)
                 </a>
-                <a className="btn btn-primary" href="./api/export/sqlite" download style={{ textDecoration: 'none' }}>
-                  ⬇ Download SQLite Backup (.db)
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  disabled={restoringLocal}
+                  onClick={() => restoreInputRef.current?.click()}
+                >
+                  {restoringLocal ? 'Restoring…' : '⬆ Restore .backup / .db'}
+                </button>
+                <input
+                  ref={restoreInputRef}
+                  type="file"
+                  accept=".backup,.db,.sqlite,.sqlite3,.zip"
+                  style={{ display: 'none' }}
+                  onChange={handleRestoreLocalFile}
+                />
+                <a className="btn btn-subtle" href="./api/export/sol.zip" download style={{ textDecoration: 'none' }}>
+                  ⬇ Sol CSV Bundle (.zip)
+                </a>
+                <a className="btn btn-subtle" href="./api/export/sqlite" download style={{ textDecoration: 'none' }}>
+                  ⬇ Raw SQLite (.db)
                 </a>
               </div>
 

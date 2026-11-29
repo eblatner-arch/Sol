@@ -47,6 +47,16 @@ from .dedup_service import (
     record_deleted_tombstones,
 )
 from .demo_seed import seed_sample_household
+from .gdrive_service import (
+    build_full_backup_archive,
+    disconnect as gdrive_disconnect,
+    get_status as gdrive_get_status,
+    list_drive_backups,
+    restore_from_backup_bytes,
+    restore_from_google_drive,
+    run_google_drive_backup,
+    start_device_flow as gdrive_start_device_flow,
+)
 from .providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
 from .providers.plaid_provider import (
     PlaidApiError,
@@ -93,7 +103,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.6.2",
+    version="1.7.0",
     lifespan=lifespan,
 )
 
@@ -2545,6 +2555,125 @@ def api_export_sqlite_backup():
         media_type="application/vnd.sqlite3",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/export/full.backup")
+def api_export_full_backup():
+    day_str = date.today().isoformat()
+    archive_bytes, _manifest = build_full_backup_archive(backup_date=day_str)
+    filename = f"sol-{day_str}.backup"
+    return Response(
+        content=archive_bytes,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/backup/restore")
+async def api_restore_local_backup(file: UploadFile = File(...)):
+    raw_bytes = await file.read()
+    try:
+        return await asyncio.to_thread(restore_from_backup_bytes, raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Restore failed: {exc}") from exc
+
+
+class GoogleDriveSettingsPayload(BaseModel):
+    google_client_id: Optional[str] = None
+    google_client_secret: Optional[str] = None
+    drive_folder: Optional[str] = None
+    drive_backup_enabled: Optional[bool] = None
+    drive_retention_days: Optional[int] = Field(default=None, ge=1, le=90)
+
+
+class GoogleDriveRestorePayload(BaseModel):
+    file_id: Optional[str] = None
+    folder_id: Optional[str] = None
+
+
+@app.get("/api/gdrive/status")
+def api_gdrive_status():
+    return gdrive_get_status()
+
+
+@app.put("/api/gdrive/settings")
+def api_gdrive_save_settings(payload: GoogleDriveSettingsPayload):
+    settings = get_settings()
+    with get_db() as conn:
+        def _upsert_setting(key: str, value: str) -> None:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                (key, value),
+            )
+
+        if payload.google_client_id is not None and payload.google_client_id.strip():
+            _upsert_setting("google_client_id", payload.google_client_id.strip())
+        if payload.google_client_secret is not None and payload.google_client_secret.strip():
+            enc = encrypt_secret(payload.google_client_secret.strip(), settings.secret_key_path)
+            if enc:
+                _upsert_setting("google_client_secret_encrypted", enc)
+        if payload.drive_folder is not None and payload.drive_folder.strip():
+            _upsert_setting("drive_folder", payload.drive_folder.strip())
+        if payload.drive_backup_enabled is not None:
+            _upsert_setting("drive_backup_enabled", "true" if payload.drive_backup_enabled else "false")
+        if payload.drive_retention_days is not None:
+            _upsert_setting("drive_retention_days", str(max(1, min(90, int(payload.drive_retention_days)))))
+
+    return gdrive_get_status()
+
+
+@app.post("/api/gdrive/connect")
+def api_gdrive_connect():
+    try:
+        return gdrive_start_device_flow()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Google sign-in error: {exc}") from exc
+
+
+@app.post("/api/gdrive/disconnect")
+def api_gdrive_disconnect():
+    gdrive_disconnect()
+    return gdrive_get_status()
+
+
+@app.post("/api/gdrive/backup")
+def api_gdrive_run_backup():
+    try:
+        return run_google_drive_backup()
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/gdrive/backups")
+def api_gdrive_list_backups():
+    try:
+        return list_drive_backups()
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not list Google Drive backups: {exc}") from exc
+
+
+@app.post("/api/gdrive/restore")
+def api_gdrive_restore_backup(payload: GoogleDriveRestorePayload):
+    try:
+        return restore_from_google_drive(file_id=payload.file_id, folder_id=payload.folder_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Restore from Google Drive failed: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------

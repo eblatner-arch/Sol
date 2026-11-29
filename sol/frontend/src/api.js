@@ -165,6 +165,21 @@ export const api = {
     request('/csv/commit', { method: 'POST', body: formData }),
   importBalancesCsv: (formData) =>
     request('/csv/balances', { method: 'POST', body: formData }),
+
+  getGoogleDriveStatus: () => request('/gdrive/status'),
+  saveGoogleDriveSettings: (payload) =>
+    request('/gdrive/settings', { method: 'PUT', body: JSON.stringify(payload) }),
+  connectGoogleDrive: () =>
+    request('/gdrive/connect', { method: 'POST' }),
+  disconnectGoogleDrive: () =>
+    request('/gdrive/disconnect', { method: 'POST' }),
+  runGoogleDriveBackup: () =>
+    request('/gdrive/backup', { method: 'POST' }),
+  listGoogleDriveBackups: () => request('/gdrive/backups'),
+  restoreGoogleDriveBackup: (payload) =>
+    request('/gdrive/restore', { method: 'POST', body: JSON.stringify(payload) }),
+  restoreLocalBackup: (formData) =>
+    request('/backup/restore', { method: 'POST', body: formData }),
 };
 
 export function formatMoney(value, { signed = false, decimals = 2 } = {}) {

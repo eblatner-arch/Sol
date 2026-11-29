@@ -640,24 +640,45 @@ def sync_all_institutions(
 async def nightly_sync_scheduler_loop(stop_event: asyncio.Event) -> None:
     """
     Lightweight background asyncio loop running inside the FastAPI process.
-    Triggers `sync_all_institutions` once per day at `SYNC_HOUR:SYNC_MINUTE` (default 03:17).
+    Triggers `sync_all_institutions` and (when connected) the daily Google Drive
+    rolling backup once per day at `SYNC_HOUR:SYNC_MINUTE` (default 03:17).
     """
-    last_run_date: Optional[str] = None
+    from .gdrive_service import is_connected as gdrive_is_connected
+    from .gdrive_service import run_google_drive_backup
+
+    last_sync_date: Optional[str] = None
+    last_backup_date: Optional[str] = None
     while not stop_event.is_set():
         try:
             settings = get_settings()
-            if settings.sync_enabled:
-                now = datetime.now()
-                today_str = now.strftime("%Y-%m-%d")
-                if (
-                    last_run_date != today_str
-                    and now.hour == settings.sync_hour
-                    and now.minute >= settings.sync_minute
-                ):
-                    last_run_date = today_str
-                    logger.info("Starting scheduled nightly sync for %s", today_str)
-                    with get_db() as conn:
-                        sync_all_institutions(conn, force_write=False)
+            now = datetime.now()
+            today_str = now.strftime("%Y-%m-%d")
+            is_scheduled_window = now.hour == settings.sync_hour and now.minute >= settings.sync_minute
+
+            if is_scheduled_window and settings.sync_enabled and last_sync_date != today_str:
+                last_sync_date = today_str
+                logger.info("Starting scheduled nightly Plaid sync for %s", today_str)
+                with get_db() as conn:
+                    sync_all_institutions(conn, force_write=False)
+
+            if (
+                is_scheduled_window
+                and settings.drive_backup_enabled
+                and last_backup_date != today_str
+                and gdrive_is_connected(settings)
+            ):
+                last_backup_date = today_str
+                logger.info("Starting scheduled nightly Google Drive backup for %s", today_str)
+                try:
+                    res = await asyncio.to_thread(run_google_drive_backup, settings, today_str)
+                    logger.info(
+                        "Nightly Google Drive backup complete for %s (%d files, pruned %s)",
+                        today_str,
+                        len(res.get("uploaded") or []),
+                        res.get("pruned_dates") or [],
+                    )
+                except Exception as bexc:
+                    logger.exception("Nightly Google Drive backup error: %s", bexc)
         except Exception as exc:
             logger.exception("Nightly sync scheduler error: %s", exc)
 
