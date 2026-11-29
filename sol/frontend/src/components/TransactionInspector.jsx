@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import { useConfirm } from './ConfirmDialog';
 import SheetModal from './SheetModal';
 
 function escapeRegexLiteral(text) {
@@ -17,6 +18,7 @@ export default function TransactionInspector({
   onFilterReportsByMerchant,
   notify,
 }) {
+  const confirm = useConfirm();
   const [mode, setMode] = useState(initialMode);
   const [merchantSummary, setMerchantSummary] = useState(null);
   const [transferCandidates, setTransferCandidates] = useState([]);
@@ -222,7 +224,13 @@ export default function TransactionInspector({
   }
 
   async function handleDelete() {
-    if (!window.confirm(`Delete "${origClean}" (${formatMoney(tx.amount)})?`)) return;
+    const ok = await confirm({
+      title: 'Delete Transaction?',
+      message: `Delete "${origClean}" (${formatMoney(tx.amount)})? If synced from Plaid, it won't be re-imported.`,
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteTransaction(tx.id);
       notify('Transaction deleted');

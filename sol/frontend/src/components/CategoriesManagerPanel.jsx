@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import { getCategoryIcon, getGroupVisual } from '../categoryMeta';
+import { useConfirm } from './ConfirmDialog';
 import SheetModal from './SheetModal';
 
 export default function CategoriesManagerPanel({
@@ -8,6 +9,7 @@ export default function CategoriesManagerPanel({
   onDataChanged,
   notify,
 }) {
+  const confirm = useConfirm();
   const groups = categoriesTree?.groups || [];
   const allCats = categoriesTree?.categories || [];
 
@@ -42,13 +44,13 @@ export default function CategoriesManagerPanel({
   const excludedPlanCount = Math.max(0, expenseCats.length - inPlanCount);
 
   async function handleDeleteAll() {
-    if (
-      !window.confirm(
-        `Delete all ${allCats.length} categories and ${groups.length} groups? Transactions stay intact (marked Uncategorized).`
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: 'Delete All Categories?',
+      message: `Delete all ${allCats.length} categories and ${groups.length} groups? Your transactions stay intact (marked Uncategorized).`,
+      confirmLabel: 'Delete All',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const res = await api.deleteAllCategories();
       notify(`Deleted ${res.deleted_categories} categories and ${res.deleted_groups} groups`);
@@ -156,9 +158,16 @@ export default function CategoriesManagerPanel({
   }
 
   async function handleDeleteGroup(group) {
-    if (!window.confirm(`Delete group "${group.name}" and its categories? Transactions become Uncategorized.`)) return;
+    const ok = await confirm({
+      title: `Delete "${group.name}"?`,
+      message: 'This deletes the group and its categories. Existing transactions become Uncategorized.',
+      confirmLabel: 'Delete Group',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteCategoryGroup(group.id);
+      setEditingItem(null);
       notify(`Deleted group "${group.name}"`);
       if (onDataChanged) await onDataChanged();
     } catch (err) {
@@ -167,7 +176,13 @@ export default function CategoriesManagerPanel({
   }
 
   async function handleDeleteCategory(cat) {
-    if (!window.confirm(`Delete category "${cat.name}"? Transactions become Uncategorized.`)) return;
+    const ok = await confirm({
+      title: `Delete "${cat.name}"?`,
+      message: 'Existing transactions in this category will become Uncategorized.',
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteCategory(cat.id);
       setEditingItem(null);

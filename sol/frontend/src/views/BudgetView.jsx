@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon, getGroupVisual, getMonthPacePercent } from '../categoryMeta';
 import { PaceProgressBar } from '../components/Charts';
+import { useConfirm } from '../components/ConfirmDialog';
 import SheetModal from '../components/SheetModal';
 
 export default function BudgetView({
@@ -12,6 +13,7 @@ export default function BudgetView({
   notify,
   onNavigate,
 }) {
+  const confirm = useConfirm();
   const [billsExpanded, setBillsExpanded] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(false);
   const [showNewGroupSheet, setShowNewGroupSheet] = useState(false);
@@ -119,7 +121,13 @@ export default function BudgetView({
 
   async function handleDeleteCategoryItem() {
     if (!editingCat) return;
-    if (!window.confirm(`Delete "${editingCat.name}"? Transactions will become Uncategorized.`)) return;
+    const ok = await confirm({
+      title: `Delete "${editingCat.name}"?`,
+      message: 'Existing transactions will become Uncategorized.',
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       if (editingCat.kind === 'group') {
         await api.deleteCategoryGroup(editingCat.id);

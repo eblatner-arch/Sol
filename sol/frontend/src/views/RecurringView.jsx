@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon } from '../categoryMeta';
+import { useConfirm } from '../components/ConfirmDialog';
 import SheetModal from '../components/SheetModal';
 
 function formatDateShort(iso) {
@@ -43,6 +44,7 @@ export default function RecurringView({
   onNavigate,
   notify,
 }) {
+  const confirm = useConfirm();
   const [filter, setFilter] = useState('all'); // 'all' | 'this_month' | 'bills' | 'subs'
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -154,7 +156,13 @@ export default function RecurringView({
 
   async function handleDelete() {
     if (!draft?.id) return;
-    if (!window.confirm(`Delete recurring item "${draft.name}"?`)) return;
+    const ok = await confirm({
+      title: `Delete "${draft.name}"?`,
+      message: 'This removes the recurring schedule. Past transactions remain in your ledger.',
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteBill(draft.id);
       setDraft(null);

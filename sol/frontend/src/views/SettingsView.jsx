@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
 import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
+import { useConfirm } from '../components/ConfirmDialog';
 import SheetModal from '../components/SheetModal';
 import { openPlaidLinkModal } from '../plaidLink';
 
@@ -12,6 +13,7 @@ export default function SettingsView({
   onDataChanged,
   notify,
 }) {
+  const confirm = useConfirm();
   const [subTab, setSubTab] = useState(initialSubTab || 'categories'); // 'categories' | 'plaid' | 'rules' | 'merchants' | 'backups'
   const [instInfo, setInstInfo] = useState(null);
   const [rules, setRules] = useState([]);
@@ -233,7 +235,13 @@ export default function SettingsView({
   }
 
   async function handleDeleteAccount(acct) {
-    if (!window.confirm(`Remove/hide account "${acct.name}"?`)) return;
+    const ok = await confirm({
+      title: `Remove "${acct.name}"?`,
+      message: 'Manual accounts are deleted; Plaid accounts are hidden safely to protect your 10-Item slot.',
+      confirmLabel: 'Remove',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const res = await api.deleteAccount(acct.id);
       notify(res.hidden ? 'Plaid account hidden safely (preserving Trial slot)' : 'Manual account deleted');
@@ -244,7 +252,13 @@ export default function SettingsView({
   }
 
   async function handleClearTombstones(acct) {
-    if (!window.confirm(`Allow Plaid to re-import ${acct.dismissed_tx_count} previously deleted transaction(s) for "${acct.name}"?`)) return;
+    const ok = await confirm({
+      title: 'Reset Blocked Plaid IDs?',
+      message: `Allow Plaid to re-import ${acct.dismissed_tx_count} previously deleted transaction(s) for "${acct.name}"?`,
+      confirmLabel: 'Reset',
+      danger: false,
+    });
+    if (!ok) return;
     try {
       const res = await api.clearAccountTombstones(acct.id);
       notify(`Cleared ${res.cleared} blocked Plaid transaction ID(s) for "${acct.name}"`);
@@ -346,7 +360,13 @@ export default function SettingsView({
   }
 
   async function handleResetAll() {
-    if (!window.confirm('Reset all accounts, transactions, bills, rules, and budgets to a blank slate?')) return;
+    const ok = await confirm({
+      title: 'Reset All Data?',
+      message: 'This clears all accounts, transactions, recurring bills, rules, and budgets back to a blank slate.',
+      confirmLabel: 'Reset Everything',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.resetData();
       notify('Database reset to fresh default categories');

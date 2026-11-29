@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.1
+- **Fixed Inconsistent / Broken Delete Buttons in Home Assistant Ingress:** Replaced all 11 native `window.confirm()` browser popups (which iOS Safari / Home Assistant iframes inconsistently suppress and silently return `false` for) with a dedicated in-app swipe-to-dismiss `ConfirmDialog` sheet. Every delete, merge, and reset action now responds reliably on the first tap.
+
 ## 1.6.0
 - **Dedicated Recurring Tab & Flexible Occurrence Schedules:** New `Recurring` screen supporting weekly, every N weeks, monthly, every N months (quarterly, semi-annual), yearly, every N years, and exact picked calendar dates (`custom_dates`). Monthly budgets automatically calculate exact occurrences for each month so non-monthly bills only count in months they actually occur.
 - **Pull-Out Left Hamburger Menu (No Bottom Bar):** Moved mobile navigation from the bottom tab bar to a top-left hamburger menu (`☰`) that also pulls out interactively by swiping right from the left edge (and closes by swiping left), freeing up the full bottom of the screen.

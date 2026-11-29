@@ -11,6 +11,7 @@ export default function SheetModal({
   title,
   subtitle,
   maxWidth = 560,
+  zIndex = 60,
   headerRight,
   children,
 }) {
@@ -119,7 +120,10 @@ export default function SheetModal({
   return (
     <div
       className="modal-backdrop sheet-backdrop"
-      style={{ backgroundColor: `rgba(8, 11, 18, ${(0.56 * (1 - progress * 0.7)).toFixed(3)})` }}
+      style={{
+        zIndex,
+        backgroundColor: `rgba(8, 11, 18, ${(0.56 * (1 - progress * 0.7)).toFixed(3)})`,
+      }}
       onClick={onClose}
     >
       <div

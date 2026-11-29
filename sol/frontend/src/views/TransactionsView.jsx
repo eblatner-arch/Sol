@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import { useConfirm } from '../components/ConfirmDialog';
 import SheetModal from '../components/SheetModal';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
@@ -36,6 +37,7 @@ export default function TransactionsView({
   onNavigate,
   notify,
 }) {
+  const confirm = useConfirm();
   const [scopeAllMonths, setScopeAllMonths] = useState(Boolean(initialFilter.review_status));
   const [startDate, setStartDate] = useState(initialFilter.start_date || '');
   const [endDate, setEndDate] = useState(initialFilter.end_date || '');
@@ -199,13 +201,13 @@ export default function TransactionsView({
 
   async function handleMergeAllDuplicates() {
     if (!dupPairs.length) return;
-    if (
-      !window.confirm(
-        `Merge all ${dupPairs.length} duplicate pair(s)? Sol keeps your Plaid bank links, brings over CSV categories/notes, and remembers aliases so they won't duplicate again.`
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: `Merge ${dupPairs.length} Duplicate Pair${dupPairs.length === 1 ? '' : 's'}?`,
+      message: "Sol keeps your Plaid links, copies CSV categories & notes onto them, and remembers aliases so they won't duplicate again.",
+      confirmLabel: 'Merge All',
+      danger: false,
+    });
+    if (!ok) return;
     setMergingDups(true);
     try {
       const res = await api.mergeAllDuplicates({
@@ -299,13 +301,14 @@ export default function TransactionsView({
 
   async function handleBulkAction(action, extra = {}) {
     if (selectedIds.length === 0) return;
-    if (
-      action === 'delete' &&
-      !window.confirm(
-        `Delete ${selectedIds.length} selected transaction(s)? Any Plaid-synced transactions deleted here will be remembered so Plaid won't recreate them.`
-      )
-    ) {
-      return;
+    if (action === 'delete') {
+      const ok = await confirm({
+        title: `Delete ${selectedIds.length} Transaction${selectedIds.length === 1 ? '' : 's'}?`,
+        message: "Any Plaid-synced transactions deleted here will be remembered so Plaid won't recreate them.",
+        confirmLabel: `Delete (${selectedIds.length})`,
+        danger: true,
+      });
+      if (!ok) return;
     }
     try {
       const res = await api.bulkUpdateTransactions({
