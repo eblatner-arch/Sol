@@ -2102,6 +2102,32 @@ def test_csv_account_detection_setup_and_import_workflow(tmp_path, monkeypatch):
         assert bimp.json()["upserted"] == 3
         assert bimp.json()["skipped_missing_account_count"] == 0
 
+        # 5. Visually identical names with iOS curly apostrophes (’), NBSP (\u00a0),
+        # double spaces, or en-dashes (–) MUST match existing Sol accounts (0 skipped)!
+        assert (
+            client.post(
+                "/api/accounts",
+                json={"name": "Eric\u2019s  Checking \u2013 Main", "account_type": "checking"},
+            ).status_code
+            == 200
+        )
+        tricky_csv = "\n".join(
+            [
+                "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags",
+                "2026-04-01,Coffee Shop,Coffee,Eric's\u00a0Checking - Main,COFFEE SHOP,,-5.50,",
+            ]
+        )
+        tricky_prev = client.post(
+            "/api/csv/preview",
+            files={"file": ("tricky.csv", tricky_csv.encode("utf-8"), "text/csv")},
+            data={"preset": "monarch"},
+        )
+        assert tricky_prev.status_code == 200
+        tsum = tricky_prev.json()["summary"]
+        assert tsum["skipped_missing_account_count"] == 0
+        assert tsum["skipped_accounts"] == []
+        assert tsum["new_count"] == 1
+
 
 
 

@@ -398,10 +398,12 @@ def _find_unique_manual_takeover_match(
     if not candidates:
         return None
 
+    from .csv_service import normalize_account_name_key
+
     in_mask = (nacct.mask or "").strip()[-4:]
     in_type = (nacct.account_type or "").strip().lower()
     in_names = {
-        n.strip().lower()
+        normalize_account_name_key(n)
         for n in (nacct.name, getattr(nacct, "official_name", None))
         if n and n.strip()
     }
@@ -417,11 +419,11 @@ def _find_unique_manual_takeover_match(
         if len(mask_matches) == 1:
             return mask_matches[0]
 
-    # Priority 2: Exact case-insensitive account name match (with compatible mask)
+    # Priority 2: Normalized account name match (with compatible mask)
     if in_names:
         name_matches = []
         for c in candidates:
-            cname = (c.get("name") or "").strip().lower()
+            cname = normalize_account_name_key(c.get("name"))
             cmask = (c.get("mask") or "").strip()[-4:]
             if cname in in_names and (not cmask or not in_mask or cmask == in_mask):
                 name_matches.append(c)

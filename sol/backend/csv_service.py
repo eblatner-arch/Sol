@@ -4,6 +4,7 @@ import io
 import json
 import re
 import sqlite3
+import unicodedata
 import zipfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -233,6 +234,25 @@ def _safe_filename(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", (name or "Account").strip())
     cleaned = re.sub(r"\s+", "_", cleaned).strip("_")
     return cleaned or "Account"
+
+
+def normalize_account_name_key(name: Optional[str]) -> str:
+    """
+    Normalizes account names for forgiving matching across CSVs, Plaid, and user-typed text:
+    - Unicode NFKC normalization (converts NBSP, fullwidth chars, decomposed accents)
+    - Strips zero-width / BOM / directional invisible characters
+    - Unifies curly apostrophes/quotes (e.g. iOS smart quotes ’ -> ') and Unicode dashes (– — -> -)
+    - Collapses internal whitespace runs and lowercases
+    """
+    if not name:
+        return ""
+    s = unicodedata.normalize("NFKC", str(name))
+    s = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", s)
+    s = re.sub(r"[\u2018\u2019\u201a\u201b`´]", "'", s)
+    s = re.sub(r"[\u201c\u201d\u201e\u201f]", '"', s)
+    s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
 
 
 def parse_flexible_date(raw_val: str) -> str:
@@ -923,9 +943,9 @@ def parse_and_stage_csv(
     # Load existing accounts in Sol
     acct_rows = conn.execute("SELECT id, name, account_type, owner FROM accounts").fetchall()
     acct_by_id = {int(r["id"]): dict(r) for r in acct_rows}
-    acct_by_name = {r["name"].strip().lower(): dict(r) for r in acct_rows}
+    acct_by_name = {normalize_account_name_key(r["name"]): dict(r) for r in acct_rows}
     acct_map_ci: Dict[str, int] = {
-        k.strip().lower(): int(v)
+        normalize_account_name_key(k): int(v)
         for k, v in (account_map or {}).items()
         if k and v is not None
     }
@@ -984,7 +1004,7 @@ def parse_and_stage_csv(
         else:
             csv_acct_name = (row.get(account_col) or "").strip() if account_col else ""
             if csv_acct_name:
-                low_aname = csv_acct_name.lower()
+                low_aname = normalize_account_name_key(csv_acct_name)
                 mapped_id = acct_map_ci.get(low_aname)
                 resolved_acct = acct_by_id.get(mapped_id) if mapped_id is not None else acct_by_name.get(low_aname)
                 if not resolved_acct:
@@ -1494,9 +1514,9 @@ def _stage_balances_csv(
 
     acct_rows = conn.execute("SELECT id, name, account_type FROM accounts").fetchall()
     acct_by_id = {int(r["id"]): dict(r) for r in acct_rows}
-    acct_by_name = {r["name"].strip().lower(): dict(r) for r in acct_rows}
+    acct_by_name = {normalize_account_name_key(r["name"]): dict(r) for r in acct_rows}
     acct_map_ci: Dict[str, int] = {
-        k.strip().lower(): int(v)
+        normalize_account_name_key(k): int(v)
         for k, v in (account_map or {}).items()
         if k and v is not None
     }
@@ -1522,7 +1542,7 @@ def _stage_balances_csv(
                 continue
         elif acct_col and (row.get(acct_col) or "").strip():
             raw_aname = row[acct_col].strip()
-            low_aname = raw_aname.lower()
+            low_aname = normalize_account_name_key(raw_aname)
             mapped_id = acct_map_ci.get(low_aname)
             resolved_acct = acct_by_id.get(mapped_id) if mapped_id is not None else acct_by_name.get(low_aname)
             if not resolved_acct:
@@ -1695,13 +1715,17 @@ def detect_accounts_from_csv(
         stem = re.sub(r"\.csv$", "", (filename or "").strip(), flags=re.IGNORECASE)
         stem = re.sub(r"[_\-]+", " ", stem).strip()
         stem = re.sub(r"\s+", " ", stem) or "Imported Account"
-        # Check if an account with this filename-derived name already exists
-        exists_row = conn.execute(
-            "SELECT name FROM accounts WHERE lower(name) = lower(?)",
-            (stem,),
-        ).fetchone()
-        if exists_row:
-            existing = [exists_row["name"]]
+        stem_key = normalize_account_name_key(stem)
+        existing_match = next(
+            (
+                r["name"]
+                for r in conn.execute("SELECT name FROM accounts").fetchall()
+                if normalize_account_name_key(r["name"]) == stem_key
+            ),
+            None,
+        )
+        if existing_match:
+            existing = [existing_match]
         else:
             missing = [
                 infer_account_defaults(

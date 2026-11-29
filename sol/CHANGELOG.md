@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.14.2
+- **Fixed False "New Account" Suggestions on Visually Identical Account Names:** CSV account matching (transactions, balances, Account Setup, and Plaid auto-takeover) now normalizes Unicode smart punctuation and whitespace (`normalize_account_name_key`) — unifying iOS curly apostrophes/quotes (`’` → `'`), non-breaking spaces (`\u00a0`), double spaces, Unicode dashes (`–`/`—` → `-`), and zero-width characters so accounts with the same visible name always match automatically.
+
 ## 1.14.1
 - **Simplified Bank Sync UI:** Removed the separate **+ Link Brokerage** button and renamed **+ Link Bank / Card** to **+ Add Bank** in **Settings → Accounts & Sync**.
 

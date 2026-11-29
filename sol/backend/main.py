@@ -43,6 +43,7 @@ from .csv_service import (
     export_simplifi_csv,
     export_transactions_csv,
     import_balances_csv,
+    normalize_account_name_key,
     parse_and_stage_csv,
     preview_balances_csv,
 )
@@ -119,7 +120,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.14.1",
+    version="1.14.2",
     lifespan=lifespan,
 )
 
@@ -1278,6 +1279,10 @@ def api_bulk_create_accounts(payload: BulkAccountCreatePayload):
     with get_db() as conn:
         next_sort_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM accounts").fetchone()
         next_sort = int(next_sort_row["m"] if next_sort_row else 0)
+        existing_by_key = {
+            normalize_account_name_key(r["name"]): dict(r)
+            for r in conn.execute("SELECT id, name FROM accounts").fetchall()
+        }
 
         for item in payload.accounts:
             clean_name = (item.name or "").strip()
@@ -1285,10 +1290,8 @@ def api_bulk_create_accounts(payload: BulkAccountCreatePayload):
                 continue
 
             csv_key = (item.csv_name or clean_name).strip()
-            dup = conn.execute(
-                "SELECT id, name FROM accounts WHERE lower(name) = lower(?)",
-                (clean_name,),
-            ).fetchone()
+            name_key = normalize_account_name_key(clean_name)
+            dup = existing_by_key.get(name_key)
             if dup:
                 aid = int(dup["id"])
                 existing.append({"id": aid, "name": dup["name"], "csv_name": csv_key})
@@ -1361,6 +1364,7 @@ def api_bulk_create_accounts(payload: BulkAccountCreatePayload):
                 )
 
             created.append({"id": aid, "name": clean_name, "csv_name": csv_key})
+            existing_by_key[name_key] = {"id": aid, "name": clean_name}
             account_map[csv_key] = aid
 
     return {"created": created, "existing": existing, "account_map": account_map}
