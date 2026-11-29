@@ -1599,6 +1599,48 @@ def test_notification_bell_alerts_plaid_zillow_and_gdrive(tmp_path, monkeypatch)
         assert clr2["count"] == 1
         assert clr2["alerts"][0]["source"] == "plaid"
 
+        # 4. Exact user scenario: Wrong RapidAPI key on Refresh Zestimate (POST /api/accounts/{id}/zillow-refresh)
+        # Must NOT roll back property_meta.last_zestimate_error when returning HTTP 502!
+        refresh_resp = client.post(f"/api/accounts/{z_acct_id}/zillow-refresh")
+        assert refresh_resp.status_code == 502
+        after_refresh = client.get("/api/alerts").json()
+        assert any(a["source"] == "zillow" and a.get("account_id") == z_acct_id for a in after_refresh["alerts"])
+
+        # 5. Wrong Plaid credentials on POST /api/plaid/link-token must also appear on the bell
+        from sol.backend.providers.plaid_provider import PlaidApiError, PlaidProvider
+
+        def fail_link_token(self, *args, **kwargs):
+            raise PlaidApiError("INVALID_API_KEYS: invalid client_id or secret", error_code="INVALID_API_KEYS")
+
+        monkeypatch.setattr(PlaidProvider, "create_link_token", fail_link_token)
+        plaid_resp = client.post("/api/plaid/link-token", json={"product_scope": "transactions"})
+        assert plaid_resp.status_code == 400
+        after_plaid = client.get("/api/alerts").json()
+        assert any(a["id"] == "plaid-api-error" and "INVALID_API_KEYS" in a["detail"] for a in after_plaid["alerts"])
+
+        # Dismissing the Plaid API error clears it while keeping the needs_reauth institution alert
+        clr_p = client.post("/api/alerts/clear", json={"source": "plaid"}).json()
+        assert not any(a["id"] == "plaid-api-error" for a in clr_p["alerts"])
+        assert any(a["source"] == "plaid" for a in clr_p["alerts"])
+
+        # 6. Wrong Google OAuth Client ID on POST /api/gdrive/connect must also appear on the bell
+        assert (
+            client.put(
+                "/api/gdrive/settings",
+                json={"google_client_id": "bad-client-id", "google_client_secret": "bad-secret"},
+            ).status_code
+            == 200
+        )
+
+        def fail_gdrive_http(method, url, data=None, headers=None, timeout=60):
+            raise gdrive_service.DriveHttpError(400, '{"error":"invalid_client","error_description":"The OAuth client was not found."}')
+
+        monkeypatch.setattr(gdrive_service, "_default_http", fail_gdrive_http)
+        gd_conn = client.post("/api/gdrive/connect")
+        assert gd_conn.status_code == 502
+        after_gd = client.get("/api/alerts").json()
+        assert any(a["source"] == "gdrive" and "invalid_client" in a["detail"] for a in after_gd["alerts"])
+
 
 def test_manual_account_plaid_takeover_preserves_imports_and_cutoff(tmp_path, monkeypatch):
     """

@@ -119,7 +119,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.13.0",
+    version="1.14.0",
     lifespan=lifespan,
 )
 
@@ -504,6 +504,17 @@ def _upsert_app_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
     )
 
 
+def _get_app_setting(conn: sqlite3.Connection, key: str) -> str:
+    row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row and row["value"] is not None else ""
+
+
+def _set_service_error(key: str, message: Optional[str]) -> None:
+    """Persists or clears a service-level error in its own committed transaction (never rolled back by HTTPException)."""
+    with get_db() as conn:
+        _upsert_app_setting(conn, key, (message or "").strip()[:280])
+
+
 TX_JOINED_SELECT = """
     SELECT
         t.*,
@@ -531,13 +542,13 @@ TX_JOINED_SELECT = """
 
 def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
     """
-    Aggregates active errors/warnings across Plaid (2FA / re-auth / sync errors),
+    Aggregates active errors/warnings across Plaid (2FA / re-auth / API & sync errors),
     RapidAPI / Zillow property sync, and Google Drive daily backups for the topbar bell.
     """
     settings = get_settings()
     alerts: List[Dict[str, Any]] = []
 
-    # 1. Plaid institution alerts (reauth / 2FA needed or sync errors)
+    # 1. Plaid institution alerts (reauth / 2FA needed or sync errors) + global Plaid API errors
     inst_rows = conn.execute(
         """
         SELECT id, name, status, last_error, last_synced_at
@@ -572,8 +583,24 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
                 "institution_id": int(inst["id"]),
             }
         )
+    plaid_global_err = _get_app_setting(conn, "plaid_last_error").strip()
+    if plaid_global_err:
+        alerts.append(
+            {
+                "id": "plaid-api-error",
+                "source": "plaid",
+                "source_label": "Plaid",
+                "severity": "error",
+                "title": "Plaid connection / API error",
+                "detail": plaid_global_err,
+                "action_label": "Check Plaid Settings",
+                "action_tab": "settings",
+                "action_subtab": "plaid",
+                "dismissible": True,
+            }
+        )
 
-    # 2. RapidAPI / Zillow property alerts
+    # 2. RapidAPI / Zillow property alerts + global RapidAPI error
     zillow_rows = conn.execute(
         """
         SELECT id, name, zillow_zpid, property_meta
@@ -597,10 +624,12 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
                 "dismissible": False,
             }
         )
+    has_per_acct_zillow_err = False
     for zrow in zillow_rows:
         meta = parse_property_meta(zrow["property_meta"])
         zerr = (meta.get("last_zestimate_error") or "").strip()
         if zerr:
+            has_per_acct_zillow_err = True
             alerts.append(
                 {
                     "id": f"zillow-acct-{zrow['id']}",
@@ -616,6 +645,22 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
                     "account_id": int(zrow["id"]),
                 }
             )
+    rapidapi_global_err = _get_app_setting(conn, "rapidapi_last_error").strip()
+    if rapidapi_global_err and not has_per_acct_zillow_err:
+        alerts.append(
+            {
+                "id": "zillow-global-error",
+                "source": "zillow",
+                "source_label": "RapidAPI · Zillow",
+                "severity": "error",
+                "title": "RapidAPI / Zillow error",
+                "detail": rapidapi_global_err,
+                "action_label": "Open Zillow Properties",
+                "action_tab": "settings",
+                "action_subtab": "plaid",
+                "dismissible": True,
+            }
+        )
 
     # 3. Google Drive backup alerts
     gd = gdrive_get_status(settings)
@@ -627,7 +672,7 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
                 "source": "gdrive",
                 "source_label": "Google Drive",
                 "severity": "error",
-                "title": "Google Drive backup error",
+                "title": "Google Drive error",
                 "detail": gd_err,
                 "action_label": "Open Google Drive Backups",
                 "action_tab": "settings",
@@ -661,7 +706,7 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
 
 
 class ClearAlertPayload(BaseModel):
-    source: str  # 'zillow' | 'gdrive'
+    source: str  # 'plaid' | 'zillow' | 'gdrive'
     account_id: Optional[int] = None
 
 
@@ -679,18 +724,22 @@ def api_clear_alert(payload: ClearAlertPayload):
     src = (payload.source or "").strip().lower()
     if src == "gdrive":
         gdrive_clear_last_error()
-    elif src == "zillow" and payload.account_id is not None:
+    elif src == "plaid":
+        _set_service_error("plaid_last_error", "")
+    elif src == "zillow":
         with get_db() as conn:
-            row = conn.execute("SELECT property_meta FROM accounts WHERE id = ?", (int(payload.account_id),)).fetchone()
-            if row:
-                meta = parse_property_meta(row["property_meta"])
-                meta["last_zestimate_error"] = None
-                conn.execute(
-                    "UPDATE accounts SET property_meta = ? WHERE id = ?",
-                    (json.dumps(meta), int(payload.account_id)),
-                )
+            if payload.account_id is not None:
+                row = conn.execute("SELECT property_meta FROM accounts WHERE id = ?", (int(payload.account_id),)).fetchone()
+                if row:
+                    meta = parse_property_meta(row["property_meta"])
+                    meta["last_zestimate_error"] = None
+                    conn.execute(
+                        "UPDATE accounts SET property_meta = ? WHERE id = ?",
+                        (json.dumps(meta), int(payload.account_id)),
+                    )
+            _upsert_app_setting(conn, "rapidapi_last_error", "")
     else:
-        raise HTTPException(status_code=400, detail="Only dismissible Zillow or Google Drive alerts can be cleared.")
+        raise HTTPException(status_code=400, detail="Only dismissible Plaid, Zillow, or Google Drive alerts can be cleared.")
     with get_db() as conn:
         return _collect_system_alerts(conn)
 
@@ -863,6 +912,7 @@ def api_save_plaid_settings(payload: PlaidSettingsPayload):
             _upsert_app_setting(conn, "sync_hour", str(payload.sync_hour))
         if payload.sync_minute is not None:
             _upsert_app_setting(conn, "sync_minute", str(payload.sync_minute))
+        _upsert_app_setting(conn, "plaid_last_error", "")
     updated = get_settings()
     return {
         "saved": True,
@@ -878,6 +928,7 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
     update_token: Optional[str] = None
     product_scope = payload.product_scope
 
+    cap_err: Optional[str] = None
     with get_db() as conn:
         if payload.institution_id_for_update is not None:
             inst = conn.execute(
@@ -891,28 +942,36 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
         else:
             slots = get_plaid_trial_slot_status(conn)
             if slots["used_items"] >= slots["trial_cap"]:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Plaid Trial 10-Item lifetime cap reached ({slots['used_items']}/{slots['trial_cap']}). "
-                        "Use CSV/Manual check-in or upgrade Plaid plan."
-                    ),
+                cap_err = (
+                    f"Plaid Trial 10-Item lifetime cap reached ({slots['used_items']}/{slots['trial_cap']}). "
+                    "Use CSV/Manual check-in or upgrade Plaid plan."
                 )
+                _upsert_app_setting(conn, "plaid_last_error", cap_err)
+
+    if cap_err:
+        raise HTTPException(status_code=400, detail=cap_err)
 
     try:
-        return plaid.create_link_token(
+        res = plaid.create_link_token(
             product_scope=product_scope,
             access_token_for_update=update_token,
         )
+        _set_service_error("plaid_last_error", "")
+        return res
     except (PlaidBillingGuardrailError, PlaidApiError, ValueError) as exc:
+        _set_service_error("plaid_last_error", str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _set_service_error("plaid_last_error", f"Plaid request failed: {exc}")
+        raise HTTPException(status_code=502, detail=f"Plaid request failed: {exc}") from exc
 
 
 @app.post("/api/plaid/exchange")
 def api_exchange_plaid_token(payload: PlaidExchangeRequest):
+    err_detail: Optional[str] = None
     with get_db() as conn:
         try:
-            return link_plaid_institution(
+            res = link_plaid_institution(
                 conn,
                 public_token=payload.public_token,
                 institution_name=payload.institution_name,
@@ -920,8 +979,14 @@ def api_exchange_plaid_token(payload: PlaidExchangeRequest):
                 product_scope=payload.product_scope,
                 force_duplicate=payload.force_duplicate,
             )
+            _upsert_app_setting(conn, "plaid_last_error", "")
+            return res
         except (PlaidBillingGuardrailError, PlaidApiError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            err_detail = str(exc)
+        except Exception as exc:
+            err_detail = f"Plaid token exchange failed: {exc}"
+    _set_service_error("plaid_last_error", err_detail)
+    raise HTTPException(status_code=400, detail=err_detail)
 
 
 class _LocalSimulatedPlaidProvider(SyncProvider):
@@ -1061,6 +1126,7 @@ def api_simulate_plaid(payload: PlaidSimulateRequest):
 
 @app.post("/api/institutions/{institution_id}/mark-reauth-complete")
 def api_mark_reauth_complete(institution_id: int):
+    err_detail: Optional[str] = None
     with get_db() as conn:
         inst = conn.execute("SELECT * FROM institutions WHERE id = ?", (institution_id,)).fetchone()
         if not inst:
@@ -1068,13 +1134,19 @@ def api_mark_reauth_complete(institution_id: int):
         if str(inst["external_item_id"] or "").startswith("sim_"):
             return sync_single_institution(conn, institution_id, provider=_LocalSimulatedPlaidProvider("followup"), force_write=True)
         try:
-            return sync_single_institution(conn, institution_id, force_write=True)
+            res = sync_single_institution(conn, institution_id, force_write=True)
+            if res.get("status") == "ok":
+                _upsert_app_setting(conn, "plaid_last_error", "")
+            return res
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            err_detail = str(exc)
+    _set_service_error("plaid_last_error", err_detail)
+    raise HTTPException(status_code=400, detail=err_detail)
 
 
 @app.post("/api/sync/run")
 def api_run_sync(payload: SyncRunRequest):
+    err_detail: Optional[str] = None
     with get_db() as conn:
         try:
             if payload.institution_id is not None:
@@ -1085,6 +1157,8 @@ def api_run_sync(payload: SyncRunRequest):
                     )
                     return {"results": [res]}
                 res = sync_single_institution(conn, payload.institution_id, force_write=payload.force_write)
+                if res.get("status") == "ok":
+                    _upsert_app_setting(conn, "plaid_last_error", "")
                 return {"results": [res]}
 
             rows = conn.execute("SELECT id, external_item_id FROM institutions WHERE provider != 'manual'").fetchall()
@@ -1098,9 +1172,13 @@ def api_run_sync(payload: SyncRunRequest):
                     )
                 else:
                     results.append(sync_single_institution(conn, int(r["id"]), force_write=payload.force_write))
+            if results and all(r.get("status") in ("ok", "skipped", "skipped_cadence") for r in results):
+                _upsert_app_setting(conn, "plaid_last_error", "")
             return {"results": results}
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            err_detail = str(exc)
+    _set_service_error("plaid_last_error", err_detail)
+    raise HTTPException(status_code=400, detail=err_detail)
 
 
 # ---------------------------------------------------------------------------
@@ -1422,6 +1500,7 @@ def api_zillow_save_settings(payload: ZillowSettingsPayload):
                 _upsert_app_setting(conn, "rapidapi_key_encrypted", enc)
         if payload.rapidapi_zillow_host is not None and payload.rapidapi_zillow_host.strip():
             _upsert_app_setting(conn, "rapidapi_zillow_host", payload.rapidapi_zillow_host.strip())
+        _upsert_app_setting(conn, "rapidapi_last_error", "")
     updated = get_settings()
     return {
         "configured": bool(updated.rapidapi_key.strip()),
@@ -1487,6 +1566,7 @@ def api_zillow_create_property(payload: ZillowPropertyCreatePayload):
         if payload.fetch_now and settings.rapidapi_key.strip():
             try:
                 sync_res = sync_zillow_account(conn, acct_id, settings=settings, force=True)
+                _upsert_app_setting(conn, "rapidapi_last_error", "")
                 # If user didn't pass a custom name, auto-name from Zillow street address!
                 if not (payload.name or "").strip():
                     street = (sync_res.get("property_meta") or {}).get("street_address")
@@ -1495,6 +1575,7 @@ def api_zillow_create_property(payload: ZillowPropertyCreatePayload):
                         acct_name = street
             except (ZillowApiError, ValueError) as exc:
                 sync_error = str(exc)
+                _upsert_app_setting(conn, "rapidapi_last_error", sync_error[:280])
 
     return {
         "id": acct_id,
@@ -1509,13 +1590,22 @@ def api_zillow_create_property(payload: ZillowPropertyCreatePayload):
 @app.post("/api/accounts/{account_id}/zillow-refresh")
 def api_zillow_refresh_account(account_id: int):
     settings = get_settings()
+    err_detail: Optional[str] = None
+    err_status = 502
     with get_db() as conn:
         try:
-            return sync_zillow_account(conn, account_id, settings=settings, force=True)
+            res = sync_zillow_account(conn, account_id, settings=settings, force=True)
+            _upsert_app_setting(conn, "rapidapi_last_error", "")
+            return res
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            err_detail = str(exc)
+            err_status = 404
         except ZillowApiError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            err_detail = str(exc)
+            err_status = 502
+            _upsert_app_setting(conn, "rapidapi_last_error", err_detail[:280])
+            # Exit `with get_db()` normally so property_meta.last_zestimate_error & rapidapi_last_error COMMIT!
+    raise HTTPException(status_code=err_status, detail=err_detail)
 
 
 @app.post("/api/accounts/{account_id}/clear-deleted-tombstones")
@@ -3277,6 +3367,11 @@ def api_gdrive_save_settings(payload: GoogleDriveSettingsPayload):
             _upsert_setting("drive_emergency_enabled", "true" if payload.drive_emergency_enabled else "false")
         if payload.drive_emergency_folder is not None and payload.drive_emergency_folder.strip():
             _upsert_setting("drive_emergency_folder", payload.drive_emergency_folder.strip())
+
+    if (payload.google_client_id and payload.google_client_id.strip()) or (
+        payload.google_client_secret and payload.google_client_secret.strip()
+    ):
+        gdrive_clear_last_error()
 
     return gdrive_get_status()
 

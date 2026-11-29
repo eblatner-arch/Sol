@@ -142,10 +142,10 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
     setConnecting(true);
     try {
       await api.connectGoogleDrive();
-      await fetchStatus(false);
     } catch (err) {
       if (notify) notify(err.message);
     } finally {
+      await fetchStatus(false);
       setConnecting(false);
     }
   }
@@ -171,7 +171,6 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
     setBackingUp(true);
     try {
       const res = await api.runGoogleDriveBackup();
-      await fetchStatus(false);
       const prunedNote = res.pruned_dates?.length ? ` · pruned ${res.pruned_dates.length} old` : '';
       if (notify) {
         notify(`Backed up ${res.uploaded?.length || 5} files to Google Drive (${res.backup_date}${prunedNote})`);
@@ -179,6 +178,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
     } catch (err) {
       if (notify) notify(err.message);
     } finally {
+      await fetchStatus(false);
       setBackingUp(false);
     }
   }
@@ -192,6 +192,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
     } catch (err) {
       if (notify) notify(err.message);
       setSnapshots([]);
+      await fetchStatus(false);
     } finally {
       setLoadingSnapshots(false);
     }
@@ -224,6 +225,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
       if (onDataChanged) await onDataChanged();
     } catch (err) {
       if (notify) notify(err.message);
+      await fetchStatus(false);
     } finally {
       setRestoringId(null);
     }

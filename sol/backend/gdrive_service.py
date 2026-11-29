@@ -386,6 +386,20 @@ def _gd(
 # ---------------------------------------------------------------------------
 # OAuth 2.0 Device Flow (TVs & Limited Input devices)
 # ---------------------------------------------------------------------------
+def _format_drive_http_error(exc: DriveHttpError, prefix: str = "Google Drive") -> str:
+    try:
+        parsed = json.loads(exc.body)
+        if isinstance(parsed.get("error"), dict):
+            msg = parsed["error"].get("message") or parsed["error"].get("status") or exc.body[:200]
+        else:
+            err_code = parsed.get("error") or ""
+            err_desc = parsed.get("error_description") or ""
+            msg = f"{err_code}: {err_desc}".strip(": ") if (err_code or err_desc) else exc.body[:200]
+    except Exception:
+        msg = (exc.body or f"HTTP {exc.status}")[:200]
+    return f"{prefix}: {msg}"[:240]
+
+
 def start_device_flow(
     settings: Optional[Settings] = None,
     on_connected: Optional[Callable[[], None]] = None,
@@ -397,11 +411,22 @@ def start_device_flow(
             "Add your Google OAuth Client ID and Client Secret first (in Settings → Backups or the HA add-on Configuration tab)."
         )
 
-    res = _post_form(
-        DEVICE_URL,
-        {"client_id": s.google_client_id.strip(), "scope": SCOPE},
-        http_fn=http_fn,
-    )
+    try:
+        res = _post_form(
+            DEVICE_URL,
+            {"client_id": s.google_client_id.strip(), "scope": SCOPE},
+            http_fn=http_fn,
+        )
+    except DriveHttpError as exc:
+        err_msg = _format_drive_http_error(exc, prefix="Google sign-in failed")
+        _update_state(s, last_error=err_msg)
+        raise RuntimeError(err_msg) from exc
+    except Exception as exc:
+        err_msg = f"Google sign-in failed: {str(exc)[:200]}"
+        _update_state(s, last_error=err_msg)
+        raise RuntimeError(err_msg) from exc
+
+    _update_state(s, last_error=None)
     pending = {
         "user_code": res["user_code"],
         "verification_url": res.get("verification_url") or res.get("verification_uri") or "https://www.google.com/device",
@@ -455,7 +480,9 @@ def _poll_device_flow(
             pending["error"] = {
                 "access_denied": "You declined access on the Google page.",
                 "expired_token": "The code expired. Click Connect Google Drive to start again.",
+                "invalid_client": "Invalid Google OAuth Client ID or Client Secret.",
             }.get(err, f"Google sign-in failed ({err or exc.status}).")
+            _update_state(s, last_error=pending["error"])
             return
         except Exception as exc:
             logger.warning("Google device poll error: %s", exc)
@@ -545,6 +572,10 @@ def get_access_token(settings: Optional[Settings] = None, http_fn: Optional[Http
                 last_error="Google sign-in expired or was revoked. Connect Google Drive again in Settings.",
             )
             raise PermissionError("Google Drive authorization expired or was revoked.") from exc
+        _update_state(s, last_error=_format_drive_http_error(exc, prefix="Google auth error"))
+        raise
+    except Exception as exc:
+        _update_state(s, last_error=f"Google auth error: {str(exc)[:200]}")
         raise
 
     _update_state(
@@ -868,41 +899,51 @@ def list_drive_backups(
     http_fn: Optional[HttpFn] = None,
 ) -> Dict[str, Any]:
     s = settings or get_settings()
-    token = get_access_token(s, http_fn=http_fn)
-    root_id = _ensure_root_folder(s, token, http_fn=http_fn)
-    dated_folders = _list_dated_folders(token, root_id, http_fn=http_fn)
+    try:
+        token = get_access_token(s, http_fn=http_fn)
+        root_id = _ensure_root_folder(s, token, http_fn=http_fn)
+        dated_folders = _list_dated_folders(token, root_id, http_fn=http_fn)
 
-    snapshots: List[Dict[str, Any]] = []
-    for folder in dated_folders:
-        fid = str(folder["id"])
-        q = f"'{_escape_q(fid)}' in parents and trashed = false"
-        url = (
-            f"{DRIVE_API}?q={urllib.parse.quote(q)}"
-            f"&fields=files(id,name,size,modifiedTime,mimeType)&spaces=drive&pageSize=50"
-        )
-        _, body = _gd("GET", url, token, http_fn=http_fn)
-        files = json.loads(body.decode("utf-8")).get("files") or []
-        files.sort(key=lambda x: str(x.get("name") or ""))
-        backup_file = next((f for f in files if str(f.get("name") or "").endswith(".backup")), None)
-        snapshots.append(
-            {
-                "date": folder["name"],
-                "folder_id": fid,
-                "folder_url": f"https://drive.google.com/drive/folders/{fid}",
-                "modified_at": folder.get("modifiedTime"),
-                "backup_file_id": backup_file["id"] if backup_file else None,
-                "backup_file_name": backup_file["name"] if backup_file else None,
-                "files": [
-                    {
-                        "id": f["id"],
-                        "name": f["name"],
-                        "size_bytes": int(f.get("size") or 0),
-                        "modified_at": f.get("modifiedTime"),
-                    }
-                    for f in files
-                ],
-            }
-        )
+        snapshots: List[Dict[str, Any]] = []
+        for folder in dated_folders:
+            fid = str(folder["id"])
+            q = f"'{_escape_q(fid)}' in parents and trashed = false"
+            url = (
+                f"{DRIVE_API}?q={urllib.parse.quote(q)}"
+                f"&fields=files(id,name,size,modifiedTime,mimeType)&spaces=drive&pageSize=50"
+            )
+            _, body = _gd("GET", url, token, http_fn=http_fn)
+            files = json.loads(body.decode("utf-8")).get("files") or []
+            files.sort(key=lambda x: str(x.get("name") or ""))
+            backup_file = next((f for f in files if str(f.get("name") or "").endswith(".backup")), None)
+            snapshots.append(
+                {
+                    "date": folder["name"],
+                    "folder_id": fid,
+                    "folder_url": f"https://drive.google.com/drive/folders/{fid}",
+                    "modified_at": folder.get("modifiedTime"),
+                    "backup_file_id": backup_file["id"] if backup_file else None,
+                    "backup_file_name": backup_file["name"] if backup_file else None,
+                    "files": [
+                        {
+                            "id": f["id"],
+                            "name": f["name"],
+                            "size_bytes": int(f.get("size") or 0),
+                            "modified_at": f.get("modifiedTime"),
+                        }
+                        for f in files
+                    ],
+                }
+            )
+    except PermissionError:
+        raise
+    except DriveHttpError as exc:
+        err_msg = _format_drive_http_error(exc)
+        _update_state(s, last_error=err_msg)
+        raise RuntimeError(err_msg) from exc
+    except Exception as exc:
+        _update_state(s, last_error=f"Google Drive: {str(exc)[:200]}")
+        raise
 
     return {
         "folder": s.drive_folder,
@@ -920,26 +961,37 @@ def restore_from_google_drive(
     http_fn: Optional[HttpFn] = None,
 ) -> Dict[str, Any]:
     s = settings or get_settings()
-    token = get_access_token(s, http_fn=http_fn)
+    try:
+        token = get_access_token(s, http_fn=http_fn)
 
-    target_file_id = (file_id or "").strip()
-    if not target_file_id:
-        if not folder_id:
-            raise ValueError("Provide a backup file_id or folder_id to restore.")
-        q = f"'{_escape_q(folder_id)}' in parents and trashed = false"
-        _, body = _gd(
-            "GET",
-            f"{DRIVE_API}?q={urllib.parse.quote(q)}&fields=files(id,name)&spaces=drive&pageSize=25",
-            token,
-            http_fn=http_fn,
-        )
-        files = json.loads(body.decode("utf-8")).get("files") or []
-        match = next((f for f in files if str(f.get("name") or "").endswith(".backup")), None)
-        if not match:
-            raise ValueError("No .backup archive found inside the selected Google Drive snapshot folder.")
-        target_file_id = str(match["id"])
+        target_file_id = (file_id or "").strip()
+        if not target_file_id:
+            if not folder_id:
+                raise ValueError("Provide a backup file_id or folder_id to restore.")
+            q = f"'{_escape_q(folder_id)}' in parents and trashed = false"
+            _, body = _gd(
+                "GET",
+                f"{DRIVE_API}?q={urllib.parse.quote(q)}&fields=files(id,name)&spaces=drive&pageSize=25",
+                token,
+                http_fn=http_fn,
+            )
+            files = json.loads(body.decode("utf-8")).get("files") or []
+            match = next((f for f in files if str(f.get("name") or "").endswith(".backup")), None)
+            if not match:
+                raise ValueError("No .backup archive found inside the selected Google Drive snapshot folder.")
+            target_file_id = str(match["id"])
 
-    _, raw_bytes = _gd("GET", f"{DRIVE_API}/{target_file_id}?alt=media", token, http_fn=http_fn)
+        _, raw_bytes = _gd("GET", f"{DRIVE_API}/{target_file_id}?alt=media", token, http_fn=http_fn)
+    except (PermissionError, ValueError):
+        raise
+    except DriveHttpError as exc:
+        err_msg = _format_drive_http_error(exc, prefix="Drive restore failed")
+        _update_state(s, last_error=err_msg)
+        raise RuntimeError(err_msg) from exc
+    except Exception as exc:
+        _update_state(s, last_error=f"Drive restore failed: {str(exc)[:200]}")
+        raise
+
     result = restore_from_backup_bytes(
         raw_bytes,
         db_path=s.database_path,

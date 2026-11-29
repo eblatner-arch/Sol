@@ -102,10 +102,10 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
     try {
       const res = await api.refreshZillowAccount(acct.id);
       if (notify) notify(`${acct.name}: updated Zestimate to ${formatMoney(res.zestimate, { decimals: 0 })}`);
-      if (onDataChanged) await onDataChanged();
     } catch (err) {
       if (notify) notify(err.message);
     } finally {
+      if (onDataChanged) await onDataChanged();
       setRefreshingId(null);
     }
   }

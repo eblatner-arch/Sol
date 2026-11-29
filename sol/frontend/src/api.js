@@ -1,24 +1,42 @@
 const API_BASE = './api';
 
-async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    headers: options.body instanceof FormData
-      ? undefined
-      : { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
+function isIntegrationAlertPath(path) {
+  return (
+    path.startsWith('/plaid') ||
+    path.startsWith('/sync') ||
+    path.startsWith('/institutions') ||
+    path.startsWith('/settings/plaid') ||
+    path.startsWith('/zillow') ||
+    path.includes('/zillow-refresh') ||
+    path.startsWith('/gdrive')
+  );
+}
 
-  if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
-    try {
-      const errJson = await res.json();
-      if (errJson?.detail) detail = errJson.detail;
-    } catch {
-      // ignore non-json error body
+async function request(path, options = {}) {
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      headers: options.body instanceof FormData
+        ? undefined
+        : { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      ...options,
+    });
+
+    if (!res.ok) {
+      let detail = `Request failed (${res.status})`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.detail) detail = errJson.detail;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(detail);
     }
-    throw new Error(detail);
+    return res.json();
+  } finally {
+    if (typeof window !== 'undefined' && isIntegrationAlertPath(path)) {
+      window.dispatchEvent(new CustomEvent('sol:alerts-dirty'));
+    }
   }
-  return res.json();
 }
 
 export const api = {

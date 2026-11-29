@@ -267,14 +267,33 @@ export default function App() {
   const alertsList = alertsPayload.alerts || [];
   const alertsCount = alertsList.length;
 
+  const refreshAlerts = useCallback(() => {
+    api
+      .getAlerts()
+      .then((fresh) => setAlertsOverride(fresh))
+      .catch(() => {
+        // keep existing alerts
+      });
+  }, []);
+
+  useEffect(() => {
+    const onDirty = () => refreshAlerts();
+    const onFocus = () => refreshAlerts();
+    window.addEventListener('sol:alerts-dirty', onDirty);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('sol:alerts-dirty', onDirty);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [refreshAlerts]);
+
+  useEffect(() => {
+    refreshAlerts();
+  }, [activeTab, refreshAlerts]);
+
   async function handleOpenAlerts() {
     setAlertsOpen(true);
-    try {
-      const fresh = await api.getAlerts();
-      setAlertsOverride(fresh);
-    } catch {
-      // keep existing alerts
-    }
+    refreshAlerts();
   }
 
   async function handleClearAlert(alert) {

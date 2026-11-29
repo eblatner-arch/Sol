@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.14.0
+- **Fixed Notification Bell for All RapidAPI/Zillow, Plaid & Google Drive Failures:**
+  - **RapidAPI / Zillow Fix:** Fixed a SQLite transaction rollback bug on `POST /api/accounts/{id}/zillow-refresh` where raising HTTP 502 inside `with get_db()` rolled back `last_zestimate_error` before it committed. Wrong RapidAPI keys, 401/403/429 errors, and failed refreshes now persist immediately and turn the topbar bell red.
+  - **Plaid Fix:** All Plaid API/key errors (`POST /api/plaid/link-token`, `POST /api/plaid/exchange`, `POST /api/sync/run`, `POST /api/institutions/{id}/mark-reauth-complete`) now commit cleanly to the alert feed in addition to per-institution 2FA / `ITEM_LOGIN_REQUIRED` / sync errors, and auto-clear once fixed.
+  - **Google Drive Fix:** Failures during Google OAuth sign-in (`POST /api/gdrive/connect` with bad Client ID/Secret), device polling (`invalid_client` / `access_denied`), token refresh, snapshot listing, backup, and restore now all persist to Google Drive’s error state and light up the bell.
+  - **Instant UI Reactivity:** Every integration call (success or error) now immediately notifies the topbar bell via `sol:alerts-dirty` (plus tab switch & window focus refresh) so the red badge appears instantaneously without reloading the page.
+
 ## 1.13.0
 - **Create Accounts from CSV (Guided Setup Screen):** Upload a Monarch, Simplifi, or bank CSV (transactions or balance history) and confirm/create every missing account in one clean setup screen before importing:
   - **Smart Auto-Detection:** Automatically extracts account names, last-4 digits (`mask` like `(...4821)`), bank/provider names, account types (`Checking`, `Savings`, `Credit Card`, `Investment / Retirement`, `Loan / Mortgage`, `Real Estate / Asset`), tracking modes, owners, date ranges, and latest balances.
