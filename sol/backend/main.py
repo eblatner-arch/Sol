@@ -82,6 +82,7 @@ from .sync_service import (
     link_plaid_institution,
     nightly_sync_scheduler_loop,
     sync_single_institution,
+    takeover_manual_account_with_plaid,
     utc_now_iso,
 )
 from .transfer_service import (
@@ -116,7 +117,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.11.0",
+    version="1.12.0",
     lifespan=lifespan,
 )
 
@@ -137,6 +138,7 @@ class AccountCreatePayload(BaseModel):
     tracking_mode: str = "transactions"
     sync_cadence: str = "manual"
     sync_day: int = Field(default=1, ge=1, le=28)
+    sync_start_date: Optional[str] = None
     owner: str = "Joint"
     mask: Optional[str] = None
     institution_name: Optional[str] = None
@@ -161,6 +163,11 @@ class AccountUpdatePayload(BaseModel):
 
 class AccountReorderPayload(BaseModel):
     ordered_ids: List[int]
+
+
+class AccountAttachPlaidPayload(BaseModel):
+    plaid_account_id: int
+    sync_start_date: Optional[str] = None
 
 
 class DuplicateMergePayload(BaseModel):
@@ -1113,6 +1120,13 @@ def api_create_account(payload: AccountCreatePayload):
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        sync_start_clean: Optional[str] = None
+        if payload.sync_start_date and payload.sync_start_date.strip():
+            cleaned_sd = payload.sync_start_date.strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned_sd):
+                raise HTTPException(status_code=400, detail="sync_start_date must be YYYY-MM-DD or empty")
+            sync_start_clean = cleaned_sd
+
         next_sort_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 10 AS next_ord FROM accounts").fetchone()
         next_sort = int(next_sort_row["next_ord"] if next_sort_row else 10)
 
@@ -1120,9 +1134,9 @@ def api_create_account(payload: AccountCreatePayload):
             """
             INSERT INTO accounts (
                 institution_id, name, mask, account_type,
-                tracking_mode, sync_cadence, sync_day, owner,
+                tracking_mode, sync_cadence, sync_day, sync_start_date, owner,
                 sort_order, zillow_zpid, zillow_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 inst_id,
@@ -1132,6 +1146,7 @@ def api_create_account(payload: AccountCreatePayload):
                 payload.tracking_mode,
                 payload.sync_cadence,
                 payload.sync_day,
+                sync_start_clean,
                 payload.owner or "Joint",
                 next_sort,
                 zpid_clean,
@@ -1164,6 +1179,20 @@ def api_reorder_accounts(payload: AccountReorderPayload):
                 (idx * 10, int(aid)),
             )
     return {"reordered": len(payload.ordered_ids)}
+
+
+@app.post("/api/accounts/{manual_account_id}/attach-plaid")
+def api_attach_plaid_to_manual_account(manual_account_id: int, payload: AccountAttachPlaidPayload):
+    with get_db() as conn:
+        try:
+            return takeover_manual_account_with_plaid(
+                conn,
+                manual_account_id=manual_account_id,
+                plaid_account_id=payload.plaid_account_id,
+                sync_start_date=payload.sync_start_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.patch("/api/accounts/{account_id}")

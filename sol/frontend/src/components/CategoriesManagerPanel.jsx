@@ -397,7 +397,9 @@ export default function CategoriesManagerPanel({
                             {sc.name}
                           </div>
                           {!isExp && (
-                            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{sc.budget_bucket}</span>
+                            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)', textTransform: 'capitalize' }}>
+                              {sc.budget_bucket}
+                            </span>
                           )}
                         </div>
                       </div>

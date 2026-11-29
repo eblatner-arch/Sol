@@ -142,6 +142,8 @@ export const api = {
     request(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   reorderAccounts: (orderedIds) =>
     request('/accounts/reorder', { method: 'POST', body: JSON.stringify({ ordered_ids: orderedIds }) }),
+  attachPlaidToManualAccount: (manualAccountId, payload) =>
+    request(`/accounts/${manualAccountId}/attach-plaid`, { method: 'POST', body: JSON.stringify(payload) }),
   deleteAccount: (id) =>
     request(`/accounts/${id}`, { method: 'DELETE' }),
   clearAccountTombstones: (id) =>

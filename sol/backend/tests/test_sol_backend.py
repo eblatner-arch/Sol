@@ -1600,6 +1600,301 @@ def test_notification_bell_alerts_plaid_zillow_and_gdrive(tmp_path, monkeypatch)
         assert clr2["alerts"][0]["source"] == "plaid"
 
 
+def test_manual_account_plaid_takeover_preserves_imports_and_cutoff(tmp_path, monkeypatch):
+    """
+    Verifies both workflows for setting up manual accounts + importing history first, then attaching Plaid:
+      1. Explicit takeover via POST /api/accounts/{manual_id}/attach-plaid:
+         - Keeps manual account's name, order, imported history, balances, and `sync_start_date` cutoff
+         - Drops Plaid transactions before cutoff, fuzzy-merges overlapping post-cutoff transactions
+           without duplicates, moves genuinely new transactions, reparents bills/rules, and deletes
+           the duplicate Plaid shell account.
+      2. Automatic takeover during initial sync_single_institution when mask + account_type uniquely
+         matches an unlinked manual account, honoring its `sync_start_date` cutoff immediately.
+    """
+    from fastapi.testclient import TestClient
+
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.db import get_db
+    from sol.backend.main import app
+    from sol.backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+    from sol.backend.sync_service import sync_single_institution
+
+    db_file = tmp_path / "takeover_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    with TestClient(app) as client:
+        # --- PART 1: Explicit takeover via POST /api/accounts/{manual_id}/attach-plaid ---
+        m_resp = client.post(
+            "/api/accounts",
+            json={
+                "name": "My Primary Checking",
+                "institution_name": "Chase Manual",
+                "account_type": "checking",
+                "tracking_mode": "transactions",
+                "sync_cadence": "manual",
+                "sync_start_date": "2026-04-01",
+                "initial_balance": 4500.0,
+            },
+        )
+        assert m_resp.status_code == 200
+        manual_id = m_resp.json()["id"]
+
+        # Seed imported CSV transactions and historical balance on the manual account
+        with get_db(str(db_file)) as conn:
+            conn.execute(
+                """
+                INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+                VALUES (?, '2026-03-31', 4200.0, 'csv')
+                """,
+                (manual_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount,
+                    merchant_raw, merchant_clean, notes, is_reviewed
+                ) VALUES
+                    (?, 'csv_old_1', '2026-03-15', -64.25, 'TRADER JOES #102', 'Trader Joe''s', 'Imported March groceries', 1),
+                    (?, 'csv_overlap_1', '2026-04-03', -18.50, 'BLUE BOTTLE COFFEE', 'Blue Bottle', 'Keep my note!', 1)
+                """,
+                (manual_id, manual_id),
+            )
+
+        # Simulate a Plaid link that created a separate shell account (different name & no matching mask)
+        class SeparatePlaidProvider(SyncProvider):
+            provider_name = "plaid"
+
+            def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+                return ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount(
+                            external_account_id="plaid_acct_chk_9999",
+                            name="TOTAL CHECKING",
+                            official_name="Chase Total Checking",
+                            mask="9999",
+                            account_type="checking",
+                            current_balance=4890.10,
+                            available_balance=4890.10,
+                        )
+                    ],
+                    added=[
+                        # Before cutoff -> must be dropped on takeover!
+                        NormalizedTransaction(
+                            external_tx_id="plaid_tx_pre_cutoff",
+                            external_account_id="plaid_acct_chk_9999",
+                            tx_date="2026-03-15",
+                            amount=-64.25,
+                            merchant_raw="TRADER JOES #102",
+                            merchant_clean="Trader Joes",
+                        ),
+                        # Post-cutoff overlap with csv_overlap_1 -> must fuzzy-link without duplicating!
+                        NormalizedTransaction(
+                            external_tx_id="plaid_tx_overlap",
+                            external_account_id="plaid_acct_chk_9999",
+                            tx_date="2026-04-04",
+                            amount=-18.50,
+                            merchant_raw="SQ *BLUE BOTTLE COFFEE",
+                            merchant_clean="Blue Bottle Coffee",
+                        ),
+                        # Post-cutoff brand new -> must move cleanly onto manual_id!
+                        NormalizedTransaction(
+                            external_tx_id="plaid_tx_new",
+                            external_account_id="plaid_acct_chk_9999",
+                            tx_date="2026-04-06",
+                            amount=-52.00,
+                            merchant_raw="SHELL OIL 1234",
+                            merchant_clean="Shell",
+                        ),
+                    ],
+                    next_cursor="cur_1",
+                    status="ok",
+                )
+
+        with get_db(str(db_file)) as conn:
+            inst_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status)
+                    VALUES ('plaid', 'item_chase_1', 'Chase', ?, 'ok')
+                    """,
+                    (encrypt_secret("tok-chase-1", str(key_file)),),
+                ).lastrowid
+            )
+            sync_single_institution(
+                conn, inst_id, provider=SeparatePlaidProvider(), today=date(2026, 4, 7), force_write=True
+            )
+            plaid_shell_id = int(
+                conn.execute("SELECT id FROM accounts WHERE external_account_id = 'plaid_acct_chk_9999'").fetchone()["id"]
+            )
+            assert plaid_shell_id != manual_id
+
+            # Add colliding balance date on Plaid shell (should NOT overwrite manual's 2026-03-31 CSV balance)
+            conn.execute(
+                """
+                INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+                VALUES (?, '2026-03-31', 9999.99, 'sync')
+                """,
+                (plaid_shell_id,),
+            )
+            # Add a bill & rule pointing at the Plaid shell to ensure reparenting
+            bill_id = int(
+                conn.execute(
+                    "INSERT INTO bills (name, expected_amount, account_id) VALUES ('Internet', 80.0, ?)",
+                    (plaid_shell_id,),
+                ).lastrowid
+            )
+            rule_id = int(
+                conn.execute(
+                    "INSERT INTO rules (match_merchant_regex, match_account_id, set_merchant) VALUES ('SHELL', ?, 'Shell Gas')",
+                    (plaid_shell_id,),
+                ).lastrowid
+            )
+
+        # Perform explicit takeover!
+        take_resp = client.post(
+            f"/api/accounts/{manual_id}/attach-plaid",
+            json={"plaid_account_id": plaid_shell_id},
+        )
+        assert take_resp.status_code == 200
+        take = take_resp.json()
+        assert take["manual_account_id"] == manual_id
+        assert take["removed_plaid_account_id"] == plaid_shell_id
+        assert take["sync_start_date"] == "2026-04-01"
+        assert take["sync_cadence"] == "daily"
+        assert take["tx_skipped_cutoff"] == 1
+        assert take["tx_linked_existing"] == 1
+        assert take["tx_moved"] == 1
+        assert take["balances_merged"] == 1  # 2026-04-07 added; 2026-03-31 preserved!
+
+        # Verify final account, transactions, balances, bill, and rule
+        accts = client.get("/api/accounts").json()["accounts"]
+        assert len(accts) == 1
+        acct = accts[0]
+        assert acct["id"] == manual_id
+        assert acct["name"] == "My Primary Checking"
+        assert acct["institution_provider"] == "plaid"
+        assert acct["institution_name"] == "Chase"
+        assert acct["external_account_id"] == "plaid_acct_chk_9999"
+        assert acct["mask"] == "9999"
+        assert acct["sync_start_date"] == "2026-04-01"
+        assert acct["sync_cadence"] == "daily"
+
+        with get_db(str(db_file)) as conn:
+            txs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM transactions WHERE account_id = ? ORDER BY tx_date ASC, id ASC",
+                    (manual_id,),
+                ).fetchall()
+            ]
+            assert len(txs) == 3  # csv_old_1 + linked csv_overlap_1 + moved plaid_tx_new (0 duplicates!)
+            assert txs[0]["external_tx_id"] == "csv_old_1"
+            assert txs[0]["notes"] == "Imported March groceries"
+            assert txs[1]["external_tx_id"] == "plaid_tx_overlap"
+            assert txs[1]["merchant_clean"] == "Blue Bottle"
+            assert txs[1]["notes"] == "Keep my note!"
+            assert txs[2]["external_tx_id"] == "plaid_tx_new"
+
+            # Verify CSV balance on 2026-03-31 was NOT overwritten, while 2026-04-07 was merged
+            bal_0331 = conn.execute(
+                "SELECT current_balance, source FROM account_balances WHERE account_id = ? AND balance_date = '2026-03-31'",
+                (manual_id,),
+            ).fetchone()
+            assert bal_0331["current_balance"] == 4200.0
+            assert bal_0331["source"] == "csv"
+            bal_0407 = conn.execute(
+                "SELECT current_balance FROM account_balances WHERE account_id = ? AND balance_date = '2026-04-07'",
+                (manual_id,),
+            ).fetchone()
+            assert bal_0407["current_balance"] == 4890.10
+
+            # Verify bill & rule reparented
+            assert conn.execute("SELECT account_id FROM bills WHERE id = ?", (bill_id,)).fetchone()["account_id"] == manual_id
+            assert conn.execute("SELECT match_account_id FROM rules WHERE id = ?", (rule_id,)).fetchone()["match_account_id"] == manual_id
+
+        # --- PART 2: Smart auto-takeover on initial sync when mask + account_type uniquely matches ---
+        cc_resp = client.post(
+            "/api/accounts",
+            json={
+                "name": "Amex Gold (Mine)",
+                "institution_name": "Amex",
+                "mask": "7712",
+                "account_type": "credit",
+                "tracking_mode": "transactions",
+                "sync_cadence": "manual",
+                "sync_start_date": "2026-05-01",
+            },
+        )
+        assert cc_resp.status_code == 200
+        manual_cc_id = cc_resp.json()["id"]
+
+        class AutoMatchPlaidProvider(SyncProvider):
+            provider_name = "plaid"
+
+            def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+                return ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount(
+                            external_account_id="plaid_amex_7712",
+                            name="American Express Gold Card",
+                            official_name="American Express Gold Card",
+                            mask="7712",
+                            account_type="credit",
+                            current_balance=-320.40,
+                        )
+                    ],
+                    added=[
+                        NormalizedTransaction(
+                            external_tx_id="amex_pre_cutoff",
+                            external_account_id="plaid_amex_7712",
+                            tx_date="2026-04-20",
+                            amount=-45.00,
+                            merchant_raw="OLD DINNER",
+                            merchant_clean="Old Dinner",
+                        ),
+                        NormalizedTransaction(
+                            external_tx_id="amex_post_cutoff",
+                            external_account_id="plaid_amex_7712",
+                            tx_date="2026-05-04",
+                            amount=-32.50,
+                            merchant_raw="NEW LUNCH",
+                            merchant_clean="New Lunch",
+                        ),
+                    ],
+                    next_cursor="amex_c1",
+                    status="ok",
+                )
+
+        with get_db(str(db_file)) as conn:
+            amex_inst_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status)
+                    VALUES ('plaid', 'item_amex_1', 'American Express', ?, 'ok')
+                    """,
+                    (encrypt_secret("tok-amex-1", str(key_file)),),
+                ).lastrowid
+            )
+            auto_res = sync_single_institution(
+                conn, amex_inst_id, provider=AutoMatchPlaidProvider(), today=date(2026, 5, 5), force_write=True
+            )
+            assert auto_res["accounts_taken_over"] == 1
+            assert auto_res["tx_skipped_cutoff"] == 1
+            assert auto_res["tx_added"] == 1
+
+            cc_row = conn.execute("SELECT * FROM accounts WHERE id = ?", (manual_cc_id,)).fetchone()
+            assert cc_row["name"] == "Amex Gold (Mine)"
+            assert cc_row["external_account_id"] == "plaid_amex_7712"
+            assert cc_row["sync_start_date"] == "2026-05-01"
+            assert cc_row["sync_cadence"] == "daily"
+            # No duplicate account was created!
+            assert conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 2
+
+
+
 
 
 

@@ -405,7 +405,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             ) : (
               <>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-                  1. Copy this code, then open Google’s device sign-in page and approve access (scoped strictly to Sol’s own backup files).
+                  Copy this code, open Google’s device sign-in page, and approve access (scoped strictly to Sol’s own backup files).
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                   <span
@@ -461,9 +461,9 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
           </div>
           {status?.emergency_enabled !== false && (
             <div>
-              <strong style={{ color: 'var(--ink-secondary)' }}>Put in Important Documents / In Case of Emergency:</strong>{' '}
-              After your first backup, drag <strong>{status?.emergency_folder || 'Finances — In Case of Emergency'}</strong> once into your existing{' '}
-              <span className="mono">Important Documents / In Case of Emergency</span> folder in Google Drive. Sol tracks it by permanent folder ID and keeps the latest files updated there automatically every night.
+              <strong style={{ color: 'var(--ink-secondary)' }}>Emergency Copy in Drive:</strong>{' '}
+              After your first backup, drag <strong>{status?.emergency_folder || 'Finances — In Case of Emergency'}</strong> once into your{' '}
+              <span className="mono">Important Documents / In Case of Emergency</span> folder. Sol tracks it by permanent Drive ID and keeps the latest files updated there automatically every night.
             </div>
           )}
         </div>
@@ -481,7 +481,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             }}
           >
             <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-              Uses the exact same Google OAuth <strong>TVs &amp; Limited Input devices</strong> Client ID &amp; Secret as your Flight Tracker / OOOI Flight Logger add-ons (you can paste the same credentials here or in the HA add-on Configuration tab).
+              Uses a Google OAuth <strong>TVs &amp; Limited Input devices</strong> Client ID &amp; Secret (paste here or set in the Home Assistant add-on Configuration tab).
             </div>
 
             <div className="form-grid-2">
@@ -498,7 +498,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
               </div>
               <div className="field">
                 <label>
-                  Google Client Secret {status?.has_client_secret ? '(saved encrypted — leave blank to keep)' : ''}
+                  Google Client Secret {status?.has_client_secret ? '(saved — leave blank to keep)' : ''}
                 </label>
                 <input
                   className="input"

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.12.0
+- **Manual Account → Plaid Takeover (Preserve Imports & Cutoff Date):** Set up all your manual accounts first, import your historical CSV transactions and balance history, set **Ignore Plaid Before** (`sync_start_date`), and then connect Plaid:
+  - **Auto-Takeover on Initial Plaid Link:** When Plaid syncs an account that uniquely matches an unlinked manual account (by last-4 digits + account type, or exact name), Sol automatically takes over the manual account — preserving its name, order, imported history, balances, and **Ignore Plaid Before** cutoff date.
+  - **1-Tap Attach Plaid / Take Over Manual (`POST /api/accounts/{id}/attach-plaid`):** If Plaid created a separate account (different bank name or mask), tap **Attach Plaid…** on any manual account (or **Take Over Manual…** on any Plaid account) to transfer the live Plaid connection onto your manual account, review or adjust the **Ignore Plaid Before** cutoff right in the modal, drop pre-cutoff Plaid rows, fuzzy-merge overlapping post-cutoff rows without duplicates, preserve imported balance dates, reparent bills/rules, and remove the duplicate Plaid shell.
+- **Settings Clarity Pass:**
+  - **Source-Aware Account Cards (`Plaid` / `Zillow` / `Manual`):** Each account now displays a clear source pill and only the controls relevant to it — Zillow properties show only Account Type and Zillow Refresh (zero Plaid wording, zero cutoff date, zero tracking dropdown); Manual accounts hide the confusing `"Manual (Plaid paused)"` schedule and clearly label **Ignore Plaid Before (When Linked)**.
+  - **Plain-English Copy Across Settings:** Simplified Bank Sync (Plaid), Zillow Properties, Rules (added confirmation on delete + empty state), Merchants (added empty state), Categories, and Exports & Backups copy, and hid the local test simulator when real Plaid API keys are configured.
+
 ## 1.11.0
 - **Dual-Location Google Drive Emergency Mirror (`In Case of Emergency`):** Every daily Google Drive backup now automatically pushes to **both**:
   1. Your 7-day rolling dated archive (`Sol Budget (Home Assistant)/YYYY-MM-DD/`), AND

@@ -351,6 +351,357 @@ def _upsert_synced_transaction(
     return "added"
 
 
+def _cleanup_orphan_manual_institution(conn: sqlite3.Connection, inst_id: Optional[int]) -> None:
+    if not inst_id:
+        return
+    row = conn.execute("SELECT provider FROM institutions WHERE id = ?", (int(inst_id),)).fetchone()
+    if not row or row["provider"] != "manual":
+        return
+    still_used = conn.execute(
+        "SELECT 1 FROM accounts WHERE institution_id = ? LIMIT 1",
+        (int(inst_id),),
+    ).fetchone()
+    if not still_used:
+        conn.execute("DELETE FROM institutions WHERE id = ?", (int(inst_id),))
+
+
+def _default_plaid_cadence(account_type: Optional[str]) -> str:
+    return "monthly" if (account_type or "").lower() in ("investment", "loan", "asset") else "daily"
+
+
+def _find_unique_manual_takeover_match(
+    conn: sqlite3.Connection,
+    nacct: Any,
+    claimed_ids: set[int],
+) -> Optional[Dict[str, Any]]:
+    """
+    Finds an unambiguous unlinked manual account that matches an incoming Plaid account
+    so pre-created manual accounts (with imported CSV history and an optional
+    `sync_start_date` cutoff) are seamlessly taken over on initial Plaid link.
+    Never guesses when multiple candidates match.
+    """
+    candidates = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT a.*
+            FROM accounts a
+            LEFT JOIN institutions i ON i.id = a.institution_id
+            WHERE a.external_account_id IS NULL
+              AND COALESCE(TRIM(a.zillow_zpid), '') = ''
+              AND (i.provider IS NULL OR i.provider = 'manual')
+            ORDER BY a.id ASC
+            """
+        ).fetchall()
+        if int(r["id"]) not in claimed_ids
+    ]
+    if not candidates:
+        return None
+
+    in_mask = (nacct.mask or "").strip()[-4:]
+    in_type = (nacct.account_type or "").strip().lower()
+    in_names = {
+        n.strip().lower()
+        for n in (nacct.name, getattr(nacct, "official_name", None))
+        if n and n.strip()
+    }
+
+    # Priority 1: Exact last-4 mask + same account_type
+    if in_mask:
+        mask_matches = [
+            c
+            for c in candidates
+            if (c.get("mask") or "").strip()[-4:] == in_mask
+            and (c.get("account_type") or "").strip().lower() == in_type
+        ]
+        if len(mask_matches) == 1:
+            return mask_matches[0]
+
+    # Priority 2: Exact case-insensitive account name match (with compatible mask)
+    if in_names:
+        name_matches = []
+        for c in candidates:
+            cname = (c.get("name") or "").strip().lower()
+            cmask = (c.get("mask") or "").strip()[-4:]
+            if cname in in_names and (not cmask or not in_mask or cmask == in_mask):
+                name_matches.append(c)
+        if len(name_matches) == 1:
+            return name_matches[0]
+
+    return None
+
+
+def takeover_manual_account_with_plaid(
+    conn: sqlite3.Connection,
+    manual_account_id: int,
+    plaid_account_id: int,
+    sync_start_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Transfers a Plaid account's live connection onto an existing manual account,
+    preserving the manual account's name, type, sort order, imported transactions,
+    balance history, and `sync_start_date` ("Ignore Plaid Before") cutoff, then
+    removes the duplicate Plaid shell account.
+    """
+    import re
+
+    if int(manual_account_id) == int(plaid_account_id):
+        raise ValueError("Choose two different accounts.")
+
+    manual_row = conn.execute(
+        """
+        SELECT a.*, i.provider AS institution_provider, i.name AS institution_name
+        FROM accounts a
+        LEFT JOIN institutions i ON i.id = a.institution_id
+        WHERE a.id = ?
+        """,
+        (int(manual_account_id),),
+    ).fetchone()
+    if not manual_row:
+        raise ValueError("Manual account not found.")
+    manual = dict(manual_row)
+
+    if manual.get("institution_provider") == "plaid" or manual.get("external_account_id"):
+        raise ValueError(f"'{manual['name']}' is already linked to Plaid.")
+    if (manual.get("zillow_zpid") or "").strip():
+        raise ValueError(f"'{manual['name']}' is a Zillow property and cannot be linked to Plaid.")
+
+    plaid_row = conn.execute(
+        """
+        SELECT a.*, i.provider AS institution_provider, i.name AS institution_name
+        FROM accounts a
+        LEFT JOIN institutions i ON i.id = a.institution_id
+        WHERE a.id = ?
+        """,
+        (int(plaid_account_id),),
+    ).fetchone()
+    if not plaid_row:
+        raise ValueError("Plaid account not found.")
+    plaid = dict(plaid_row)
+
+    if plaid.get("institution_provider") != "plaid" or not plaid.get("external_account_id"):
+        raise ValueError(f"'{plaid['name']}' is not a Plaid-linked account.")
+
+    if sync_start_date is not None:
+        cleaned_cutoff = sync_start_date.strip()
+        if cleaned_cutoff and not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned_cutoff):
+            raise ValueError("Ignore Plaid Before date must be YYYY-MM-DD or empty.")
+        cutoff = cleaned_cutoff
+    else:
+        cutoff = (manual.get("sync_start_date") or "").strip()
+
+    old_manual_inst_id = manual.get("institution_id")
+    plaid_ext_id = plaid["external_account_id"]
+    new_cadence = (
+        _default_plaid_cadence(manual.get("account_type"))
+        if (manual.get("sync_cadence") or "manual") == "manual"
+        else manual.get("sync_cadence")
+    )
+    new_mask = (manual.get("mask") or "").strip() or plaid.get("mask")
+    new_official = plaid.get("official_name") or manual.get("official_name")
+    months = [m for m in (manual.get("last_written_month"), plaid.get("last_written_month")) if m]
+    new_last_written_month = max(months) if months else None
+
+    # Release UNIQUE external_account_id on the Plaid shell before attaching to the manual account
+    conn.execute("UPDATE accounts SET external_account_id = NULL WHERE id = ?", (int(plaid_account_id),))
+    conn.execute(
+        """
+        UPDATE accounts
+        SET institution_id = ?,
+            external_account_id = ?,
+            official_name = ?,
+            mask = ?,
+            sync_cadence = ?,
+            sync_start_date = ?,
+            last_written_month = ?
+        WHERE id = ?
+        """,
+        (
+            plaid["institution_id"],
+            plaid_ext_id,
+            new_official,
+            new_mask,
+            new_cadence,
+            cutoff or None,
+            new_last_written_month,
+            int(manual_account_id),
+        ),
+    )
+
+    # Migrate / deduplicate transactions from the Plaid shell onto the manual account
+    tx_moved = 0
+    tx_linked_existing = 0
+    tx_skipped_cutoff = 0
+    tx_skipped_deleted = 0
+    tx_skipped_balance_only = 0
+
+    plaid_txs = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE account_id = ? AND split_parent_id IS NULL
+            ORDER BY tx_date ASC, id ASC
+            """,
+            (int(plaid_account_id),),
+        ).fetchall()
+    ]
+    matcher = TxMatcher(conn, account_ids=[int(manual_account_id)], allowed_sources={"csv", "manual"})
+
+    for ptx in plaid_txs:
+        pid = int(ptx["id"])
+        p_ext = ptx.get("external_tx_id")
+        p_pend = ptx.get("pending_external_tx_id")
+
+        if manual.get("tracking_mode") == "balance_only":
+            conn.execute("DELETE FROM transactions WHERE id = ?", (pid,))
+            tx_skipped_balance_only += 1
+            continue
+
+        if cutoff and (ptx.get("tx_date") or "") < cutoff:
+            conn.execute("DELETE FROM transactions WHERE id = ?", (pid,))
+            tx_skipped_cutoff += 1
+            continue
+
+        if is_deleted_provider_tx(conn, p_ext, p_pend):
+            conn.execute("DELETE FROM transactions WHERE id = ?", (pid,))
+            tx_skipped_deleted += 1
+            continue
+
+        # Already known on manual account via alias?
+        if p_ext:
+            alias_target = lookup_alias(conn, p_ext)
+            if alias_target is not None:
+                existing_on_manual = conn.execute(
+                    "SELECT id FROM transactions WHERE id = ? AND account_id = ?",
+                    (alias_target, int(manual_account_id)),
+                ).fetchone()
+                if existing_on_manual:
+                    conn.execute("DELETE FROM transactions WHERE id = ?", (pid,))
+                    tx_linked_existing += 1
+                    continue
+
+        matched_existing = None
+        if not ptx.get("is_split_parent"):
+            matched_existing = matcher.match(
+                account_id=int(manual_account_id),
+                tx_date=ptx["tx_date"],
+                amount=float(ptx["amount"]),
+                merchant_texts=[ptx.get("merchant_clean"), ptx.get("merchant_raw")],
+                incoming_ext_id=p_ext,
+            )
+
+        if matched_existing:
+            target_id = int(matched_existing["id"])
+            old_ext_id = matched_existing.get("external_tx_id")
+            plaid_aliases = [
+                r["alias"]
+                for r in conn.execute(
+                    "SELECT alias FROM transaction_aliases WHERE transaction_id = ?",
+                    (pid,),
+                ).fetchall()
+            ]
+            # Delete duplicate Plaid row first so external_tx_id UNIQUE constraint is free
+            conn.execute("DELETE FROM transactions WHERE id = ?", (pid,))
+            if old_ext_id and old_ext_id != p_ext:
+                add_alias(conn, old_ext_id, target_id)
+            if p_ext:
+                conn.execute(
+                    """
+                    UPDATE transactions
+                    SET external_tx_id = ?,
+                        pending_external_tx_id = COALESCE(?, pending_external_tx_id),
+                        is_pending = ?,
+                        merchant_raw = CASE
+                            WHEN merchant_raw IS NULL OR TRIM(merchant_raw) = '' THEN ?
+                            ELSE merchant_raw
+                        END,
+                        raw_payload = COALESCE(raw_payload, ?)
+                    WHERE id = ?
+                    """,
+                    (
+                        p_ext,
+                        p_pend,
+                        int(ptx.get("is_pending") or 0),
+                        ptx.get("merchant_raw"),
+                        ptx.get("raw_payload"),
+                        target_id,
+                    ),
+                )
+            for al in plaid_aliases:
+                add_alias(conn, al, target_id)
+            tx_linked_existing += 1
+        else:
+            conn.execute(
+                "UPDATE transactions SET account_id = ? WHERE id = ? OR split_parent_id = ?",
+                (int(manual_account_id), pid, pid),
+            )
+            tx_moved += 1
+
+    # Merge balances without overwriting existing imported dates on the manual account
+    balances_merged = 0
+    plaid_bals = conn.execute(
+        "SELECT * FROM account_balances WHERE account_id = ? ORDER BY balance_date ASC",
+        (int(plaid_account_id),),
+    ).fetchall()
+    for b in plaid_bals:
+        cur_b = conn.execute(
+            """
+            INSERT OR IGNORE INTO account_balances (
+                account_id, balance_date, current_balance, available_balance, credit_limit, source
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(manual_account_id),
+                b["balance_date"],
+                b["current_balance"],
+                b["available_balance"],
+                b["credit_limit"],
+                b["source"],
+            ),
+        )
+        balances_merged += cur_b.rowcount
+
+    # Reparent tombstones, bills, and rules pointing at the Plaid shell
+    conn.execute(
+        "UPDATE deleted_external_tx_ids SET account_id = ? WHERE account_id = ?",
+        (int(manual_account_id), int(plaid_account_id)),
+    )
+    conn.execute(
+        "UPDATE bills SET account_id = ? WHERE account_id = ?",
+        (int(manual_account_id), int(plaid_account_id)),
+    )
+    conn.execute(
+        "UPDATE rules SET match_account_id = ? WHERE match_account_id = ?",
+        (int(manual_account_id), int(plaid_account_id)),
+    )
+
+    # Remove the now-empty Plaid shell account and clean up any orphaned manual institution
+    conn.execute("DELETE FROM accounts WHERE id = ?", (int(plaid_account_id),))
+    _cleanup_orphan_manual_institution(conn, old_manual_inst_id)
+
+    from .transfer_service import auto_link_transfers
+
+    auto_link_transfers(conn)
+
+    return {
+        "status": "ok",
+        "manual_account_id": int(manual_account_id),
+        "manual_account_name": manual["name"],
+        "removed_plaid_account_id": int(plaid_account_id),
+        "removed_plaid_account_name": plaid["name"],
+        "institution_name": plaid.get("institution_name"),
+        "sync_start_date": cutoff or None,
+        "sync_cadence": new_cadence,
+        "tx_moved": tx_moved,
+        "tx_linked_existing": tx_linked_existing,
+        "tx_skipped_cutoff": tx_skipped_cutoff,
+        "tx_skipped_deleted": tx_skipped_deleted,
+        "tx_skipped_balance_only": tx_skipped_balance_only,
+        "balances_merged": balances_merged,
+    }
+
+
 def sync_single_institution(
     conn: sqlite3.Connection,
     institution_id: int,
@@ -421,6 +772,8 @@ def sync_single_institution(
     # Ensure accounts exist & record balance snapshots per cadence rules
     acct_map: Dict[str, Dict[str, Any]] = {}
     balances_written = 0
+    accounts_taken_over = 0
+    claimed_manual_ids: set[int] = set()
 
     for nacct in res.accounts:
         row = conn.execute(
@@ -428,27 +781,64 @@ def sync_single_institution(
             (nacct.external_account_id,),
         ).fetchone()
         if not row:
-            default_mode = "balance_only" if nacct.account_type in ("investment", "loan", "asset") else "transactions"
-            cur = conn.execute(
-                """
-                INSERT INTO accounts (
-                    institution_id, external_account_id, name, official_name, mask,
-                    account_type, tracking_mode, sync_cadence, sync_day
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'daily', 1)
-                """,
-                (
-                    institution_id,
-                    nacct.external_account_id,
-                    nacct.name,
-                    nacct.official_name,
-                    nacct.mask,
-                    nacct.account_type,
-                    default_mode,
-                ),
-            )
-            acct_id = int(cur.lastrowid)
-            acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
-            write_allowed = True
+            # Check if an unambiguous unlinked manual account should be taken over
+            matched_manual = _find_unique_manual_takeover_match(conn, nacct, claimed_manual_ids)
+            if matched_manual:
+                acct_id = int(matched_manual["id"])
+                claimed_manual_ids.add(acct_id)
+                old_manual_inst_id = matched_manual.get("institution_id")
+                next_cadence = (
+                    _default_plaid_cadence(matched_manual.get("account_type"))
+                    if (matched_manual.get("sync_cadence") or "manual") == "manual"
+                    else matched_manual.get("sync_cadence")
+                )
+                next_mask = (matched_manual.get("mask") or "").strip() or nacct.mask
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET institution_id = ?,
+                        external_account_id = ?,
+                        official_name = ?,
+                        mask = ?,
+                        sync_cadence = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        institution_id,
+                        nacct.external_account_id,
+                        nacct.official_name or matched_manual.get("official_name"),
+                        next_mask,
+                        next_cadence,
+                        acct_id,
+                    ),
+                )
+                _cleanup_orphan_manual_institution(conn, old_manual_inst_id)
+                acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
+                write_allowed = True
+                accounts_taken_over += 1
+            else:
+                default_mode = "balance_only" if nacct.account_type in ("investment", "loan", "asset") else "transactions"
+                cur = conn.execute(
+                    """
+                    INSERT INTO accounts (
+                        institution_id, external_account_id, name, official_name, mask,
+                        account_type, tracking_mode, sync_cadence, sync_day
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        institution_id,
+                        nacct.external_account_id,
+                        nacct.name,
+                        nacct.official_name,
+                        nacct.mask,
+                        nacct.account_type,
+                        default_mode,
+                        _default_plaid_cadence(nacct.account_type),
+                    ),
+                )
+                acct_id = int(cur.lastrowid)
+                acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
+                write_allowed = True
         else:
             acct_dict = dict(row)
             acct_id = int(acct_dict["id"])
@@ -582,6 +972,8 @@ def sync_single_institution(
         (res.next_cursor, finished, institution_id),
     )
     msg_parts = ["Synced cleanly"]
+    if accounts_taken_over:
+        msg_parts.append(f"linked {accounts_taken_over} manual account(s)")
     if tx_matched_existing:
         msg_parts.append(f"linked {tx_matched_existing} existing")
     if tx_skipped_cutoff:
@@ -603,6 +995,7 @@ def sync_single_institution(
     return {
         "institution_id": institution_id,
         "status": "ok",
+        "accounts_taken_over": accounts_taken_over,
         "tx_added": tx_added,
         "tx_modified": tx_modified,
         "tx_matched_existing": tx_matched_existing,

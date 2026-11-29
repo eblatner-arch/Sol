@@ -179,11 +179,11 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
           style={{ padding: 16, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 12 }}
         >
           <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-            Uses RapidAPI <span className="mono">zillow-scraper-api2</span> (stored Fernet-encrypted in Sol, or set <span className="mono">rapidapi_key</span> in the HA add-on Configuration tab).
+            Uses RapidAPI <span className="mono">zillow-scraper-api2</span>. Your key is stored encrypted in Sol (or set <span className="mono">rapidapi_key</span> in the Home Assistant add-on Configuration tab).
           </div>
           <div className="form-grid-2">
             <div className="field">
-              <label>RapidAPI Key {zSettings.configured ? '(saved encrypted — leave blank to keep)' : ''}</label>
+              <label>RapidAPI Key {zSettings.configured ? '(saved — leave blank to keep)' : ''}</label>
               <input
                 className="input"
                 type="password"
