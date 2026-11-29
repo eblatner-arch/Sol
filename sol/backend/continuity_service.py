@@ -81,6 +81,7 @@ def _load_accounts_directory(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             ORDER BY ab2.balance_date DESC, ab2.id DESC
             LIMIT 1
         )
+        WHERE COALESCE(a.is_closed, 0) = 0
         ORDER BY a.is_hidden ASC, a.sort_order ASC, a.account_type ASC, a.name ASC
         """
     ).fetchall()
@@ -399,7 +400,7 @@ def build_family_financial_guide_html(
     hidden_note_html = ""
     if hidden_accounts:
         h_items = ", ".join(f"{e(a['name'])} ({e(a['where_held'])})" for a in hidden_accounts)
-        hidden_note_html = f'<p class="muted" style="margin-top:10px;font-size:12.5px;"><strong>Hidden / Closed accounts archived in CSVs:</strong> {h_items}</p>'
+        hidden_note_html = f'<p class="muted" style="margin-top:10px;font-size:12.5px;"><strong>Hidden accounts archived in CSVs:</strong> {h_items}</p>'
 
     # Build Recurring Bills & Subscriptions table
     recurring_rows_html: List[str] = []

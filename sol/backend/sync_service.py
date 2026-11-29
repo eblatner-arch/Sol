@@ -33,6 +33,8 @@ def should_write_account_update(account: Dict[str, Any], today: Optional[date] =
       on the 1st automatically catches up on the 2nd!
     """
     d = today or date.today()
+    if account.get("is_closed"):
+        return False
     cadence = (account.get("sync_cadence") or "daily").lower()
     if cadence == "manual":
         return False
@@ -389,6 +391,7 @@ def _find_unique_manual_takeover_match(
             LEFT JOIN institutions i ON i.id = a.institution_id
             WHERE a.external_account_id IS NULL
               AND COALESCE(TRIM(a.zillow_zpid), '') = ''
+              AND COALESCE(a.is_closed, 0) = 0
               AND (i.provider IS NULL OR i.provider = 'manual')
             ORDER BY a.id ASC
             """
@@ -463,6 +466,8 @@ def takeover_manual_account_with_plaid(
         raise ValueError("Manual account not found.")
     manual = dict(manual_row)
 
+    if manual.get("is_closed"):
+        raise ValueError(f"'{manual['name']}' is closed. Reopen it before attaching Plaid.")
     if manual.get("institution_provider") == "plaid" or manual.get("external_account_id"):
         raise ValueError(f"'{manual['name']}' is already linked to Plaid.")
     if (manual.get("zillow_zpid") or "").strip():
@@ -481,6 +486,8 @@ def takeover_manual_account_with_plaid(
         raise ValueError("Plaid account not found.")
     plaid = dict(plaid_row)
 
+    if plaid.get("is_closed"):
+        raise ValueError(f"'{plaid['name']}' is closed. Reopen it before linking.")
     if plaid.get("institution_provider") != "plaid" or not plaid.get("external_account_id"):
         raise ValueError(f"'{plaid['name']}' is not a Plaid-linked account.")
 
@@ -844,7 +851,7 @@ def sync_single_institution(
         else:
             acct_dict = dict(row)
             acct_id = int(acct_dict["id"])
-            write_allowed = force_write or should_write_account_update(acct_dict, today=d)
+            write_allowed = False if acct_dict.get("is_closed") else (force_write or should_write_account_update(acct_dict, today=d))
 
         acct_map[nacct.external_account_id] = acct_dict
 
@@ -911,7 +918,11 @@ def sync_single_institution(
                 acct_map[ntx.external_account_id] = acct_dict
         if not acct_dict:
             continue
-        if acct_dict.get("tracking_mode") == "balance_only" or acct_dict.get("sync_cadence") == "manual":
+        if (
+            acct_dict.get("is_closed")
+            or acct_dict.get("tracking_mode") == "balance_only"
+            or acct_dict.get("sync_cadence") == "manual"
+        ):
             continue
 
         # Respect per-account Plaid sync start date cutoff (never re-import older history)
@@ -942,8 +953,16 @@ def sync_single_institution(
             tx_matched_existing += 1
 
     for rem_ext_id in res.removed_external_tx_ids:
-        row = conn.execute("SELECT id FROM transactions WHERE external_tx_id = ?", (rem_ext_id,)).fetchone()
-        if not row:
+        row = conn.execute(
+            """
+            SELECT t.id, COALESCE(a.is_closed, 0) AS acct_is_closed
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.external_tx_id = ?
+            """,
+            (rem_ext_id,),
+        ).fetchone()
+        if not row or row["acct_is_closed"]:
             continue
         # If this row was originally imported via CSV, keep the user's row and restore its CSV ID
         csv_alias = conn.execute(

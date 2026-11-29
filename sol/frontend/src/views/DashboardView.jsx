@@ -37,7 +37,7 @@ export default function DashboardView({
   const wf = budget?.waterfall || {};
   const billItems = budget?.bills_section?.items || [];
   const groups = budget?.expense_groups || [];
-  const activeAccounts = accounts.filter((a) => !a.is_hidden);
+  const activeAccounts = accounts.filter((a) => !a.is_hidden && !a.is_closed);
   const isEmpty = activeAccounts.length === 0 && recentTxs.length === 0;
 
   const pacePct = getMonthPacePercent(month);

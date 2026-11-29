@@ -753,7 +753,7 @@ export default function TransactionsView({
                 <select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
                   <option value="">All Accounts</option>
                   {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
+                    <option key={a.id} value={a.id}>{a.name}{a.is_closed ? ' (Closed)' : ''}</option>
                   ))}
                 </select>
               </div>
@@ -884,7 +884,7 @@ export default function TransactionsView({
                   onChange={(e) => setNewTx({ ...newTx, account_id: e.target.value })}
                 >
                   {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
+                    <option key={a.id} value={a.id}>{a.name}{a.is_closed ? ' (Closed)' : ''}</option>
                   ))}
                 </select>
               </div>

@@ -2129,6 +2129,226 @@ def test_csv_account_detection_setup_and_import_workflow(tmp_path, monkeypatch):
         assert tsum["new_count"] == 1
 
 
+def test_close_and_reopen_account_lifecycle(tmp_path, monkeypatch):
+    """
+    Verifies full Close & Reopen Account lifecycle:
+      1. Closing zeroes the current balance ($0.00) while preserving historical Net Worth points.
+      2. Plaid sync (even force_write=True) and Zillow refresh (even force=True) are completely blocked.
+      3. Past transactions remain included in Spending Plan and Reports.
+      4. Closed accounts are completely removed from the Emergency Guide HTML & Accounts Directory CSV.
+      5. Reopening restores prior sync cadence & balance, returns the account to the Emergency Guide,
+         and allows Plaid/Zillow syncs again.
+    """
+    from fastapi.testclient import TestClient
+
+    from backend import main as main_mod
+    from backend.budget_service import get_monthly_budget_view, get_net_worth_history, get_reports_view
+    from backend.continuity_service import build_family_financial_guide_html, export_accounts_directory_csv
+    from backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+    from backend.sync_service import link_plaid_institution, sync_single_institution
+    from backend.zillow_service import sync_zillow_account
+
+    db_file = tmp_path / "close_reopen.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(tmp_path / ".secret_key"))
+    init_db(str(db_file))
+
+    class FakePlaid(SyncProvider):
+        def __init__(self):
+            self.balance = 4200.0
+            self.extra_txs: list[NormalizedTransaction] = []
+            self.removed_ids: list[str] = []
+
+        def exchange_public_token(self, public_token: str) -> dict:
+            return {"access_token": "tok_close_test", "item_id": "item_close_test"}
+
+        def sync_institution(self, decrypted_credential: str, sync_cursor=None, product_scope="transactions"):
+            return ProviderSyncResult(
+                accounts=[
+                    NormalizedAccount(
+                        external_account_id="ext_close_chk",
+                        name="Old Checking",
+                        official_name="Old Checking Account",
+                        mask="9999",
+                        account_type="checking",
+                        current_balance=self.balance,
+                        available_balance=self.balance,
+                    )
+                ],
+                added=list(self.extra_txs),
+                modified=[],
+                removed_external_tx_ids=list(self.removed_ids),
+                next_cursor="cur_close_2",
+            )
+
+    fake_plaid = FakePlaid()
+    fake_plaid.extra_txs = [
+        NormalizedTransaction(
+            external_tx_id="tx_hist_1",
+            external_account_id="ext_close_chk",
+            tx_date="2026-11-10",
+            amount=-125.00,
+            merchant_raw="TRADER JOES #10",
+            merchant_clean="Trader Joes",
+        )
+    ]
+
+    with get_db(str(db_file)) as conn:
+        seed_default_categories(conn)
+        groceries = conn.execute("SELECT id FROM categories WHERE name = 'Groceries'").fetchone()["id"]
+        linked = link_plaid_institution(
+            conn,
+            public_token="pub_close",
+            institution_name="Old Bank",
+            plaid_institution_id="ins_oldbank",
+            provider=fake_plaid,
+        )
+        inst_id = linked["institution_id"]
+        acct_id = conn.execute(
+            "SELECT id FROM accounts WHERE external_account_id = 'ext_close_chk'"
+        ).fetchone()["id"]
+        conn.execute("UPDATE transactions SET category_id = ? WHERE external_tx_id = 'tx_hist_1'", (groceries,))
+        # Seed an earlier historical balance snapshot so we verify historical Net Worth is preserved
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+            VALUES (?, '2026-11-01', 4200.0, 'sync')
+            """,
+            (acct_id,),
+        )
+        conn.execute(
+            "DELETE FROM account_balances WHERE account_id = ? AND balance_date != '2026-11-01'",
+            (acct_id,),
+        )
+
+    with TestClient(main_mod.app) as client:
+        # Also create a Zillow property account with a historical value
+        z_resp = client.post(
+            "/api/zillow/properties",
+            json={
+                "name": "Sold Condo",
+                "zillow_zpid": "55566677",
+                "initial_balance": 350000.0,
+                "fetch_now": False,
+            },
+        )
+        assert z_resp.status_code == 200
+        z_acct_id = z_resp.json()["id"]
+
+        # Verify both appear in Emergency Guide before closing
+        with get_db(str(db_file)) as conn:
+            guide_before = build_family_financial_guide_html(conn, backup_date="2026-11-20")
+            csv_before = export_accounts_directory_csv(conn)
+            assert "Old Checking" in guide_before
+            assert "Sold Condo" in guide_before
+            assert "Old Checking" in csv_before
+            assert "Sold Condo" in csv_before
+
+        # Close the Plaid account on 2026-11-20
+        close_resp = client.post(f"/api/accounts/{acct_id}/close", json={"closed_at": "2026-11-20"})
+        assert close_resp.status_code == 200
+        assert close_resp.json()["closed"] is True
+        assert close_resp.json()["current_balance"] == 0.0
+
+        # Close the Zillow property too
+        z_close = client.post(f"/api/accounts/{z_acct_id}/close", json={"closed_at": "2026-11-20"})
+        assert z_close.status_code == 200
+        assert z_close.json()["current_balance"] == 0.0
+
+        # Verify accounts API reflects closed state & $0.00 balance
+        accts_by_id = {a["id"]: a for a in client.get("/api/accounts").json()["accounts"]}
+        assert accts_by_id[acct_id]["is_closed"] == 1
+        assert accts_by_id[acct_id]["closed_at"] == "2026-11-20"
+        assert accts_by_id[acct_id]["current_balance"] == 0.0
+        assert accts_by_id[acct_id]["sync_cadence"] == "manual"
+        assert accts_by_id[z_acct_id]["is_closed"] == 1
+        assert accts_by_id[z_acct_id]["current_balance"] == 0.0
+
+        # Verify closed Zillow property does NOT trigger missing-key alert!
+        alerts_after_close = client.get("/api/alerts").json()["alerts"]
+        assert not any(a["source"] == "zillow" for a in alerts_after_close)
+
+        # Verify Emergency Guide HTML & Accounts CSV completely omit closed accounts
+        with get_db(str(db_file)) as conn:
+            guide_closed = build_family_financial_guide_html(conn, backup_date="2026-11-20")
+            csv_closed = export_accounts_directory_csv(conn)
+            assert "Old Checking" not in guide_closed
+            assert "Sold Condo" not in guide_closed
+            assert "Old Checking" not in csv_closed
+            assert "Sold Condo" not in csv_closed
+
+            # Verify historical Net Worth keeps $4,200 on 2026-11-01 and drops to $0 on 2026-11-20
+            nw = get_net_worth_history(conn)
+            pts_by_date = {p["date"]: p["net_worth"] for p in nw["points"]}
+            assert pts_by_date["2026-11-01"] == 4200.0
+            assert nw["current_net_worth"] == 0.0
+
+            # Verify historical transaction STILL appears in Spending Plan & Reports!
+            budget_view = get_monthly_budget_view(conn, month="2026-11")
+            assert budget_view["waterfall"]["total_all_spent"] == 125.0
+            reports_view = get_reports_view(conn, start_month="2026-11", end_month="2026-11")
+            assert reports_view["summary"]["total_spending"] == 125.0
+            assert reports_view["summary"]["tx_count"] == 1
+
+            # Attempt Plaid sync (even force_write=True!) -> MUST NOT write balance, add tx, or remove tx!
+            fake_plaid.balance = 9999.0
+            fake_plaid.extra_txs = [
+                NormalizedTransaction(
+                    external_tx_id="tx_should_skip",
+                    external_account_id="ext_close_chk",
+                    tx_date="2026-11-25",
+                    amount=-50.0,
+                    merchant_raw="SHOULD NOT IMPORT",
+                    merchant_clean="Should Not Import",
+                )
+            ]
+            fake_plaid.removed_ids = ["tx_hist_1"]
+            sync_res = sync_single_institution(conn, inst_id, provider=fake_plaid, force_write=True)
+            assert sync_res["balances_written"] == 0
+            assert sync_res["tx_added"] == 0
+            assert sync_res["tx_removed"] == 0
+
+            # Existing transaction must remain untouched, and no new tx added
+            tx_ids = {r["external_tx_id"] for r in conn.execute("SELECT external_tx_id FROM transactions").fetchall()}
+            assert tx_ids == {"tx_hist_1"}
+
+            # Attempt Zillow sync (even force=True!) -> MUST be skipped_closed without hitting HTTP!
+            z_sync = sync_zillow_account(
+                conn,
+                z_acct_id,
+                force=True,
+                http_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not call Zillow API when closed")),
+            )
+            assert z_sync["status"] == "skipped_closed"
+
+        # Reopen both accounts -> balances, sync cadences, Emergency Guide, and sync capability all restored!
+        reopen_resp = client.post(f"/api/accounts/{acct_id}/reopen")
+        assert reopen_resp.status_code == 200
+        rj = reopen_resp.json()
+        assert rj["reopened"] is True
+        assert rj["sync_cadence"] == "daily"
+        assert rj["current_balance"] == 4200.0
+
+        z_reopen = client.post(f"/api/accounts/{z_acct_id}/reopen")
+        assert z_reopen.status_code == 200
+        assert z_reopen.json()["sync_cadence"] == "monthly"
+        assert z_reopen.json()["current_balance"] == 350000.0
+
+        with get_db(str(db_file)) as conn:
+            guide_reopened = build_family_financial_guide_html(conn, backup_date="2026-11-25")
+            csv_reopened = export_accounts_directory_csv(conn)
+            assert "Old Checking" in guide_reopened
+            assert "Sold Condo" in guide_reopened
+            assert "Old Checking" in csv_reopened
+
+            # Now Plaid sync works again!
+            fake_plaid.removed_ids = []
+            sync_after = sync_single_institution(conn, inst_id, provider=fake_plaid, force_write=True)
+            assert sync_after["balances_written"] == 1
+            assert sync_after["tx_added"] == 1
+
+
+
 
 
 

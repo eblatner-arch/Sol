@@ -88,6 +88,7 @@ export default function CheckInImportView({
   const checkinAccounts = accounts.filter(
     (a) =>
       !a.is_hidden &&
+      !a.is_closed &&
       (showAllAccounts || a.sync_cadence === 'manual' || a.sync_cadence === 'monthly' || a.tracking_mode === 'balance_only')
   );
 

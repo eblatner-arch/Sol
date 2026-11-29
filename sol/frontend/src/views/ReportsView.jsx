@@ -113,7 +113,7 @@ export default function ReportsView({
             >
               <option value="">All Accounts</option>
               {accounts.map((a) => (
-                <option key={a.id} value={a.id}>{a.name}</option>
+                <option key={a.id} value={a.id}>{a.name}{a.is_closed ? ' (Closed)' : ''}</option>
               ))}
             </select>
 

@@ -49,7 +49,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
     };
   }, []);
 
-  const zillowAccounts = accounts.filter((a) => Boolean(a.zillow_zpid));
+  const zillowAccounts = accounts.filter((a) => Boolean(a.zillow_zpid) && !a.is_closed);
 
   async function handleSaveKey(e) {
     e.preventDefault();

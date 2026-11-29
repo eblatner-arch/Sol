@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_written_month TEXT,             -- 'YYYY-MM' for catch-up logic if sync_day fails
     owner TEXT DEFAULT 'Joint',
     is_hidden INTEGER DEFAULT 0,
+    is_closed INTEGER NOT NULL DEFAULT 0,
+    closed_at TEXT,                      -- Optional 'YYYY-MM-DD' date the account was closed
+    pre_close_state TEXT,                -- JSON snapshot of prior sync_cadence & same-day balance for clean reopen
     sort_order INTEGER NOT NULL DEFAULT 0,
     zillow_zpid TEXT,                    -- Optional Zillow ZPID for automated monthly Zestimate sync
     zillow_url TEXT,                     -- Optional Zillow property URL
@@ -461,6 +464,9 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")
         _ensure_column(conn, "accounts", "sync_start_date", "TEXT")
+        _ensure_column(conn, "accounts", "is_closed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "accounts", "closed_at", "TEXT")
+        _ensure_column(conn, "accounts", "pre_close_state", "TEXT")
         _ensure_column(conn, "accounts", "sort_order", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "accounts", "zillow_zpid", "TEXT")
         _ensure_column(conn, "accounts", "zillow_url", "TEXT")

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.15.0
+- **Close & Reopen Accounts:** Added a **Close** action (and **Reopen** anytime) for every account in **Settings → Accounts & Sync** (`POST /api/accounts/{id}/close`, `POST /api/accounts/{id}/reopen`):
+  - **Zeroes Balance Cleanly:** Records a `$0.00` balance snapshot on the close date so current Net Worth reflects `$0` while preserving all earlier pre-close historical Net Worth points.
+  - **Stops All Syncs:** Completely blocks Plaid syncs (balances, added/modified/removed transactions — even on manual Sync All) and Zillow RapidAPI refreshes (and silences alerts for closed properties or all-closed Plaid banks).
+  - **Keeps Full History:** Unlike hiding an account, all past transactions remain 100% included in **Spending Plan**, **Reports**, and **Transactions** (labeled `(Closed)` in account filter dropdowns).
+  - **Removes from Emergency Guide & Active Views:** Automatically omits closed accounts from `00-START-HERE-Family-Financial-Guide.html`, `Accounts-Directory-*.csv`, Home Dashboard's Accounts panel, Monthly Balance Check-In, and Zillow Properties.
+  - **1-Tap Reopen:** Restores the account's previous sync schedule and prior balance snapshot, brings it back into the Emergency Guide, and resumes syncing cleanly.
+
 ## 1.14.2
 - **Fixed False "New Account" Suggestions on Visually Identical Account Names:** CSV account matching (transactions, balances, Account Setup, and Plaid auto-takeover) now normalizes Unicode smart punctuation and whitespace (`normalize_account_name_key`) — unifying iOS curly apostrophes/quotes (`’` → `'`), non-breaking spaces (`\u00a0`), double spaces, Unicode dashes (`–`/`—` → `-`), and zero-width characters so accounts with the same visible name always match automatically.
 

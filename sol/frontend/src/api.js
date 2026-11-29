@@ -8,6 +8,8 @@ function isIntegrationAlertPath(path) {
     path.startsWith('/settings/plaid') ||
     path.startsWith('/zillow') ||
     path.includes('/zillow-refresh') ||
+    path.endsWith('/close') ||
+    path.endsWith('/reopen') ||
     path.startsWith('/gdrive')
   );
 }
@@ -164,6 +166,10 @@ export const api = {
     request('/accounts/reorder', { method: 'POST', body: JSON.stringify({ ordered_ids: orderedIds }) }),
   attachPlaidToManualAccount: (manualAccountId, payload) =>
     request(`/accounts/${manualAccountId}/attach-plaid`, { method: 'POST', body: JSON.stringify(payload) }),
+  closeAccount: (id, payload = {}) =>
+    request(`/accounts/${id}/close`, { method: 'POST', body: JSON.stringify(payload) }),
+  reopenAccount: (id) =>
+    request(`/accounts/${id}/reopen`, { method: 'POST' }),
   deleteAccount: (id) =>
     request(`/accounts/${id}`, { method: 'DELETE' }),
   clearAccountTombstones: (id) =>

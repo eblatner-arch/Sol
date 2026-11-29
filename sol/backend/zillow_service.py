@@ -188,6 +188,14 @@ def sync_zillow_account(
     if not row:
         raise ValueError(f"Account {account_id} not found.")
     acct = dict(row)
+    if acct.get("is_closed"):
+        return {
+            "account_id": int(account_id),
+            "name": acct["name"],
+            "zpid": (acct.get("zillow_zpid") or "").strip() or None,
+            "status": "skipped_closed",
+            "reason": "Account is closed; Zillow sync is paused until reopened.",
+        }
     zpid = (acct.get("zillow_zpid") or "").strip()
     if not zpid:
         return {"account_id": int(account_id), "status": "skipped", "reason": "No Zillow ZPID configured"}
@@ -275,7 +283,7 @@ def sync_all_zillow_accounts(
     http_fn: Optional[HttpFn] = None,
 ) -> List[Dict[str, Any]]:
     rows = conn.execute(
-        "SELECT id FROM accounts WHERE zillow_zpid IS NOT NULL AND TRIM(zillow_zpid) != '' ORDER BY id ASC"
+        "SELECT id FROM accounts WHERE zillow_zpid IS NOT NULL AND TRIM(zillow_zpid) != '' AND COALESCE(is_closed, 0) = 0 ORDER BY id ASC"
     ).fetchall()
     results: List[Dict[str, Any]] = []
     for r in rows:

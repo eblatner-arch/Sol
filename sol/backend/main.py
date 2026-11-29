@@ -120,7 +120,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.14.2",
+    version="1.15.0",
     lifespan=lifespan,
 )
 
@@ -463,7 +463,7 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             ORDER BY ab2.balance_date DESC, ab2.id DESC
             LIMIT 1
         )
-        ORDER BY a.is_hidden ASC, a.sort_order ASC, a.account_type ASC, a.name ASC
+        ORDER BY COALESCE(a.is_closed, 0) ASC, a.is_hidden ASC, a.sort_order ASC, a.account_type ASC, a.name ASC
         """
     ).fetchall()
     out: List[Dict[str, Any]] = []
@@ -552,10 +552,15 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
     # 1. Plaid institution alerts (reauth / 2FA needed or sync errors) + global Plaid API errors
     inst_rows = conn.execute(
         """
-        SELECT id, name, status, last_error, last_synced_at
-        FROM institutions
-        WHERE provider = 'plaid' AND status != 'ok'
-        ORDER BY id ASC
+        SELECT i.id, i.name, i.status, i.last_error, i.last_synced_at
+        FROM institutions i
+        WHERE i.provider = 'plaid'
+          AND i.status != 'ok'
+          AND (
+              NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id)
+              OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
+          )
+        ORDER BY i.id ASC
         """
     ).fetchall()
     for inst in inst_rows:
@@ -606,7 +611,9 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
         """
         SELECT id, name, zillow_zpid, property_meta
         FROM accounts
-        WHERE zillow_zpid IS NOT NULL AND TRIM(zillow_zpid) != ''
+        WHERE zillow_zpid IS NOT NULL
+          AND TRIM(zillow_zpid) != ''
+          AND COALESCE(is_closed, 0) = 0
         ORDER BY sort_order ASC, id ASC
         """
     ).fetchall()
@@ -1617,6 +1624,196 @@ def api_clear_account_tombstones(account_id: int):
     with get_db() as conn:
         cleared = clear_deleted_tombstones(conn, account_id=account_id)
     return {"cleared": cleared}
+
+
+class AccountClosePayload(BaseModel):
+    closed_at: Optional[str] = None
+
+
+@app.post("/api/accounts/{account_id}/close")
+def api_close_account(account_id: int, payload: Optional[AccountClosePayload] = None):
+    close_date = ((payload.closed_at if payload else None) or "").strip() or date.today().isoformat()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", close_date):
+        raise HTTPException(status_code=400, detail="closed_at must be YYYY-MM-DD")
+
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Account not found")
+        acct = dict(row)
+
+        pre_close_state_raw = acct.get("pre_close_state")
+        if not acct.get("is_closed"):
+            existing_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT balance_date, current_balance, available_balance, credit_limit, source
+                    FROM account_balances
+                    WHERE account_id = ? AND balance_date >= ? AND COALESCE(source, '') != 'closed'
+                    ORDER BY balance_date ASC
+                    """,
+                    (account_id, close_date),
+                ).fetchall()
+            ]
+            pre_close_state_raw = json.dumps(
+                {
+                    "sync_cadence": acct.get("sync_cadence") or "manual",
+                    "replaced_balances": existing_rows,
+                }
+            )
+
+        # Remove any snapshots strictly after close_date so the $0.00 close snapshot is the latest
+        # balance (they are saved in pre_close_state and restored if the account is reopened).
+        conn.execute(
+            "DELETE FROM account_balances WHERE account_id = ? AND balance_date > ?",
+            (account_id, close_date),
+        )
+
+        # Record a $0.00 snapshot on the close date so current balance & Net Worth go to $0
+        # while preserving all earlier historical balance snapshots for Net Worth charts.
+        conn.execute(
+            """
+            INSERT INTO account_balances (
+                account_id, balance_date, current_balance, available_balance, credit_limit, source
+            ) VALUES (?, ?, 0.0, 0.0, NULL, 'closed')
+            ON CONFLICT(account_id, balance_date) DO UPDATE SET
+                current_balance = 0.0,
+                available_balance = 0.0,
+                credit_limit = NULL,
+                source = 'closed'
+            """,
+            (account_id, close_date),
+        )
+
+        # Clear any stale Zestimate error so a closed property never triggers alerts
+        meta = parse_property_meta(acct.get("property_meta"))
+        if meta.get("last_zestimate_error"):
+            meta["last_zestimate_error"] = None
+            next_meta_json: Optional[str] = json.dumps(meta)
+        else:
+            next_meta_json = acct.get("property_meta")
+
+        conn.execute(
+            """
+            UPDATE accounts
+            SET is_closed = 1,
+                closed_at = ?,
+                sync_cadence = 'manual',
+                pre_close_state = ?,
+                property_meta = ?
+            WHERE id = ?
+            """,
+            (close_date, pre_close_state_raw, next_meta_json, account_id),
+        )
+
+    return {
+        "closed": True,
+        "account_id": account_id,
+        "closed_at": close_date,
+        "current_balance": 0.0,
+    }
+
+
+@app.post("/api/accounts/{account_id}/reopen")
+def api_reopen_account(account_id: int):
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT a.*, i.provider AS institution_provider
+            FROM accounts a
+            LEFT JOIN institutions i ON i.id = a.institution_id
+            WHERE a.id = ?
+            """,
+            (account_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Account not found")
+        acct = dict(row)
+
+        saved_state: Dict[str, Any] = {}
+        if acct.get("pre_close_state"):
+            try:
+                parsed = json.loads(acct["pre_close_state"])
+                if isinstance(parsed, dict):
+                    saved_state = parsed
+            except Exception:
+                saved_state = {}
+
+        restored_cadence = saved_state.get("sync_cadence")
+        if restored_cadence not in ("daily", "monthly", "manual"):
+            if (acct.get("zillow_zpid") or "").strip():
+                restored_cadence = "monthly"
+            elif acct.get("institution_provider") == "plaid":
+                restored_cadence = (
+                    "monthly"
+                    if (acct.get("account_type") or "").lower() in ("investment", "loan", "asset")
+                    else "daily"
+                )
+            else:
+                restored_cadence = "manual"
+
+        # Remove synthetic $0 close snapshot(s) and restore any overwritten/trimmed balance snapshots
+        conn.execute(
+            "DELETE FROM account_balances WHERE account_id = ? AND source = 'closed'",
+            (account_id,),
+        )
+        replaced_list = saved_state.get("replaced_balances")
+        if not isinstance(replaced_list, list):
+            single = saved_state.get("replaced_balance")
+            replaced_list = [single] if isinstance(single, dict) else []
+        closed_at = acct.get("closed_at")
+        for rep in replaced_list:
+            if not isinstance(rep, dict) or rep.get("current_balance") is None:
+                continue
+            bdate = rep.get("balance_date") or closed_at
+            if not bdate:
+                continue
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO account_balances (
+                    account_id, balance_date, current_balance, available_balance, credit_limit, source
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    bdate,
+                    float(rep["current_balance"]),
+                    rep.get("available_balance"),
+                    rep.get("credit_limit"),
+                    rep.get("source") or "manual",
+                ),
+            )
+
+        conn.execute(
+            """
+            UPDATE accounts
+            SET is_closed = 0,
+                closed_at = NULL,
+                sync_cadence = ?,
+                pre_close_state = NULL
+            WHERE id = ?
+            """,
+            (restored_cadence, account_id),
+        )
+
+        latest = conn.execute(
+            """
+            SELECT current_balance
+            FROM account_balances
+            WHERE account_id = ?
+            ORDER BY balance_date DESC, id DESC
+            LIMIT 1
+            """,
+            (account_id,),
+        ).fetchone()
+
+    return {
+        "reopened": True,
+        "account_id": account_id,
+        "sync_cadence": restored_cadence,
+        "current_balance": float(latest["current_balance"]) if latest else None,
+    }
 
 
 @app.delete("/api/accounts/{account_id}")
