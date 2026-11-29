@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.14.1
+- **Simplified Bank Sync UI:** Removed the separate **+ Link Brokerage** button and renamed **+ Link Bank / Card** to **+ Add Bank** in **Settings → Accounts & Sync**.
+
 ## 1.14.0
 - **Fixed Notification Bell for All RapidAPI/Zillow, Plaid & Google Drive Failures:**
   - **RapidAPI / Zillow Fix:** Fixed a SQLite transaction rollback bug on `POST /api/accounts/{id}/zillow-refresh` where raising HTTP 502 inside `with get_db()` rolled back `last_zestimate_error` before it committed. Wrong RapidAPI keys, 401/403/429 errors, and failed refreshes now persist immediately and turn the topbar bell red.

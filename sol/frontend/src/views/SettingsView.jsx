@@ -591,15 +591,7 @@ export default function SettingsView({
                   disabled={!instInfo?.plaid_configured}
                   onClick={() => handleConnectPlaid('transactions')}
                 >
-                  + Link Bank / Card
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={!instInfo?.plaid_configured}
-                  onClick={() => handleConnectPlaid('investments')}
-                >
-                  + Link Brokerage
+                  + Add Bank
                 </button>
                 <button
                   type="button"
