@@ -83,6 +83,19 @@ export const api = {
   reviewAllTransactions: (month) =>
     request(`/transactions/review-all${month ? `?month=${encodeURIComponent(month)}` : ''}`, { method: 'POST' }),
 
+  findDuplicates: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/transactions/duplicates${suffix}`);
+  },
+  mergeDuplicatePair: (payload) =>
+    request('/transactions/duplicates/merge', { method: 'POST', body: JSON.stringify(payload) }),
+  mergeAllDuplicates: (payload = {}) =>
+    request('/transactions/duplicates/merge-all', { method: 'POST', body: JSON.stringify(payload) }),
+
   getMerchantSummary: (txId) => request(`/transactions/${txId}/merchant-summary`),
   getTransferCandidates: (txId) => request(`/transactions/${txId}/transfer-candidates`),
   linkTransfer: (txId, peerTxId) =>
@@ -126,6 +139,8 @@ export const api = {
     request(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteAccount: (id) =>
     request(`/accounts/${id}`, { method: 'DELETE' }),
+  clearAccountTombstones: (id) =>
+    request(`/accounts/${id}/clear-deleted-tombstones`, { method: 'POST' }),
   submitBalanceCheckin: (payload) =>
     request('/balances/checkin', { method: 'POST', body: JSON.stringify(payload) }),
 

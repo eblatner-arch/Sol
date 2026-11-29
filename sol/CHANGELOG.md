@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0
+- **Smart Cross-Source Matching (Plaid ↔ CSV ↔ Manual):** Both the CSV importer and Plaid sync now fuzzy-match existing transactions on the same account with identical amounts within ±4 days (preferring closest date & merchant similarity, 1-to-1) and record ID aliases in `transaction_aliases` so neither CSV imports nor Plaid syncs create duplicates.
+- **CSV Enrichment Merge:** Importing a Monarch/Simplifi/bank CSV matches existing Plaid rows and brings over your clean merchant name, category, notes, tags, and reviewed state while keeping the Plaid bank link intact.
+- **Find & Merge Duplicates Tool:** Built-in `🔍 Duplicates` scanner right on the Transactions page to clean up any existing duplicates in 1 click (keeps Plaid links, copies CSV details, remembers aliases).
+- **Prevent Plaid Re-Importing Deleted or Older Transactions:** Deleting Plaid-synced transactions records their IDs in `deleted_external_tx_ids` so Plaid never recreates them; every account also has an **Ignore Plaid Before** cutoff date (`sync_start_date`) and an option to set that cutoff automatically after a CSV import.
+- **Transactions Date Range Picker & Select All:** Filter transactions by `From` / `To` dates directly in the toolbar, with a 1-tap **Select All** button that selects every matching transaction across the date range (even beyond the first page) for bulk edit or delete.
+
 ## 1.3.0
 - **Forgiving Monarch / Simplifi CSV Importer:** Auto-maps all Monarch transaction columns (`Date, Merchant, Category, Account, Original Statement, Notes, Amount, Tags, Owner, Reviewed, Reviewed At, Reviewed By, Pending, Id`), Simplifi and bank CSVs, with an interactive Column Mapper fallback. Monarch's clean merchant and category names are kept as-is (including slashes like `Property Tax/Sewer`).
 - **Skip Unknown Accounts:** Transaction and Balance CSV importers skip rows whose `Account` doesn't exist in Sol and report how many rows were skipped for each account name.

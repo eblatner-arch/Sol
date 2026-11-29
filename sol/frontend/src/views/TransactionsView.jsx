@@ -24,6 +24,8 @@ export default function TransactionsView({
   notify,
 }) {
   const [scopeAllMonths, setScopeAllMonths] = useState(Boolean(initialFilter.review_status));
+  const [startDate, setStartDate] = useState(initialFilter.start_date || '');
+  const [endDate, setEndDate] = useState(initialFilter.end_date || '');
   const [search, setSearch] = useState(initialFilter.search || '');
   const [accountId, setAccountId] = useState(initialFilter.account_id || '');
   const [categoryId, setCategoryId] = useState(initialFilter.category_id || '');
@@ -38,6 +40,14 @@ export default function TransactionsView({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkCatId, setBulkCatId] = useState('');
+  const [selectingAll, setSelectingAll] = useState(false);
+
+  // Duplicates Finder Modal
+  const [dupCount, setDupCount] = useState(0);
+  const [showDupModal, setShowDupModal] = useState(false);
+  const [dupPairs, setDupPairs] = useState([]);
+  const [dupLoading, setDupLoading] = useState(false);
+  const [mergingDups, setMergingDups] = useState(false);
 
   // Slide-Up / Modal Inspector
   const [inspectorState, setInspectorState] = useState(null);
@@ -56,36 +66,58 @@ export default function TransactionsView({
     notes: '',
   }));
 
+  const hasDateRange = Boolean(startDate || endDate);
+
+  function buildFilterParams(extra = {}) {
+    return {
+      month: hasDateRange || scopeAllMonths ? '' : month,
+      start_date: startDate || '',
+      end_date: endDate || '',
+      search,
+      account_id: accountId,
+      category_id: categoryId,
+      bucket,
+      review_status: reviewStatus,
+      include_hidden: includeHidden,
+      limit: 500,
+      ...extra,
+    };
+  }
+
   function loadTransactions() {
     setLoading(true);
     return api
-      .getTransactions({
-        month: scopeAllMonths ? '' : month,
-        search,
-        account_id: accountId,
-        category_id: categoryId,
-        bucket,
-        review_status: reviewStatus,
-        include_hidden: includeHidden,
-        limit: 400,
-      })
+      .getTransactions(buildFilterParams())
       .then((res) => setTxData(res))
       .catch((err) => notify(err.message))
       .finally(() => setLoading(false));
   }
 
+  function refreshDuplicateCount() {
+    return api
+      .findDuplicates({ account_id: accountId })
+      .then((res) => {
+        setDupCount(res.count || 0);
+        if (showDupModal) setDupPairs(res.pairs || []);
+      })
+      .catch(() => {});
+  }
+
   useEffect(() => {
     let active = true;
+    const usingRange = Boolean(startDate || endDate);
     api
       .getTransactions({
-        month: scopeAllMonths ? '' : month,
+        month: usingRange || scopeAllMonths ? '' : month,
+        start_date: startDate || '',
+        end_date: endDate || '',
         search,
         account_id: accountId,
         category_id: categoryId,
         bucket,
         review_status: reviewStatus,
         include_hidden: includeHidden,
-        limit: 400,
+        limit: 500,
       })
       .then((res) => {
         if (active) setTxData(res);
@@ -96,7 +128,107 @@ export default function TransactionsView({
     return () => {
       active = false;
     };
-  }, [month, scopeAllMonths, search, accountId, categoryId, bucket, reviewStatus, includeHidden, notify]);
+  }, [month, scopeAllMonths, startDate, endDate, search, accountId, categoryId, bucket, reviewStatus, includeHidden, notify]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .findDuplicates({ account_id: accountId })
+      .then((res) => {
+        if (active) setDupCount(res.count || 0);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [accountId, txData.total_count]);
+
+  async function openDuplicatesModal() {
+    setShowDupModal(true);
+    setDupLoading(true);
+    try {
+      const res = await api.findDuplicates({ account_id: accountId });
+      setDupPairs(res.pairs || []);
+      setDupCount(res.count || 0);
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setDupLoading(false);
+    }
+  }
+
+  async function handleMergePair(pair) {
+    setMergingDups(true);
+    try {
+      const res = await api.mergeDuplicatePair({
+        keep_id: pair.keep.id,
+        remove_id: pair.remove.id,
+        mode: 'smart',
+      });
+      if (res.merged) {
+        notify('Merged duplicate & remembered ID alias');
+        const next = await api.findDuplicates({ account_id: accountId });
+        setDupPairs(next.pairs || []);
+        setDupCount(next.count || 0);
+        await loadTransactions();
+        if (onDataChanged) onDataChanged();
+      }
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setMergingDups(false);
+    }
+  }
+
+  async function handleMergeAllDuplicates() {
+    if (!dupPairs.length) return;
+    if (
+      !window.confirm(
+        `Merge all ${dupPairs.length} duplicate pair(s)? Sol keeps your Plaid bank links, copies CSV/Monarch categories & notes onto them, and remembers aliases so they won't duplicate again.`
+      )
+    ) {
+      return;
+    }
+    setMergingDups(true);
+    try {
+      const res = await api.mergeAllDuplicates({
+        account_id: accountId ? Number(accountId) : null,
+        mode: 'smart',
+      });
+      notify(`Merged ${res.merged} duplicate pair(s) cleanly`);
+      setDupPairs([]);
+      setDupCount(0);
+      setShowDupModal(false);
+      await loadTransactions();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setMergingDups(false);
+    }
+  }
+
+  async function handleToggleSelectAll() {
+    if (selectMode && selectedIds.length > 0 && selectedIds.length >= txData.total_count) {
+      setSelectedIds([]);
+      return;
+    }
+    setSelectMode(true);
+    if (txData.total_count <= txData.transactions.length) {
+      setSelectedIds(txData.transactions.map((t) => t.id));
+      return;
+    }
+    setSelectingAll(true);
+    try {
+      const res = await api.getTransactions(buildFilterParams({ include_ids: true, limit: 1 }));
+      setSelectedIds(res.matching_ids || txData.transactions.map((t) => t.id));
+    } catch (err) {
+      notify(err.message);
+      setSelectedIds(txData.transactions.map((t) => t.id));
+    } finally {
+      setSelectingAll(false);
+    }
+  }
 
   async function handleToggleReviewed(tx) {
     try {
@@ -123,7 +255,7 @@ export default function TransactionsView({
 
   async function handleReviewAll() {
     try {
-      const res = await api.reviewAllTransactions(scopeAllMonths ? '' : month);
+      const res = await api.reviewAllTransactions(scopeAllMonths || hasDateRange ? '' : month);
       notify(`✓ Marked ${res.reviewed} transaction(s) reviewed`);
       await loadTransactions();
       if (onDataChanged) onDataChanged();
@@ -149,7 +281,14 @@ export default function TransactionsView({
 
   async function handleBulkAction(action, extra = {}) {
     if (selectedIds.length === 0) return;
-    if (action === 'delete' && !window.confirm(`Delete ${selectedIds.length} selected transaction(s)?`)) return;
+    if (
+      action === 'delete' &&
+      !window.confirm(
+        `Delete ${selectedIds.length} selected transaction(s)? Any Plaid-synced transactions deleted here will be remembered so Plaid won't re-import them.`
+      )
+    ) {
+      return;
+    }
     try {
       const res = await api.bulkUpdateTransactions({
         tx_ids: selectedIds,
@@ -157,8 +296,17 @@ export default function TransactionsView({
         ...extra,
       });
       setSelectedIds([]);
-      notify(`Updated ${res.updated} transaction(s)`);
+      const tombNote =
+        action === 'delete' && res.plaid_tombstones_recorded > 0
+          ? ` · ${res.plaid_tombstones_recorded} Plaid ID(s) blocked from re-import`
+          : '';
+      notify(
+        action === 'delete'
+          ? `Deleted ${res.updated} transaction(s)${tombNote}`
+          : `Updated ${res.updated} transaction(s)`
+      );
       await loadTransactions();
+      await refreshDuplicateCount();
       if (onDataChanged) onDataChanged();
     } catch (err) {
       notify(err.message);
@@ -255,7 +403,21 @@ export default function TransactionsView({
 
             <button
               type="button"
-              className={`btn btn-sm ${selectMode ? 'btn-primary' : ''}`}
+              className={`btn btn-sm ${selectMode && selectedIds.length > 0 && selectedIds.length >= txData.total_count ? 'btn-primary' : ''}`}
+              disabled={txData.total_count === 0 || selectingAll}
+              onClick={handleToggleSelectAll}
+              title="Select all matching transactions across the current filter/date range"
+            >
+              {selectingAll
+                ? 'Selecting…'
+                : selectMode && selectedIds.length > 0 && selectedIds.length >= txData.total_count
+                  ? `☑ Deselect All (${selectedIds.length})`
+                  : `☑ Select All (${txData.total_count})`}
+            </button>
+
+            <button
+              type="button"
+              className={`btn btn-sm ${selectMode ? 'btn-primary' : 'btn-subtle'}`}
               onClick={() => {
                 setSelectMode((v) => !v);
                 setSelectedIds([]);
@@ -271,6 +433,62 @@ export default function TransactionsView({
               onClick={() => setShowAddTx((v) => !v)}
             >
               {showAddTx ? 'Close' : '+ Transaction'}
+            </button>
+          </div>
+
+          {/* Date Range Picker Row */}
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }} htmlFor="tx-date-from">
+                📅 From
+              </label>
+              <input
+                id="tx-date-from"
+                type="date"
+                className="input mono"
+                style={{ padding: '5px 8px', fontSize: 12.5, width: 145 }}
+                value={startDate}
+                onChange={(e) => {
+                  setStartDate(e.target.value);
+                  setSelectedIds([]);
+                }}
+              />
+              <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }} htmlFor="tx-date-to">
+                To
+              </label>
+              <input
+                id="tx-date-to"
+                type="date"
+                className="input mono"
+                style={{ padding: '5px 8px', fontSize: 12.5, width: 145 }}
+                value={endDate}
+                onChange={(e) => {
+                  setEndDate(e.target.value);
+                  setSelectedIds([]);
+                }}
+              />
+              {hasDateRange && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() => {
+                    setStartDate('');
+                    setEndDate('');
+                    setSelectedIds([]);
+                  }}
+                >
+                  ✕ Clear Dates
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className={`btn btn-sm ${dupCount > 0 ? 'btn-primary' : 'btn-subtle'}`}
+              onClick={openDuplicatesModal}
+              title="Find and merge duplicate transactions across Plaid, CSV, and manual entries"
+            >
+              🔍 {dupCount > 0 ? `Duplicates (${dupCount})` : 'Check Duplicates'}
             </button>
           </div>
 
@@ -317,14 +535,16 @@ export default function TransactionsView({
             </div>
 
             <div style={{ display: 'flex', gap: 14, alignItems: 'center', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={scopeAllMonths}
-                  onChange={(e) => setScopeAllMonths(e.target.checked)}
-                />
-                All months
-              </label>
+              {!hasDateRange && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={scopeAllMonths}
+                    onChange={(e) => setScopeAllMonths(e.target.checked)}
+                  />
+                  All months
+                </label>
+              )}
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -346,19 +566,16 @@ export default function TransactionsView({
           {/* Multi-Select Bulk Action Bar */}
           {selectMode && (
             <div style={{ padding: '10px 14px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-subtle btn-sm"
-                  onClick={() =>
-                    setSelectedIds(
-                      selectedIds.length === txData.transactions.length
-                        ? []
-                        : txData.transactions.map((t) => t.id)
-                    )
-                  }
+                  disabled={selectingAll}
+                  onClick={handleToggleSelectAll}
                 >
-                  {selectedIds.length === txData.transactions.length ? 'Deselect All' : 'Select All Shown'}
+                  {selectedIds.length > 0 && selectedIds.length >= txData.total_count
+                    ? 'Deselect All'
+                    : `Select All (${txData.total_count})`}
                 </button>
                 <span style={{ fontSize: 12.5, fontWeight: 700 }}>{selectedIds.length} selected</span>
               </div>
@@ -545,6 +762,95 @@ export default function TransactionsView({
           })
         )}
       </section>
+
+      {showDupModal && (
+        <div className="modal-backdrop" onClick={() => setShowDupModal(false)}>
+          <div className="modal-card" style={{ maxWidth: 760 }} onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Find &amp; Merge Duplicates</h2>
+                <p className="panel-subtitle">
+                  Matches same-account transactions with identical amounts within ±4 days across Plaid, CSV, and manual entries. Merging keeps your Plaid link, brings over CSV categories/notes, and remembers aliases so they never re-duplicate.
+                </p>
+              </div>
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowDupModal(false)}>✕</button>
+            </div>
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '65vh', overflowY: 'auto' }}>
+              {dupLoading ? (
+                <div style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>Scanning for duplicates…</div>
+              ) : dupPairs.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: 28, color: 'var(--ink-secondary)' }}>
+                  <div style={{ fontSize: 28, marginBottom: 6 }}>✅</div>
+                  <strong>No duplicates found!</strong>
+                  <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 4 }}>
+                    All transactions look unique across your accounts.
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <span style={{ fontSize: 13, fontWeight: 700 }}>
+                      Found {dupPairs.length} duplicate pair{dupPairs.length === 1 ? '' : 's'}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={mergingDups}
+                      onClick={handleMergeAllDuplicates}
+                    >
+                      {mergingDups ? 'Merging…' : `Merge All (${dupPairs.length})`}
+                    </button>
+                  </div>
+
+                  {dupPairs.map((pair) => (
+                    <div
+                      key={`${pair.keep.id}-${pair.remove.id}`}
+                      style={{
+                        border: '1px solid var(--border-hairline)',
+                        borderRadius: 12,
+                        padding: 12,
+                        background: 'var(--bg-canvas)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ flex: '1 1 360px', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="badge badge-fixed">Keep · {pair.keep.source}</span>
+                          <span className="mono">{pair.keep.tx_date}</span>
+                          <strong>{pair.keep.merchant_clean || pair.keep.merchant_raw}</strong>
+                          <span className="num" style={{ fontWeight: 700 }}>{formatMoney(pair.keep.amount, { signed: true })}</span>
+                          {pair.keep.category_name && <span className="badge badge-flex">{pair.keep.category_name}</span>}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: 'var(--ink-secondary)' }}>
+                          <span className="badge">Merge &amp; Remove · {pair.remove.source}</span>
+                          <span className="mono">{pair.remove.tx_date}</span>
+                          <span>{pair.remove.merchant_clean || pair.remove.merchant_raw}</span>
+                          {pair.remove.category_name && <span className="badge badge-flex">{pair.remove.category_name}</span>}
+                          <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                            {pair.keep.account_name} · {pair.day_diff === 0 ? 'same day' : `${pair.day_diff}d apart`}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={mergingDups}
+                        onClick={() => handleMergePair(pair)}
+                      >
+                        Merge
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {inspectorState && (
         <TransactionInspector

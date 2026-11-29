@@ -9,6 +9,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from .db import delete_all_categories
+from .dedup_service import (
+    TxMatcher,
+    add_alias,
+    apply_incoming_details,
+    load_known_ids_by_account,
+    source_kind,
+)
 from .rules import evaluate_transaction_enrichment
 
 
@@ -735,9 +742,8 @@ def parse_and_stage_csv(
     acct_by_id = {int(r["id"]): dict(r) for r in acct_rows}
     acct_by_name = {r["name"].strip().lower(): dict(r) for r in acct_rows}
 
-    existing_ids_by_acct: Dict[int, set] = {}
-    for r in conn.execute("SELECT account_id, external_tx_id FROM transactions WHERE external_tx_id IS NOT NULL").fetchall():
-        existing_ids_by_acct.setdefault(int(r["account_id"]), set()).add(r["external_tx_id"])
+    known_ids_by_acct = load_known_ids_by_account(conn)
+    matcher = TxMatcher(conn)
 
     if clear_existing_categories:
         cat_rows = []
@@ -866,8 +872,14 @@ def parse_and_stage_csv(
         raw_ext_id = (row.get(ext_id_col) or "").strip() if ext_id_col else ""
         ext_id = f"csvid_{resolved_acct_id}_{raw_ext_id}" if raw_ext_id else content_hash
 
-        acct_existing_ids = existing_ids_by_acct.get(resolved_acct_id, set())
-        is_duplicate = (not skip_dedup) and (ext_id in acct_existing_ids or content_hash in acct_existing_ids)
+        acct_known_ids = known_ids_by_acct.get(resolved_acct_id, {})
+        exact_match_tx_id = None
+        if not skip_dedup:
+            exact_match_tx_id = acct_known_ids.get(ext_id) or acct_known_ids.get(content_hash)
+            if exact_match_tx_id is not None:
+                matcher.claim(exact_match_tx_id)
+        is_duplicate = exact_match_tx_id is not None
+        match_reason = "exact_id" if is_duplicate else None
 
         # 5. Resolve Category (match existing OR stage auto-creation from CSV for matched accounts!)
         csv_cat_raw = (row.get(category_col) or "").strip() if category_col else ""
@@ -966,10 +978,49 @@ def parse_and_stage_csv(
                 "is_reviewed": enriched["is_reviewed"] if enriched.get("matched_rule_id") is not None else is_reviewed,
                 "tags": enriched["tags"] or tags,
                 "is_duplicate": is_duplicate,
+                "matched_tx_id": exact_match_tx_id,
+                "match_reason": match_reason,
+                "matched_existing": None,
                 "csv_category_hint": csv_cat_raw,
             }
         )
         staged_rows.append(tx_candidate)
+
+    # Pass 2: Cross-source fuzzy matching (same account + exact amount + ±4d merchant match or ±2d)
+    # Runs AFTER exact-ID matches have claimed their DB rows so identical recurring purchases never collide.
+    if not skip_dedup:
+        for row in staged_rows:
+            if row["is_duplicate"]:
+                continue
+            matched = matcher.match(
+                account_id=row["account_id"],
+                tx_date=row["tx_date"],
+                amount=row["amount"],
+                merchant_texts=[row["merchant_clean"], row["merchant_raw"]],
+                incoming_ext_id=row["external_tx_id"],
+                allow_same_csv=True,
+            )
+            if matched:
+                row["is_duplicate"] = True
+                row["matched_tx_id"] = int(matched["id"])
+                row["match_reason"] = "fuzzy_match"
+                row["matched_existing"] = {
+                    "id": int(matched["id"]),
+                    "tx_date": matched["tx_date"],
+                    "merchant_clean": matched["merchant_clean"] or matched["merchant_raw"] or "",
+                    "amount": matched["amount"],
+                    "source": source_kind(matched["external_tx_id"]),
+                }
+
+    max_date_by_acct: Dict[int, str] = {}
+    for row in staged_rows:
+        aid = int(row["account_id"])
+        dt = row["tx_date"]
+        if aid not in max_date_by_acct or dt > max_date_by_acct[aid]:
+            max_date_by_acct[aid] = dt
+
+    exact_dup_count = sum(1 for r in staged_rows if r.get("match_reason") == "exact_id")
+    fuzzy_match_count = sum(1 for r in staged_rows if r.get("match_reason") == "fuzzy_match")
 
     summary = {
         "detected_source": detected_source,
@@ -978,13 +1029,16 @@ def parse_and_stage_csv(
         "total_csv_rows": len(dict_rows),
         "total_parsed": len(staged_rows),
         "new_count": sum(1 for r in staged_rows if not r["is_duplicate"]),
-        "duplicate_count": sum(1 for r in staged_rows if r["is_duplicate"]),
+        "duplicate_count": exact_dup_count + fuzzy_match_count,
+        "exact_duplicate_count": exact_dup_count,
+        "fuzzy_match_count": fuzzy_match_count,
         "skipped_missing_account_count": skipped_missing_account_rows,
         "skipped_accounts": [
             {"name": k, "rows": v}
             for k, v in sorted(skipped_account_counts.items(), key=lambda item: -item[1])
         ],
         "matched_accounts": sorted(matched_account_names),
+        "max_date_by_account": max_date_by_acct,
         "warning_count": len(warnings),
         "categories_to_create": list(categories_to_create.values()),
     }
@@ -1066,6 +1120,8 @@ def commit_csv_import(
     clear_existing_categories: bool = False,
     include_new_categories_in_budget: bool = False,
     skip_dedup: bool = False,
+    merge_matched_duplicates: bool = True,
+    set_sync_cutoff: bool = False,
 ) -> Dict[str, Any]:
     if clear_existing_categories:
         delete_all_categories(conn)
@@ -1088,16 +1144,40 @@ def commit_csv_import(
             created_cat_map[c_spec["cat_name"].lower()] = cid
 
     inserted = 0
+    merged_duplicates = 0
     skipped_duplicates = 0
 
     for idx, row in enumerate(staged_rows):
-        if row["is_duplicate"]:
-            skipped_duplicates += 1
-            continue
-
         final_cat_id = row["category_id"]
         if final_cat_id is None and row.get("new_category_spec"):
             final_cat_id = created_cat_map.get(row["new_category_spec"]["cat_name"].lower())
+
+        if row["is_duplicate"]:
+            matched_tx_id = row.get("matched_tx_id")
+            if matched_tx_id is not None:
+                add_alias(conn, row["external_tx_id"], matched_tx_id)
+                if row.get("content_hash") and row["content_hash"] != row["external_tx_id"]:
+                    add_alias(conn, row["content_hash"], matched_tx_id)
+                if merge_matched_duplicates:
+                    incoming_payload = {
+                        "merchant_clean": row["merchant_clean"],
+                        "category_id": final_cat_id,
+                        "is_bill": row["is_bill"],
+                        "bill_id": row["bill_id"],
+                        "is_transfer": row["is_transfer"],
+                        "tags": row["tags"],
+                        "notes": row["notes"],
+                        "is_reviewed": row["is_reviewed"],
+                    }
+                    if apply_incoming_details(conn, {"id": matched_tx_id}, incoming_payload, mode="smart"):
+                        merged_duplicates += 1
+                    else:
+                        skipped_duplicates += 1
+                else:
+                    skipped_duplicates += 1
+            else:
+                skipped_duplicates += 1
+            continue
 
         ext_id = row["external_tx_id"]
         if skip_dedup:
@@ -1133,8 +1213,19 @@ def commit_csv_import(
         )
         if cur.rowcount > 0:
             inserted += 1
+            if row.get("content_hash") and row["content_hash"] != ext_id:
+                add_alias(conn, row["content_hash"], int(cur.lastrowid))
         else:
             skipped_duplicates += 1
+
+    cutoff_dates_updated: Dict[int, str] = {}
+    if set_sync_cutoff:
+        for aid, max_dt in (summary.get("max_date_by_account") or {}).items():
+            cur_row = conn.execute("SELECT sync_start_date FROM accounts WHERE id = ?", (aid,)).fetchone()
+            existing_cutoff = (cur_row["sync_start_date"] or "") if cur_row else ""
+            if not existing_cutoff or max_dt > existing_cutoff:
+                conn.execute("UPDATE accounts SET sync_start_date = ? WHERE id = ?", (max_dt, aid))
+                cutoff_dates_updated[aid] = max_dt
 
     from .transfer_service import auto_link_transfers
 
@@ -1142,10 +1233,13 @@ def commit_csv_import(
 
     return {
         "inserted": inserted,
+        "merged_duplicates": merged_duplicates,
         "skipped_duplicates": skipped_duplicates,
+        "fuzzy_match_count": summary["fuzzy_match_count"],
         "skipped_missing_account_count": summary["skipped_missing_account_count"],
         "skipped_accounts": summary["skipped_accounts"],
         "matched_accounts": summary["matched_accounts"],
+        "cutoff_dates_updated": cutoff_dates_updated,
         "total_parsed": summary["total_parsed"],
         "categories_created": len(created_cat_map),
         "auto_linked_transfers": linked_info["linked_pairs"],

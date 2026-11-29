@@ -7,6 +7,12 @@ from typing import Any, Dict, List, Optional
 from .config import get_settings
 from .crypto import decrypt_secret, encrypt_secret
 from .db import get_db
+from .dedup_service import (
+    TxMatcher,
+    add_alias,
+    is_deleted_provider_tx,
+    lookup_alias,
+)
 from .providers.base import NormalizedTransaction, SyncProvider
 from .providers.plaid_provider import PlaidProvider
 from .rules import evaluate_transaction_enrichment
@@ -152,12 +158,18 @@ def _upsert_synced_transaction(
     rules: List[Dict[str, Any]],
     bills: List[Dict[str, Any]],
     category_buckets: Dict[int, str],
+    matcher: Optional[TxMatcher] = None,
 ) -> str:
     """
-    Inserts or updates a provider transaction, preserving user edits when pending transactions post.
-    Returns 'added' | 'modified' | 'unchanged'.
+    Inserts or updates a provider transaction without duplicating existing CSV/manual rows:
+    - Preserves user edits & aliases when pending transactions post.
+    - Recognizes transactions via exact external_tx_id OR transaction_aliases.
+    - Fuzzy-matches against existing CSV/manual transactions (same account, exact amount, ±4d)
+      and links Plaid's external_tx_id to the existing row while preserving user edits.
+    Returns 'added' | 'modified' | 'matched_existing' | 'unchanged'.
     """
     inherited: Dict[str, Any] = {}
+    inherited_aliases: List[str] = []
     if ntx.pending_external_tx_id:
         pending_row = conn.execute(
             "SELECT * FROM transactions WHERE external_tx_id = ?",
@@ -170,15 +182,31 @@ def _upsert_synced_transaction(
                 "is_bill": pending_row["is_bill"],
                 "bill_id": pending_row["bill_id"],
                 "is_transfer": pending_row["is_transfer"],
+                "transfer_unlinked": pending_row["transfer_unlinked"],
                 "is_hidden": pending_row["is_hidden"],
+                "exclude_from_budget": pending_row["exclude_from_budget"],
+                "exclude_from_reports": pending_row["exclude_from_reports"],
+                "is_reviewed": pending_row["is_reviewed"],
+                "tags": pending_row["tags"],
                 "notes": pending_row["notes"],
             }
+            inherited_aliases = [
+                r["alias"]
+                for r in conn.execute(
+                    "SELECT alias FROM transaction_aliases WHERE transaction_id = ?",
+                    (pending_row["id"],),
+                ).fetchall()
+            ]
             conn.execute("DELETE FROM transactions WHERE id = ?", (pending_row["id"],))
 
     existing = conn.execute(
         "SELECT * FROM transactions WHERE external_tx_id = ?",
         (ntx.external_tx_id,),
     ).fetchone()
+    if not existing:
+        alias_tx_id = lookup_alias(conn, ntx.external_tx_id)
+        if alias_tx_id is not None:
+            existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (alias_tx_id,)).fetchone()
 
     if existing:
         # Update date, amount, pending flag, raw_payload without clobbering user category/notes edits
@@ -201,7 +229,48 @@ def _upsert_synced_transaction(
                 existing["id"],
             ),
         )
+        for al in inherited_aliases:
+            add_alias(conn, al, int(existing["id"]))
         return "modified"
+
+    # Cross-source fuzzy match against pre-existing CSV / manual rows in the same account
+    active_matcher = matcher or TxMatcher(conn, account_ids=[account_id], allowed_sources={"csv", "manual"})
+    matched_existing = active_matcher.match(
+        account_id=account_id,
+        tx_date=ntx.tx_date,
+        amount=ntx.amount,
+        merchant_texts=[ntx.merchant_clean, ntx.merchant_raw],
+        incoming_ext_id=ntx.external_tx_id,
+    )
+    if matched_existing:
+        old_ext_id = matched_existing.get("external_tx_id")
+        if old_ext_id and old_ext_id != ntx.external_tx_id:
+            add_alias(conn, old_ext_id, int(matched_existing["id"]))
+        conn.execute(
+            """
+            UPDATE transactions
+            SET external_tx_id = ?,
+                pending_external_tx_id = COALESCE(?, pending_external_tx_id),
+                is_pending = ?,
+                merchant_raw = CASE
+                    WHEN merchant_raw IS NULL OR TRIM(merchant_raw) = '' THEN ?
+                    ELSE merchant_raw
+                END,
+                raw_payload = COALESCE(raw_payload, ?)
+            WHERE id = ?
+            """,
+            (
+                ntx.external_tx_id,
+                ntx.pending_external_tx_id,
+                1 if ntx.is_pending else 0,
+                ntx.merchant_raw,
+                ntx.raw_payload,
+                int(matched_existing["id"]),
+            ),
+        )
+        for al in inherited_aliases:
+            add_alias(conn, al, int(matched_existing["id"]))
+        return "matched_existing"
 
     candidate = {
         "account_id": account_id,
@@ -215,7 +284,12 @@ def _upsert_synced_transaction(
         "is_bill": inherited.get("is_bill", 0),
         "bill_id": inherited.get("bill_id"),
         "is_transfer": inherited.get("is_transfer", 0),
+        "transfer_unlinked": inherited.get("transfer_unlinked", 0),
         "is_hidden": inherited.get("is_hidden", 0),
+        "exclude_from_budget": inherited.get("exclude_from_budget", 0),
+        "exclude_from_reports": inherited.get("exclude_from_reports", 0),
+        "is_reviewed": inherited.get("is_reviewed", 0),
+        "tags": inherited.get("tags") or "",
         "notes": inherited.get("notes") or "",
     }
 
@@ -238,14 +312,16 @@ def _upsert_synced_transaction(
             }
         )
 
-    conn.execute(
+    cur = conn.execute(
         """
         INSERT INTO transactions (
             account_id, external_tx_id, pending_external_tx_id, tx_date, amount,
             merchant_raw, merchant_clean, category_id,
-            is_bill, bill_id, is_pending, is_transfer, is_hidden,
-            notes, raw_payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_bill, bill_id, is_pending, is_reviewed,
+            is_transfer, transfer_unlinked, is_hidden,
+            exclude_from_budget, exclude_from_reports,
+            tags, notes, raw_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             account_id,
@@ -259,12 +335,19 @@ def _upsert_synced_transaction(
             candidate["is_bill"],
             candidate["bill_id"],
             1 if ntx.is_pending else 0,
+            candidate["is_reviewed"],
             candidate["is_transfer"],
+            candidate["transfer_unlinked"],
             candidate["is_hidden"],
+            candidate["exclude_from_budget"],
+            candidate["exclude_from_reports"],
+            candidate["tags"],
             candidate["notes"],
             ntx.raw_payload,
         ),
     )
+    for al in inherited_aliases:
+        add_alias(conn, al, int(cur.lastrowid))
     return "added"
 
 
@@ -413,7 +496,16 @@ def sync_single_institution(
 
     tx_added = 0
     tx_modified = 0
+    tx_matched_existing = 0
+    tx_skipped_cutoff = 0
+    tx_skipped_deleted = 0
     tx_removed = 0
+
+    acct_ids_for_matcher = [int(a["id"]) for a in acct_map.values()]
+    for a in existing_accts:
+        if int(a["id"]) not in acct_ids_for_matcher:
+            acct_ids_for_matcher.append(int(a["id"]))
+    matcher = TxMatcher(conn, account_ids=acct_ids_for_matcher, allowed_sources={"csv", "manual"})
 
     for ntx in res.added + res.modified:
         acct_dict = acct_map.get(ntx.external_account_id)
@@ -430,6 +522,17 @@ def sync_single_institution(
         if acct_dict.get("tracking_mode") == "balance_only" or acct_dict.get("sync_cadence") == "manual":
             continue
 
+        # Respect per-account Plaid sync start date cutoff (never re-import older history)
+        cutoff = (acct_dict.get("sync_start_date") or "").strip()
+        if cutoff and ntx.tx_date < cutoff:
+            tx_skipped_cutoff += 1
+            continue
+
+        # Never recreate a transaction that the user deliberately deleted in Sol
+        if is_deleted_provider_tx(conn, ntx.external_tx_id, ntx.pending_external_tx_id):
+            tx_skipped_deleted += 1
+            continue
+
         outcome = _upsert_synced_transaction(
             conn,
             account_id=int(acct_dict["id"]),
@@ -437,15 +540,30 @@ def sync_single_institution(
             rules=rules,
             bills=bills,
             category_buckets=category_buckets,
+            matcher=matcher,
         )
         if outcome == "added":
             tx_added += 1
         elif outcome == "modified":
             tx_modified += 1
+        elif outcome == "matched_existing":
+            tx_matched_existing += 1
 
     for rem_ext_id in res.removed_external_tx_ids:
-        cur = conn.execute("DELETE FROM transactions WHERE external_tx_id = ?", (rem_ext_id,))
-        tx_removed += cur.rowcount
+        row = conn.execute("SELECT id FROM transactions WHERE external_tx_id = ?", (rem_ext_id,)).fetchone()
+        if not row:
+            continue
+        # If this row was originally imported via CSV, keep the user's row and restore its CSV ID
+        csv_alias = conn.execute(
+            "SELECT alias FROM transaction_aliases WHERE transaction_id = ? AND (alias LIKE 'csv_%' OR alias LIKE 'csvid_%') LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        if csv_alias:
+            conn.execute("DELETE FROM transaction_aliases WHERE alias = ?", (csv_alias["alias"],))
+            conn.execute("UPDATE transactions SET external_tx_id = ?, is_pending = 0 WHERE id = ?", (csv_alias["alias"], row["id"]))
+        else:
+            cur = conn.execute("DELETE FROM transactions WHERE id = ?", (row["id"],))
+            tx_removed += cur.rowcount
 
     from .transfer_service import auto_link_transfers
 
@@ -463,14 +581,23 @@ def sync_single_institution(
         """,
         (res.next_cursor, finished, institution_id),
     )
+    msg_parts = ["Synced cleanly"]
+    if tx_matched_existing:
+        msg_parts.append(f"linked {tx_matched_existing} existing")
+    if tx_skipped_cutoff:
+        msg_parts.append(f"skipped {tx_skipped_cutoff} before cutoff")
+    if tx_skipped_deleted:
+        msg_parts.append(f"skipped {tx_skipped_deleted} deleted")
+    log_msg = " · ".join(msg_parts)
+
     conn.execute(
         """
         INSERT INTO sync_logs (
             institution_id, started_at, finished_at, status,
             tx_added, tx_modified, tx_removed, balances_written, message
-        ) VALUES (?, ?, ?, 'ok', ?, ?, ?, ?, 'Synced cleanly')
+        ) VALUES (?, ?, ?, 'ok', ?, ?, ?, ?, ?)
         """,
-        (institution_id, started, finished, tx_added, tx_modified, tx_removed, balances_written),
+        (institution_id, started, finished, tx_added, tx_modified, tx_removed, balances_written, log_msg),
     )
 
     return {
@@ -478,6 +605,9 @@ def sync_single_institution(
         "status": "ok",
         "tx_added": tx_added,
         "tx_modified": tx_modified,
+        "tx_matched_existing": tx_matched_existing,
+        "tx_skipped_cutoff": tx_skipped_cutoff,
+        "tx_skipped_deleted": tx_skipped_deleted,
         "tx_removed": tx_removed,
         "balances_written": balances_written,
         "last_synced_at": finished,

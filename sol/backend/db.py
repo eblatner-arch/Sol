@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     tracking_mode TEXT DEFAULT 'transactions', -- 'transactions' | 'balance_only'
     sync_cadence TEXT DEFAULT 'daily',   -- 'daily' | 'monthly' | 'manual'
     sync_day INTEGER DEFAULT 1,          -- Day of month (1-28) when sync_cadence = 'monthly'
+    sync_start_date TEXT,                -- Optional 'YYYY-MM-DD' cutoff; Plaid skips older transactions
     last_written_month TEXT,             -- 'YYYY-MM' for catch-up logic if sync_day fails
     owner TEXT DEFAULT 'Joint',
     is_hidden INTEGER DEFAULT 0,
@@ -121,6 +122,22 @@ CREATE TABLE IF NOT EXISTS transactions (
     raw_payload TEXT,                    -- Original JSON/CSV row for safe re-parsing
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS transaction_aliases (
+    alias TEXT PRIMARY KEY,
+    transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_tx_aliases_tx_id ON transaction_aliases(transaction_id);
+
+CREATE TABLE IF NOT EXISTS deleted_external_tx_ids (
+    external_tx_id TEXT PRIMARY KEY,
+    account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+    dismissed_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_deleted_ext_acct ON deleted_external_tx_ids(account_id);
 
 CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -435,6 +452,7 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "accounts", "official_name", "TEXT")
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")
+        _ensure_column(conn, "accounts", "sync_start_date", "TEXT")
         _ensure_column(conn, "category_groups", "icon", "TEXT")
         _ensure_column(conn, "category_groups", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "categories", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")

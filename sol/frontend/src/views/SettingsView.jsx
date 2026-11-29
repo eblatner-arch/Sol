@@ -240,6 +240,17 @@ export default function SettingsView({
     }
   }
 
+  async function handleClearTombstones(acct) {
+    if (!window.confirm(`Allow Plaid to re-import ${acct.dismissed_tx_count} previously deleted transaction(s) for "${acct.name}"?`)) return;
+    try {
+      const res = await api.clearAccountTombstones(acct.id);
+      notify(`Cleared ${res.cleared} blocked Plaid transaction ID(s) for "${acct.name}"`);
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
   async function handleSubmitRule(e) {
     e.preventDefault();
     const payload = {
@@ -664,6 +675,7 @@ export default function SettingsView({
                     <th>Account</th>
                     <th>Tracking Mode</th>
                     <th>Sync Cadence</th>
+                    <th>Ignore Plaid Before</th>
                     <th>Sync Day</th>
                     <th className="right">Balance</th>
                     <th className="right">Actions</th>
@@ -684,8 +696,19 @@ export default function SettingsView({
                             }
                           }}
                         />
-                        <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', paddingLeft: 7 }}>
-                          {a.account_type} · {a.institution_name || 'Manual'} {a.mask ? `··${a.mask}` : ''}
+                        <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', paddingLeft: 7, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span>{a.account_type} · {a.institution_name || 'Manual'} {a.mask ? `··${a.mask}` : ''}</span>
+                          {a.dismissed_tx_count > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-subtle btn-sm"
+                              style={{ padding: '1px 6px', fontSize: 10.5 }}
+                              title="Deleted Plaid transactions remembered so sync won't recreate them. Click to clear."
+                              onClick={() => handleClearTombstones(a)}
+                            >
+                              🛡️ {a.dismissed_tx_count} blocked · Reset
+                            </button>
+                          )}
                         </div>
                       </td>
                       <td>
@@ -708,8 +731,32 @@ export default function SettingsView({
                         >
                           <option value="daily">daily</option>
                           <option value="monthly">monthly (catch-up)</option>
-                          <option value="manual">manual check-in</option>
+                          <option value="manual">manual (Plaid paused)</option>
                         </select>
+                      </td>
+                      <td>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <input
+                            key={`cut-${a.id}-${a.sync_start_date || ''}`}
+                            type="date"
+                            className="input mono"
+                            style={{ padding: '4px 6px', fontSize: 12, width: 132 }}
+                            defaultValue={a.sync_start_date || ''}
+                            title="Plaid sync will skip any transactions dated before this cutoff"
+                            onChange={(e) => patchAccount(a.id, { sync_start_date: e.target.value })}
+                          />
+                          {a.sync_start_date && (
+                            <button
+                              type="button"
+                              className="btn btn-subtle btn-sm"
+                              style={{ padding: '2px 5px', fontSize: 11 }}
+                              title="Clear cutoff date"
+                              onClick={() => patchAccount(a.id, { sync_start_date: '' })}
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td>
                         {a.sync_cadence === 'monthly' ? (

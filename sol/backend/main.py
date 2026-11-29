@@ -36,6 +36,13 @@ from .csv_service import (
     parse_and_stage_csv,
 )
 from .db import connect_db, delete_all_categories, get_db, init_db, seed_default_categories
+from .dedup_service import (
+    clear_deleted_tombstones,
+    find_duplicate_pairs,
+    merge_all_duplicates,
+    merge_transactions,
+    record_deleted_tombstones,
+)
 from .demo_seed import seed_sample_household
 from .providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
 from .providers.plaid_provider import (
@@ -83,7 +90,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.3.0",
+    version="1.4.0",
     lifespan=lifespan,
 )
 
@@ -117,8 +124,20 @@ class AccountUpdatePayload(BaseModel):
     tracking_mode: Optional[str] = None
     sync_cadence: Optional[str] = None
     sync_day: Optional[int] = Field(default=None, ge=1, le=28)
+    sync_start_date: Optional[str] = None
     owner: Optional[str] = None
     is_hidden: Optional[int] = None
+
+
+class DuplicateMergePayload(BaseModel):
+    keep_id: int
+    remove_id: int
+    mode: str = "smart"
+
+
+class DuplicateMergeAllPayload(BaseModel):
+    account_id: Optional[int] = None
+    mode: str = "smart"
 
 
 class BalanceCheckinItem(BaseModel):
@@ -363,7 +382,8 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             ab.available_balance AS available_balance,
             ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,
-            ab.source AS latest_balance_source
+            ab.source AS latest_balance_source,
+            (SELECT COUNT(*) FROM deleted_external_tx_ids d WHERE d.account_id = a.id) AS dismissed_tx_count
         FROM accounts a
         LEFT JOIN institutions i ON i.id = a.institution_id
         LEFT JOIN account_balances ab ON ab.id = (
@@ -912,12 +932,25 @@ def api_update_account(account_id: int, payload: AccountUpdatePayload):
         if val is not None:
             fields.append(f"{key} = ?")
             params.append(val)
+    if payload.sync_start_date is not None:
+        cleaned = payload.sync_start_date.strip()
+        if cleaned and not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned):
+            raise HTTPException(status_code=400, detail="sync_start_date must be YYYY-MM-DD or empty")
+        fields.append("sync_start_date = ?")
+        params.append(cleaned or None)
     if not fields:
         return {"updated": False}
     params.append(account_id)
     with get_db() as conn:
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", params)
     return {"updated": True}
+
+
+@app.post("/api/accounts/{account_id}/clear-deleted-tombstones")
+def api_clear_account_tombstones(account_id: int):
+    with get_db() as conn:
+        cleared = clear_deleted_tombstones(conn, account_id=account_id)
+    return {"cleared": cleared}
 
 
 @app.delete("/api/accounts/{account_id}")
@@ -1340,6 +1373,8 @@ def api_put_budget_target(payload: BudgetTargetPayload):
 @app.get("/api/transactions")
 def api_list_transactions(
     month: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
     account_id: Optional[int] = Query(default=None),
     category_id: Optional[int] = Query(default=None),
@@ -1347,13 +1382,22 @@ def api_list_transactions(
     bucket: Optional[str] = Query(default=None),
     review_status: Optional[str] = Query(default=None),  # 'needs_review' | 'reviewed'
     include_hidden: bool = Query(default=False),
-    limit: int = Query(default=300, ge=1, le=2000),
+    include_ids: bool = Query(default=False),
+    limit: int = Query(default=500, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
 ):
     clauses = ["COALESCE(t.is_split_parent, 0) = 0"]
     params: List[Any] = []
 
-    if month:
+    has_date_range = bool((start_date and start_date.strip()) or (end_date and end_date.strip()))
+    if has_date_range:
+        if start_date and start_date.strip():
+            clauses.append("t.tx_date >= ?")
+            params.append(start_date.strip()[:10])
+        if end_date and end_date.strip():
+            clauses.append("t.tx_date <= ?")
+            params.append(end_date.strip()[:10])
+    elif month:
         clauses.append("strftime('%Y-%m', t.tx_date) = ?")
         params.append(month)
     if not include_hidden:
@@ -1415,12 +1459,30 @@ def api_list_transactions(
             [*params, limit, offset],
         ).fetchall()
 
-    return {
+        matching_ids: Optional[List[int]] = None
+        if include_ids:
+            id_rows = conn.execute(
+                f"""
+                SELECT t.id
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                LEFT JOIN categories c ON c.id = t.category_id
+                WHERE {where_sql}
+                ORDER BY t.tx_date DESC, t.id DESC
+                """,
+                params,
+            ).fetchall()
+            matching_ids = [int(r["id"]) for r in id_rows]
+
+    out = {
         "total_count": int(stats["cnt"]),
         "needs_review_count": int(stats["unreviewed_cnt"] or 0),
         "net_sum": round(float(stats["net_sum"]), 2),
         "transactions": [_attach_tx_brand(dict(r)) for r in rows],
     }
+    if matching_ids is not None:
+        out["matching_ids"] = matching_ids
+    return out
 
 
 @app.post("/api/transactions")
@@ -1767,101 +1829,133 @@ def api_unsplit_transaction(tx_id: int):
 def api_bulk_update_transactions(payload: TransactionBulkPayload):
     if not payload.tx_ids:
         return {"updated": 0}
-    placeholders = ",".join("?" for _ in payload.tx_ids)
     ids = [int(x) for x in payload.tx_ids]
+    total_updated = 0
+    tombstones_recorded = 0
 
     with get_db() as conn:
-        if payload.action == "categorize":
-            cur = conn.execute(
-                f"UPDATE transactions SET category_id = ?, is_reviewed = 1 WHERE id IN ({placeholders})",
-                [payload.category_id, *ids],
-            )
-        elif payload.action == "rename" and payload.merchant_clean:
-            cur = conn.execute(
-                f"UPDATE transactions SET merchant_clean = ? WHERE id IN ({placeholders})",
-                [payload.merchant_clean.strip(), *ids],
-            )
-        elif payload.action == "review":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_reviewed = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "unreview":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_reviewed = 0 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "mark_bill":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_bill = 1, bill_id = COALESCE(?, bill_id) WHERE id IN ({placeholders})",
-                [payload.bill_id, *ids],
-            )
-        elif payload.action == "clear_bill":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_bill = 0, bill_id = NULL WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "mark_transfer":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_transfer = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "clear_transfer":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "hide_budget":
-            cur = conn.execute(
-                f"UPDATE transactions SET exclude_from_budget = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "unhide_budget":
-            cur = conn.execute(
-                f"UPDATE transactions SET exclude_from_budget = 0 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "hide_reports":
-            cur = conn.execute(
-                f"UPDATE transactions SET exclude_from_reports = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "unhide_reports":
-            cur = conn.execute(
-                f"UPDATE transactions SET exclude_from_reports = 0 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "hide":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_hidden = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "unhide":
-            cur = conn.execute(
-                f"UPDATE transactions SET is_hidden = 0, exclude_from_budget = 0, exclude_from_reports = 0 WHERE id IN ({placeholders})",
-                ids,
-            )
-        elif payload.action == "tag":
-            cur = conn.execute(
-                f"UPDATE transactions SET tags = ? WHERE id IN ({placeholders})",
-                [(payload.tags or "").strip(), *ids],
-            )
-        elif payload.action == "delete":
-            cur = conn.execute(
-                f"DELETE FROM transactions WHERE id IN ({placeholders})",
-                ids,
-            )
-        else:
-            raise HTTPException(status_code=400, detail=f"Unsupported bulk action: {payload.action}")
+        if payload.action == "delete":
+            tombstones_recorded = record_deleted_tombstones(conn, ids)
 
-        return {"updated": cur.rowcount}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i : i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+
+            if payload.action == "categorize":
+                cur = conn.execute(
+                    f"UPDATE transactions SET category_id = ?, is_reviewed = 1 WHERE id IN ({placeholders})",
+                    [payload.category_id, *chunk],
+                )
+            elif payload.action == "rename" and payload.merchant_clean:
+                cur = conn.execute(
+                    f"UPDATE transactions SET merchant_clean = ? WHERE id IN ({placeholders})",
+                    [payload.merchant_clean.strip(), *chunk],
+                )
+            elif payload.action == "review":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_reviewed = 1 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "unreview":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_reviewed = 0 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "mark_bill":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_bill = 1, bill_id = COALESCE(?, bill_id) WHERE id IN ({placeholders})",
+                    [payload.bill_id, *chunk],
+                )
+            elif payload.action == "clear_bill":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_bill = 0, bill_id = NULL WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "mark_transfer":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_transfer = 1 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "clear_transfer":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "hide_budget":
+                cur = conn.execute(
+                    f"UPDATE transactions SET exclude_from_budget = 1 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "unhide_budget":
+                cur = conn.execute(
+                    f"UPDATE transactions SET exclude_from_budget = 0 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "hide_reports":
+                cur = conn.execute(
+                    f"UPDATE transactions SET exclude_from_reports = 1 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "unhide_reports":
+                cur = conn.execute(
+                    f"UPDATE transactions SET exclude_from_reports = 0 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "hide":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_hidden = 1 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "unhide":
+                cur = conn.execute(
+                    f"UPDATE transactions SET is_hidden = 0, exclude_from_budget = 0, exclude_from_reports = 0 WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            elif payload.action == "tag":
+                cur = conn.execute(
+                    f"UPDATE transactions SET tags = ? WHERE id IN ({placeholders})",
+                    [(payload.tags or "").strip(), *chunk],
+                )
+            elif payload.action == "delete":
+                cur = conn.execute(
+                    f"DELETE FROM transactions WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            else:
+                raise HTTPException(status_code=400, detail=f"Unsupported bulk action: {payload.action}")
+            total_updated += cur.rowcount
+
+        return {"updated": total_updated, "plaid_tombstones_recorded": tombstones_recorded}
+
+
+@app.get("/api/transactions/duplicates")
+def api_find_duplicate_transactions(
+    account_id: Optional[int] = Query(default=None),
+    window_days: int = Query(default=4, ge=0, le=14),
+):
+    with get_db() as conn:
+        pairs = find_duplicate_pairs(conn, account_id=account_id, window_days=window_days)
+    return {"count": len(pairs), "pairs": pairs}
+
+
+@app.post("/api/transactions/duplicates/merge")
+def api_merge_duplicate_pair(payload: DuplicateMergePayload):
+    with get_db() as conn:
+        return merge_transactions(conn, keep_id=payload.keep_id, remove_id=payload.remove_id, mode=payload.mode)
+
+
+@app.post("/api/transactions/duplicates/merge-all")
+def api_merge_all_duplicates(payload: DuplicateMergeAllPayload):
+    with get_db() as conn:
+        return merge_all_duplicates(conn, account_id=payload.account_id, mode=payload.mode)
 
 
 @app.delete("/api/transactions/{tx_id}")
 def api_delete_transaction(tx_id: int):
     with get_db() as conn:
+        tombstones = record_deleted_tombstones(conn, [tx_id])
         conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
-    return {"deleted": True}
+    return {"deleted": True, "plaid_tombstones_recorded": tombstones}
 
 
 # ---------------------------------------------------------------------------
@@ -2224,6 +2318,8 @@ async def api_csv_commit(
     clear_existing_categories: str = Form("false"),
     include_new_categories_in_budget: str = Form("false"),
     skip_dedup: str = Form("false"),
+    merge_matched_duplicates: str = Form("true"),
+    set_sync_cutoff: str = Form("false"),
 ):
     raw_bytes = await file.read()
     csv_text = raw_bytes.decode("utf-8", errors="replace")
@@ -2257,6 +2353,8 @@ async def api_csv_commit(
                 clear_existing_categories=_parse_form_bool(clear_existing_categories, False),
                 include_new_categories_in_budget=_parse_form_bool(include_new_categories_in_budget, False),
                 skip_dedup=_parse_form_bool(skip_dedup, False),
+                merge_matched_duplicates=_parse_form_bool(merge_matched_duplicates, True),
+                set_sync_cutoff=_parse_form_bool(set_sync_cutoff, False),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

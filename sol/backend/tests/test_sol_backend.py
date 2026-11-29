@@ -673,3 +673,214 @@ def test_monarch_and_simplifi_csv_import_export_bundles_and_category_plan_visibi
         assert conn.execute("SELECT COUNT(*) AS c FROM categories").fetchone()["c"] == 0
         assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 5
 
+
+def test_cross_source_dedup_plaid_tombstones_cutoff_and_date_filter(tmp_path: Path, monkeypatch):
+    """
+    Verifies:
+    1. Plaid -> Monarch CSV import fuzzy-matches same-account/same-amount/±4d transactions
+       without duplicating, merges CSV category/merchant/notes onto the Plaid row, and records aliases.
+    2. CSV -> Plaid sync fuzzy-matches existing CSV rows and links Plaid external_tx_id without
+       creating duplicates or overwriting user edits.
+    3. Deleting a Plaid transaction records a tombstone so future Plaid syncs never recreate it,
+       and per-account sync_start_date skips older Plaid transactions.
+    4. Existing duplicate scanner + 1-click Merge All cleans up forced duplicates cleanly.
+    5. GET /api/transactions supports start_date, end_date, and include_ids for Select All.
+    """
+    from fastapi.testclient import TestClient
+
+    from sol.backend import main
+    from sol.backend.dedup_service import find_duplicate_pairs, merge_all_duplicates
+    from sol.backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult
+
+    db_file = tmp_path / "dedup_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    init_db(str(db_file))
+
+    class _StubProvider:
+        def __init__(self, txs):
+            self._txs = txs
+
+        def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+            return ProviderSyncResult(
+                status="ok",
+                next_cursor="cur_next",
+                accounts=[
+                    NormalizedAccount(
+                        external_account_id="plaid_acct_boa",
+                        name="BOA Checking",
+                        official_name="Bank of America Checking",
+                        mask="1234",
+                        account_type="checking",
+                        current_balance=5000.0,
+                    )
+                ],
+                added=self._txs,
+                modified=[],
+                removed_external_tx_ids=[],
+            )
+
+    with get_db(str(db_file)) as conn:
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, name, plaid_institution_id, external_item_id, encrypted_credentials, product_scope, status)
+                VALUES ('plaid', 'Bank of America', 'ins_boa', 'item_boa_1', ?, 'transactions', 'ok')
+                """,
+                (encrypt_secret("access-sandbox-boa"),),
+            ).lastrowid
+        )
+
+        # 1. Plaid syncs an uncategorized Target purchase on 2026-11-10
+        r1 = sync_single_institution(
+            conn,
+            inst_id,
+            provider=_StubProvider(
+                [
+                    NormalizedTransaction(
+                        external_tx_id="plaid_tx_target_1",
+                        external_account_id="plaid_acct_boa",
+                        tx_date="2026-11-10",
+                        amount=-42.50,
+                        merchant_raw="TARGET T-1234 SEATTLE WA",
+                        merchant_clean="Target",
+                        is_pending=False,
+                    )
+                ]
+            ),
+            today=date(2026, 11, 20),
+            force_write=True,
+        )
+        assert r1["tx_added"] == 1
+
+        # 2. Import Monarch CSV containing that SAME Target tx (1 day off!) + a NEW Verve Coffee tx
+        monarch_csv = "\n".join(
+            [
+                "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Reviewed,Pending,Id",
+                "2026-11-11,Target,Groceries,BOA Checking,TARGET 000123,Weekly groceries,-42.50,household,true,false,mon_100",
+                "2026-11-15,Verve Coffee,Coffee & Cafes,BOA Checking,SQ *VERVE COFFEE 0029,Morning latte,-18.75,treat,true,false,mon_200",
+            ]
+        )
+        c_res = commit_csv_import(
+            conn,
+            csv_text=monarch_csv,
+            auto_create_categories=True,
+            merge_matched_duplicates=True,
+            set_sync_cutoff=False,
+        )
+        assert c_res["inserted"] == 1  # ONLY Verve Coffee inserted!
+        assert c_res["merged_duplicates"] == 1  # Target matched & enriched Plaid row!
+        assert c_res["fuzzy_match_count"] == 1
+        assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 2
+
+        target_row = conn.execute("SELECT * FROM transactions WHERE external_tx_id = 'plaid_tx_target_1'").fetchone()
+        assert target_row is not None
+        assert target_row["notes"] == "Weekly groceries"
+        assert target_row["tags"] == "household"
+        assert target_row["is_reviewed"] == 1
+        groc_cat = conn.execute("SELECT id FROM categories WHERE name = 'Groceries'").fetchone()
+        assert target_row["category_id"] == groc_cat["id"]
+
+        # Re-importing the exact same CSV matches via alias and creates 0 rows
+        c_res2 = commit_csv_import(conn, csv_text=monarch_csv, merge_matched_duplicates=True)
+        assert c_res2["inserted"] == 0
+        assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 2
+
+        # 3. Now Plaid syncs the Verve Coffee transaction (1 day later, raw bank wording)
+        r2 = sync_single_institution(
+            conn,
+            inst_id,
+            provider=_StubProvider(
+                [
+                    NormalizedTransaction(
+                        external_tx_id="plaid_tx_verve_2",
+                        external_account_id="plaid_acct_boa",
+                        tx_date="2026-11-16",
+                        amount=-18.75,
+                        merchant_raw="SQ *VERVE COFFEE 0029",
+                        merchant_clean="Verve",
+                        is_pending=False,
+                    )
+                ]
+            ),
+            today=date(2026, 11, 21),
+            force_write=True,
+        )
+        assert r2["tx_added"] == 0
+        assert r2["tx_matched_existing"] == 1
+        assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 2
+        verve_row = conn.execute("SELECT * FROM transactions WHERE external_tx_id = 'plaid_tx_verve_2'").fetchone()
+        assert verve_row is not None
+        assert verve_row["merchant_clean"] == "Verve Coffee"  # CSV name preserved
+        assert verve_row["notes"] == "Morning latte"  # CSV notes preserved
+
+        # 4. Force-insert a duplicate CSV row, then verify Duplicate Finder + Merge All cleans it up
+        c_dup = commit_csv_import(
+            conn,
+            csv_text="Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Reviewed,Pending,Id\n2026-11-11,Target,Groceries,BOA Checking,TARGET 000123,Dup,-42.50,,true,false,mon_dup",
+            skip_dedup=True,
+        )
+        assert c_dup["inserted"] == 1
+        pairs = find_duplicate_pairs(conn)
+        assert len(pairs) == 1
+        assert pairs[0]["keep"]["external_tx_id"] == "plaid_tx_target_1"
+        m_res = merge_all_duplicates(conn)
+        assert m_res["merged"] == 1
+        assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 2
+
+    # 5. API tests: Date picker filter, include_ids, delete tombstone, and sync_start_date cutoff
+    with TestClient(main.app) as client:
+        # Filter by date range [2026-11-12, 2026-11-20] -> only Verve Coffee (2026-11-15)
+        tx_resp = client.get("/api/transactions?start_date=2026-11-12&end_date=2026-11-20&include_ids=true").json()
+        assert tx_resp["total_count"] == 1
+        assert len(tx_resp["matching_ids"]) == 1
+        verve_id = tx_resp["matching_ids"][0]
+
+        # Delete Verve Coffee via bulk delete -> records Plaid tombstone
+        del_resp = client.post("/api/transactions/bulk", json={"tx_ids": [verve_id], "action": "delete"}).json()
+        assert del_resp["updated"] == 1
+        assert del_resp["plaid_tombstones_recorded"] == 1
+
+        # Set sync_start_date cutoff on BOA Checking to 2026-11-01
+        accts = client.get("/api/accounts").json()["accounts"]
+        boa_acct = accts[0]
+        assert boa_acct["dismissed_tx_count"] == 1
+        assert client.patch(f"/api/accounts/{boa_acct['id']}", json={"sync_start_date": "2026-11-01"}).status_code == 200
+
+    # Re-sync Plaid with both the deleted Verve tx AND an older tx before cutoff -> BOTH skipped!
+    with get_db(str(db_file)) as conn:
+        r3 = sync_single_institution(
+            conn,
+            inst_id,
+            provider=_StubProvider(
+                [
+                    NormalizedTransaction(
+                        external_tx_id="plaid_tx_verve_2",
+                        external_account_id="plaid_acct_boa",
+                        tx_date="2026-11-16",
+                        amount=-18.75,
+                        merchant_raw="SQ *VERVE COFFEE 0029",
+                        merchant_clean="Verve",
+                        is_pending=False,
+                    ),
+                    NormalizedTransaction(
+                        external_tx_id="plaid_tx_old_oct",
+                        external_account_id="plaid_acct_boa",
+                        tx_date="2026-10-15",
+                        amount=-99.00,
+                        merchant_raw="OLD OCTOBER CHARGE",
+                        merchant_clean="Old Charge",
+                        is_pending=False,
+                    ),
+                ]
+            ),
+            today=date(2026, 11, 22),
+            force_write=True,
+        )
+        assert r3["tx_added"] == 0
+        assert r3["tx_skipped_deleted"] == 1
+        assert r3["tx_skipped_cutoff"] == 1
+        assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 1
+
+

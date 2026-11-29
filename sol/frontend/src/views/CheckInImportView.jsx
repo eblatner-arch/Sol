@@ -49,6 +49,8 @@ export default function CheckInImportView({
     auto_create_categories: true,
     clear_existing_categories: false,
     include_new_categories_in_budget: false,
+    merge_matched_duplicates: true,
+    set_sync_cutoff: false,
     skip_dedup: false,
   });
   const [customCols, setCustomCols] = useState({
@@ -148,6 +150,8 @@ export default function CheckInImportView({
     fd.append('auto_create_categories', String(Boolean(opts.auto_create_categories)));
     fd.append('clear_existing_categories', String(Boolean(opts.clear_existing_categories)));
     fd.append('include_new_categories_in_budget', String(Boolean(opts.include_new_categories_in_budget)));
+    fd.append('merge_matched_duplicates', String(Boolean(opts.merge_matched_duplicates)));
+    fd.append('set_sync_cutoff', String(Boolean(opts.set_sync_cutoff)));
     fd.append('skip_dedup', String(Boolean(opts.skip_dedup)));
     Object.entries(cols).forEach(([k, v]) => {
       if (v) fd.append(k, v);
@@ -185,7 +189,12 @@ export default function CheckInImportView({
       const catNote = res.categories_created > 0
         ? ` · Created ${res.categories_created} categor${res.categories_created === 1 ? 'y' : 'ies'}`
         : '';
-      notify(`Imported ${res.inserted} row(s)${catNote} · ${res.skipped_duplicates} duplicate(s)${skipNote}`);
+      const mergeNote = res.merged_duplicates > 0
+        ? ` · Matched & updated ${res.merged_duplicates} existing tx`
+        : '';
+      const cutoffCount = Object.keys(res.cutoff_dates_updated || {}).length;
+      const cutoffNote = cutoffCount > 0 ? ` · Set Plaid cutoff on ${cutoffCount} account(s)` : '';
+      notify(`Imported ${res.inserted} new${mergeNote}${catNote} · ${res.skipped_duplicates} skipped${skipNote}${cutoffNote}`);
       setPreviewResult(null);
       setCsvFile(null);
       if (onDataChanged) onDataChanged();
@@ -414,6 +423,30 @@ export default function CheckInImportView({
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
                 type="checkbox"
+                checked={importOpts.merge_matched_duplicates}
+                onChange={(e) => {
+                  const next = { ...importOpts, merge_matched_duplicates: e.target.checked };
+                  setImportOpts(next);
+                }}
+              />
+              <strong>Match &amp; enrich existing Plaid/ledger rows</strong> (copies CSV category/merchant/notes instead of duplicating)
+            </label>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={importOpts.set_sync_cutoff}
+                onChange={(e) => {
+                  const next = { ...importOpts, set_sync_cutoff: e.target.checked };
+                  setImportOpts(next);
+                }}
+              />
+              Set Plaid sync cutoff to newest CSV date (stops Plaid re-importing older history)
+            </label>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
                 checked={importOpts.skip_dedup}
                 onChange={(e) => {
                   const next = { ...importOpts, skip_dedup: e.target.checked };
@@ -523,8 +556,13 @@ export default function CheckInImportView({
                       Detected: {previewResult.summary.detected_source}
                     </span>
                     <span>CSV Rows: <strong>{previewResult.summary.total_csv_rows}</strong></span>
-                    <span className="amt-positive">Ready to Import: <strong>{previewResult.summary.new_count}</strong></span>
-                    <span>Duplicates Skipped: <strong>{previewResult.summary.duplicate_count}</strong></span>
+                    <span className="amt-positive">New Rows: <strong>{previewResult.summary.new_count}</strong></span>
+                    {previewResult.summary.fuzzy_match_count > 0 && (
+                      <span style={{ color: 'var(--accent-sol)', fontWeight: 700 }}>
+                        Matched to Existing (Plaid/Ledger): <strong>{previewResult.summary.fuzzy_match_count}</strong>
+                      </span>
+                    )}
+                    <span>Exact Duplicates Skipped: <strong>{previewResult.summary.exact_duplicate_count ?? previewResult.summary.duplicate_count}</strong></span>
                     {previewResult.summary.skipped_missing_account_count > 0 && (
                       <span style={{ color: 'var(--status-warning)', fontWeight: 600 }}>
                         Skipped (Account Not in Sol): <strong>{previewResult.summary.skipped_missing_account_count}</strong>
@@ -551,10 +589,18 @@ export default function CheckInImportView({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={committing || previewResult.summary.new_count === 0}
+                      disabled={
+                        committing ||
+                        (previewResult.summary.new_count === 0 &&
+                          !(importOpts.merge_matched_duplicates && previewResult.summary.fuzzy_match_count > 0))
+                      }
                       onClick={handleCommitCsv}
                     >
-                      {committing ? 'Importing…' : `Import ${previewResult.summary.new_count} Row(s)`}
+                      {committing
+                        ? 'Importing…'
+                        : previewResult.summary.new_count > 0
+                          ? `Import ${previewResult.summary.new_count} New${importOpts.merge_matched_duplicates && previewResult.summary.fuzzy_match_count > 0 ? ` + Merge ${previewResult.summary.fuzzy_match_count}` : ''}`
+                          : `Merge & Link ${previewResult.summary.fuzzy_match_count} Matched Row(s)`}
                     </button>
                   </div>
                 </div>
@@ -593,9 +639,20 @@ export default function CheckInImportView({
                     </thead>
                     <tbody>
                       {previewResult.sample_rows.map((r) => (
-                        <tr key={r.external_tx_id} style={{ opacity: r.is_duplicate ? 0.5 : 1 }}>
+                        <tr key={r.external_tx_id} style={{ opacity: r.is_duplicate && r.match_reason !== 'fuzzy_match' ? 0.5 : 1 }}>
                           <td>
-                            {r.is_duplicate ? (
+                            {r.match_reason === 'fuzzy_match' ? (
+                              <span
+                                className="badge badge-fixed"
+                                title={
+                                  r.matched_existing
+                                    ? `Matches existing ${r.matched_existing.source} tx (${r.matched_existing.tx_date} · ${r.matched_existing.merchant_clean})`
+                                    : 'Matches existing transaction'
+                                }
+                              >
+                                {importOpts.merge_matched_duplicates ? 'Merge' : 'Matched'}
+                              </span>
+                            ) : r.is_duplicate ? (
                               <span className="badge badge-neutral">Dup</span>
                             ) : (
                               <span className="badge badge-income">New</span>
