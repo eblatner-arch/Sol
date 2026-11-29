@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import { getCategoryIcon, getGroupVisual } from '../categoryMeta';
+import SheetModal from './SheetModal';
 
 export default function CategoriesManagerPanel({
   categoriesTree,
@@ -12,6 +13,8 @@ export default function CategoriesManagerPanel({
 
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'in_plan' | 'excluded_plan' | 'non_expense'
+  const [createSheet, setCreateSheet] = useState(null); // null | 'group' | 'category'
+  const [editingItem, setEditingItem] = useState(null);
 
   const [newGroup, setNewGroup] = useState({
     name: '',
@@ -30,8 +33,6 @@ export default function CategoriesManagerPanel({
     include_in_budget: 1,
   });
 
-  const [editingItem, setEditingItem] = useState(null);
-
   const expenseCats = allCats.filter((c) => c.budget_bucket === 'flex' || c.budget_bucket === 'fixed');
   const groupMap = Object.fromEntries(groups.map((g) => [g.id, g]));
   const inPlanCount = expenseCats.filter((c) => {
@@ -43,7 +44,7 @@ export default function CategoriesManagerPanel({
   async function handleDeleteAll() {
     if (
       !window.confirm(
-        `Delete ALL ${allCats.length} categories and ${groups.length} groups?\n\nYour transactions will remain intact (marked Uncategorized) so you can pull categories directly from a Monarch / Simplifi CSV import or build fresh.`
+        `Delete all ${allCats.length} categories and ${groups.length} groups? Transactions stay intact (marked Uncategorized).`
       )
     ) {
       return;
@@ -75,10 +76,10 @@ export default function CategoriesManagerPanel({
       });
       notify(
         onlyWithTargets
-          ? 'Kept only categories with > $0 planned targets in Spending Plan'
+          ? 'Showing only budgeted categories in Spending Plan'
           : includeInBudget
-            ? 'Included all expense categories in Spending Plan'
-            : 'Cleared all categories from Spending Plan (still active in Reports & Transactions)'
+            ? 'All expense categories added to Spending Plan'
+            : 'All expense categories set to Reports Only'
       );
       if (onDataChanged) await onDataChanged();
     } catch (err) {
@@ -90,24 +91,17 @@ export default function CategoriesManagerPanel({
     e.preventDefault();
     if (!newGroup.name.trim()) return;
     try {
-      const bucket =
-        newGroup.section === 'income'
-          ? 'income'
-          : newGroup.section === 'transfer'
-            ? 'transfer'
-            : newGroup.section === 'ignored'
-              ? 'ignored'
-              : newGroup.budget_bucket;
       await api.createCategoryGroup({
         name: newGroup.name.trim(),
         icon: newGroup.icon || '📁',
         section: newGroup.section,
         budget_mode: newGroup.budget_mode,
-        budget_bucket: bucket,
+        budget_bucket: newGroup.section === 'expense' ? newGroup.budget_bucket : newGroup.section,
         include_in_budget: newGroup.section === 'expense' ? Number(newGroup.include_in_budget) : 0,
       });
       setNewGroup({ ...newGroup, name: '' });
-      notify('Created category group');
+      setCreateSheet(null);
+      notify(`Created group "${newGroup.name.trim()}"`);
       if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
@@ -124,40 +118,46 @@ export default function CategoriesManagerPanel({
         name: newCat.name.trim(),
         icon: newCat.icon || '🏷️',
         budget_bucket: newCat.budget_bucket,
-        include_in_budget:
-          newCat.budget_bucket === 'flex' || newCat.budget_bucket === 'fixed'
-            ? Number(newCat.include_in_budget)
-            : 0,
+        include_in_budget: newCat.budget_bucket === 'flex' || newCat.budget_bucket === 'fixed' ? Number(newCat.include_in_budget) : 0,
       });
       setNewCat({ ...newCat, name: '' });
-      notify('Created category');
+      setCreateSheet(null);
+      notify(`Added category "${newCat.name.trim()}"`);
       if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
     }
   }
 
-  async function toggleGroupInPlan(group) {
+  async function toggleGroupPlanVisibility(group) {
     const nextVal = group.include_in_budget ? 0 : 1;
     try {
       await api.updateCategoryGroup(group.id, { include_in_budget: nextVal });
+      notify(nextVal ? `"${group.name}" added to Spending Plan` : `"${group.name}" set to Reports Only`);
       if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
     }
   }
 
-  async function toggleCatInPlan(cat) {
-    const nextVal = cat.include_in_budget ? 0 : 1;
+  async function toggleCatPlanVisibility(cat, parentGroup) {
+    const currentlyIncluded = Boolean(cat.include_in_budget ?? 1) && Boolean(parentGroup?.include_in_budget ?? 1);
+    const nextVal = currentlyIncluded ? 0 : 1;
     try {
+      if (nextVal === 1 && parentGroup && !parentGroup.include_in_budget) {
+        await api.updateCategoryGroup(parentGroup.id, { include_in_budget: 1 });
+      }
       await api.updateCategory(cat.id, { include_in_budget: nextVal });
+      notify(nextVal ? `"${cat.name}" added to Spending Plan` : `"${cat.name}" set to Reports Only`);
       if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
     }
   }
 
-  async function changeCatBucket(cat, nextBucket) {
+  async function toggleCatBucket(cat) {
+    if (cat.budget_bucket !== 'flex' && cat.budget_bucket !== 'fixed') return;
+    const nextBucket = cat.budget_bucket === 'fixed' ? 'flex' : 'fixed';
     try {
       await api.updateCategory(cat.id, { budget_bucket: nextBucket });
       if (onDataChanged) await onDataChanged();
@@ -166,18 +166,8 @@ export default function CategoriesManagerPanel({
     }
   }
 
-  async function changeGroupMode(group, mode) {
-    if (group.budget_mode === mode) return;
-    try {
-      await api.updateCategoryGroup(group.id, { budget_mode: mode });
-      if (onDataChanged) await onDataChanged();
-    } catch (err) {
-      notify(err.message);
-    }
-  }
-
   async function handleDeleteGroup(group) {
-    if (!window.confirm(`Delete group "${group.name}" and its subcategories? Transactions will become Uncategorized.`)) return;
+    if (!window.confirm(`Delete group "${group.name}" and its categories? Transactions become Uncategorized.`)) return;
     try {
       await api.deleteCategoryGroup(group.id);
       notify(`Deleted group "${group.name}"`);
@@ -188,9 +178,10 @@ export default function CategoriesManagerPanel({
   }
 
   async function handleDeleteCategory(cat) {
-    if (!window.confirm(`Delete category "${cat.name}"? Matching transactions will become Uncategorized.`)) return;
+    if (!window.confirm(`Delete category "${cat.name}"? Transactions become Uncategorized.`)) return;
     try {
       await api.deleteCategory(cat.id);
+      setEditingItem(null);
       notify(`Deleted "${cat.name}"`);
       if (onDataChanged) await onDataChanged();
     } catch (err) {
@@ -217,7 +208,7 @@ export default function CategoriesManagerPanel({
         });
       }
       setEditingItem(null);
-      notify('Saved category changes');
+      notify('Category saved');
       if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
@@ -227,225 +218,107 @@ export default function CategoriesManagerPanel({
   const q = search.trim().toLowerCase();
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* Summary & Bulk Actions Header */}
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Categories &amp; Spending Plan Visibility</h2>
-            <p className="panel-subtitle">
-              Keep all your granular categories for Transactions, Rules, and Reports — while toggling <strong>In Spending Plan</strong> only on the categories you actively want monthly budget bars for.
-            </p>
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="btn btn-subtle btn-sm" onClick={handleSeedDefaults}>
-              ✨ Load Starter Categories
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              disabled={allCats.length === 0 && groups.length === 0}
-              onClick={handleDeleteAll}
-            >
-              🗑️ Delete All Categories ({allCats.length})
-            </button>
-          </div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Clean Search + Quick Actions Bar */}
+      <div className="search-bar-row">
+        <div className="search-pill-wrap">
+          <span className="search-pill-icon">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M20 20l-3.5-3.5" strokeLinecap="round" />
+            </svg>
+          </span>
+          <input
+            className="search-pill-input"
+            placeholder="Search categories…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
         </div>
-
-        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 13 }}>
-              <span>Groups: <strong>{groups.length}</strong></span>
-              <span>Total Categories: <strong>{allCats.length}</strong></span>
-              <span className="amt-positive">In Spending Plan: <strong>{inPlanCount}</strong></span>
-              <span style={{ color: 'var(--ink-secondary)' }}>Reports/Ledger Only: <strong>{excludedPlanCount}</strong></span>
-            </div>
-
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleBulkVisibility(1, false)}>
-                ✓ Include All Expenses in Plan
-              </button>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleBulkVisibility(1, true)}>
-                Only Budgeted (&gt;$0) in Plan
-              </button>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleBulkVisibility(0, false)}>
-                ○ Hide All from Plan
-              </button>
-            </div>
-          </div>
-
-          {/* Search & Filter Bar */}
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
-              className="input"
-              style={{ flex: 1, minWidth: 220 }}
-              placeholder="Search categories or groups…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <div className="segmented">
-              <button type="button" className={filterMode === 'all' ? 'active' : ''} onClick={() => setFilterMode('all')}>
-                All
-              </button>
-              <button type="button" className={filterMode === 'in_plan' ? 'active' : ''} onClick={() => setFilterMode('in_plan')}>
-                In Plan ({inPlanCount})
-              </button>
-              <button type="button" className={filterMode === 'excluded_plan' ? 'active' : ''} onClick={() => setFilterMode('excluded_plan')}>
-                Reports Only ({excludedPlanCount})
-              </button>
-              <button type="button" className={filterMode === 'non_expense' ? 'active' : ''} onClick={() => setFilterMode('non_expense')}>
-                Income &amp; Transfers
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Create Group + Create Category Forms */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="panel-title" style={{ fontSize: 14.5 }}>+ New Category Group</h3>
-          </div>
-          <form onSubmit={handleCreateGroup} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="input"
-                style={{ width: 58, textAlign: 'center' }}
-                value={newGroup.icon}
-                onChange={(e) => setNewGroup({ ...newGroup, icon: e.target.value })}
-                placeholder="📁"
-              />
-              <input
-                className="input"
-                style={{ flex: 1 }}
-                placeholder="Group name (e.g. Fixed Bills, Food & Dining)"
-                value={newGroup.name}
-                onChange={(e) => setNewGroup({ ...newGroup, name: e.target.value })}
-                required
-              />
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
-              <select
-                className="select"
-                style={{ flex: 1, minWidth: 130 }}
-                value={newGroup.section}
-                onChange={(e) => setNewGroup({ ...newGroup, section: e.target.value })}
-              >
-                <option value="expense">Expense Group</option>
-                <option value="income">Income Group</option>
-                <option value="transfer">Transfer Group</option>
-                <option value="ignored">Ignored Group</option>
-              </select>
-              {newGroup.section === 'expense' && (
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(newGroup.include_in_budget)}
-                    onChange={(e) => setNewGroup({ ...newGroup, include_in_budget: e.target.checked ? 1 : 0 })}
-                  />
-                  In Spending Plan
-                </label>
-              )}
-              <button type="submit" className="btn btn-primary btn-sm">Add Group</button>
-            </div>
-          </form>
-        </section>
-
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="panel-title" style={{ fontSize: 14.5 }}>+ New Category</h3>
-          </div>
-          <form onSubmit={handleCreateCategory} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="input"
-                style={{ width: 58, textAlign: 'center' }}
-                value={newCat.icon}
-                onChange={(e) => setNewCat({ ...newCat, icon: e.target.value })}
-                placeholder="🏷️"
-              />
-              <input
-                className="input"
-                style={{ flex: 1 }}
-                placeholder="Category name (e.g. Eyecare, Airfare)"
-                value={newCat.name}
-                onChange={(e) => setNewCat({ ...newCat, name: e.target.value })}
-                required
-              />
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
-              <select
-                className="select"
-                style={{ flex: 1, minWidth: 140 }}
-                value={newCat.group_id || groups[0]?.id || ''}
-                onChange={(e) => setNewCat({ ...newCat, group_id: e.target.value })}
-                disabled={groups.length === 0}
-              >
-                {groups.length === 0 ? (
-                  <option value="">Create a group first</option>
-                ) : (
-                  groups.map((g) => (
-                    <option key={g.id} value={g.id}>{g.name}</option>
-                  ))
-                )}
-              </select>
-              <select
-                className="select"
-                style={{ width: 115 }}
-                value={newCat.budget_bucket}
-                onChange={(e) => setNewCat({ ...newCat, budget_bucket: e.target.value })}
-              >
-                <option value="flex">Flex</option>
-                <option value="fixed">Fixed</option>
-                <option value="income">Income</option>
-                <option value="transfer">Transfer</option>
-                <option value="ignored">Ignored</option>
-              </select>
-              {(newCat.budget_bucket === 'flex' || newCat.budget_bucket === 'fixed') && (
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(newCat.include_in_budget)}
-                    onChange={(e) => setNewCat({ ...newCat, include_in_budget: e.target.checked ? 1 : 0 })}
-                  />
-                  In Plan
-                </label>
-              )}
-              <button type="submit" className="btn btn-primary btn-sm" disabled={groups.length === 0}>
-                Add Category
-              </button>
-            </div>
-          </form>
-        </section>
+        <button type="button" className="btn btn-sm" onClick={() => setCreateSheet('group')}>
+          + Group
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={groups.length === 0}
+          onClick={() => setCreateSheet('category')}
+        >
+          + Category
+        </button>
       </div>
 
-      {/* Empty State */}
+      {/* Filter & Bulk Visibility Rail */}
+      <div className="pill-rail">
+        <button type="button" className={`filter-pill ${filterMode === 'all' ? 'active' : ''}`} onClick={() => setFilterMode('all')}>
+          All ({allCats.length})
+        </button>
+        <button type="button" className={`filter-pill ${filterMode === 'in_plan' ? 'active' : ''}`} onClick={() => setFilterMode('in_plan')}>
+          In Plan ({inPlanCount})
+        </button>
+        <button type="button" className={`filter-pill ${filterMode === 'excluded_plan' ? 'active' : ''}`} onClick={() => setFilterMode('excluded_plan')}>
+          Reports Only ({excludedPlanCount})
+        </button>
+        <button type="button" className={`filter-pill ${filterMode === 'non_expense' ? 'active' : ''}`} onClick={() => setFilterMode('non_expense')}>
+          Income &amp; Transfers
+        </button>
+      </div>
+
+      {/* Compact Utility Row */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleBulkVisibility(1, false)}>
+            All in Plan
+          </button>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleBulkVisibility(1, true)}>
+            Only Budgeted
+          </button>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleBulkVisibility(0, false)}>
+            All Reports Only
+          </button>
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={handleSeedDefaults}>
+            Load Starters
+          </button>
+          {allCats.length > 0 && (
+            <button type="button" className="btn btn-danger btn-sm" onClick={handleDeleteAll}>
+              Delete All
+            </button>
+          )}
+        </div>
+      </div>
+
       {groups.length === 0 && (
-        <section className="panel">
-          <div className="panel-body" style={{ textAlign: 'center', padding: '32px 20px' }}>
-            <div style={{ fontSize: 28, marginBottom: 8 }}>🗂️</div>
-            <div style={{ fontWeight: 700, fontSize: 15.5 }}>Zero Categories — Ready to Pull From Your CSV!</div>
-            <p style={{ fontSize: 13, color: 'var(--ink-muted)', maxWidth: 520, margin: '6px auto 16px' }}>
-              Go to <strong>Check-In &amp; CSV</strong> and drop your Monarch Money or Quicken Simplifi CSV to automatically build your exact categories, or click <strong>✨ Load Starter Categories</strong> above.
-            </p>
+        <section className="panel" style={{ padding: 30, textAlign: 'center' }}>
+          <div style={{ fontSize: 30, marginBottom: 8 }}>🗂️</div>
+          <h3 style={{ fontSize: 16, fontWeight: 750 }}>No categories yet</h3>
+          <p style={{ fontSize: 13, color: 'var(--ink-secondary)', maxWidth: 420, margin: '6px auto 16px' }}>
+            Import a Monarch or Simplifi CSV to pull in your categories automatically, or start with our presets.
+          </p>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={handleSeedDefaults}>
+              Load Starter Categories
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => setCreateSheet('group')}>
+              + New Group
+            </button>
           </div>
         </section>
       )}
 
-      {/* Category Groups & Subcategories List */}
-      {groups.map((grp) => {
-        const grpVis = getGroupVisual(grp.name, grp.icon);
-        const grpInPlan = Boolean(grp.include_in_budget ?? 1);
+      {/* Clean Group Cards */}
+      {groups.map((grp, gIdx) => {
+        const grpVis = getGroupVisual(grp.name, gIdx);
+        const isExpenseGroup = grp.section === 'expense';
         const filteredSubs = (grp.subcategories || []).filter((sc) => {
-          if (q && !sc.name.toLowerCase().includes(q) && !grp.name.toLowerCase().includes(q)) {
-            return false;
-          }
-          const isExpense = sc.budget_bucket === 'flex' || sc.budget_bucket === 'fixed';
-          const effectiveInPlan = isExpense && grpInPlan && Boolean(sc.include_in_budget ?? 1);
+          const matchesText = !q || sc.name.toLowerCase().includes(q) || grp.name.toLowerCase().includes(q);
+          if (!matchesText) return false;
+          const isExp = sc.budget_bucket === 'flex' || sc.budget_bucket === 'fixed';
+          const effectiveInPlan = isExp && Boolean(sc.include_in_budget ?? 1) && Boolean(grp.include_in_budget ?? 1);
           if (filterMode === 'in_plan') return effectiveInPlan;
-          if (filterMode === 'excluded_plan') return isExpense && !effectiveInPlan;
-          if (filterMode === 'non_expense') return !isExpense || grp.section !== 'expense';
+          if (filterMode === 'excluded_plan') return isExp && !effectiveInPlan;
+          if (filterMode === 'non_expense') return !isExp;
           return true;
         });
 
@@ -455,50 +328,29 @@ export default function CategoriesManagerPanel({
 
         return (
           <section key={grp.id} className="panel">
-            <div className="panel-header" style={{ background: 'var(--bg-subtle)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <span className="cat-squircle" style={{ background: grpVis.bg, color: grpVis.color }}>
-                  {grpVis.icon}
+            <div className="panel-header" style={{ padding: '14px 18px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0 }}>
+                <span className="squircle-sm" style={{ background: grpVis.tint }}>
+                  {grp.icon || grpVis.icon}
                 </span>
-                <div>
-                  <div style={{ fontWeight: 800, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
-                    {grp.name}
-                    <span className="badge badge-neutral" style={{ textTransform: 'uppercase' }}>{grp.section}</span>
-                  </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 750, fontSize: 14.5 }}>{grp.name}</div>
                   <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
                     {(grp.subcategories || []).length} categor{(grp.subcategories || []).length === 1 ? 'y' : 'ies'}
                   </div>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                {grp.section === 'expense' && (
-                  <>
-                    <div className="segmented">
-                      <button
-                        type="button"
-                        className={grp.budget_mode === 'group' ? 'active' : ''}
-                        onClick={() => changeGroupMode(grp, 'group')}
-                      >
-                        Group Cap
-                      </button>
-                      <button
-                        type="button"
-                        className={grp.budget_mode === 'subcategory' ? 'active' : ''}
-                        onClick={() => changeGroupMode(grp, 'subcategory')}
-                      >
-                        Subcat Caps
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${grpInPlan ? 'btn-primary' : 'btn-subtle'}`}
-                      onClick={() => toggleGroupInPlan(grp)}
-                      title="Toggle entire group in Spending Plan"
-                    >
-                      {grpInPlan ? '✓ Group in Plan' : '○ Group Hidden from Plan'}
-                    </button>
-                  </>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {isExpenseGroup && (
+                  <button
+                    type="button"
+                    className={`filter-pill ${grp.include_in_budget ? 'accent active' : ''}`}
+                    style={{ padding: '4.5px 11px', fontSize: 12 }}
+                    onClick={() => toggleGroupPlanVisibility(grp)}
+                  >
+                    {grp.include_in_budget ? 'In Plan' : 'Reports Only'}
+                  </button>
                 )}
                 <button
                   type="button"
@@ -515,200 +367,319 @@ export default function CategoriesManagerPanel({
                 >
                   Edit
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  style={{ color: 'var(--status-danger)' }}
-                  onClick={() => handleDeleteGroup(grp)}
-                >
-                  ✕
-                </button>
               </div>
             </div>
 
-            <div className="table-wrap">
-              <table className="ledger-table">
-                <thead>
-                  <tr>
-                    <th>Category</th>
-                    <th>Type / Bucket</th>
-                    <th>Spending Plan</th>
-                    <th className="right">Transactions</th>
-                    <th className="right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredSubs.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} style={{ textAlign: 'center', padding: 16, color: 'var(--ink-muted)' }}>
-                        No subcategories in this group yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredSubs.map((sc) => {
-                      const isExpense = sc.budget_bucket === 'flex' || sc.budget_bucket === 'fixed';
-                      const effectiveInPlan = isExpense && grpInPlan && Boolean(sc.include_in_budget ?? 1);
-                      return (
-                        <tr key={sc.id}>
-                          <td>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
-                              <span style={{ fontSize: 16 }}>{getCategoryIcon(sc.name, sc.icon)}</span>
-                              <span>{sc.name}</span>
-                            </div>
-                          </td>
-                          <td style={{ width: 150 }}>
-                            <select
-                              className="select"
-                              style={{ padding: '4px 8px', fontSize: 12.5 }}
-                              value={sc.budget_bucket}
-                              onChange={(e) => changeCatBucket(sc, e.target.value)}
+            <div>
+              {filteredSubs.length === 0 ? (
+                <div style={{ padding: '14px 18px', fontSize: 12.5, color: 'var(--ink-muted)' }}>
+                  No categories in this group yet.
+                </div>
+              ) : (
+                filteredSubs.map((sc) => {
+                  const isExp = sc.budget_bucket === 'flex' || sc.budget_bucket === 'fixed';
+                  const inPlan = isExp && Boolean(sc.include_in_budget ?? 1) && Boolean(grp.include_in_budget ?? 1);
+                  const scIcon = getCategoryIcon(sc.name, grp.name, sc.icon);
+                  return (
+                    <div
+                      key={sc.id}
+                      className="tx-feed-row"
+                      style={{ padding: '11px 18px', cursor: 'default' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                        <span style={{ fontSize: 16, flexShrink: 0 }}>{scIcon}</span>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {sc.name}
+                          </div>
+                          {isExp ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleCatBucket(sc)}
+                              style={{
+                                border: 'none',
+                                background: 'none',
+                                padding: 0,
+                                fontSize: 11.5,
+                                color: 'var(--ink-muted)',
+                                cursor: 'pointer',
+                                fontWeight: 600,
+                              }}
+                              title="Tap to switch Flex / Fixed"
                             >
-                              <option value="flex">Flex Expense</option>
-                              <option value="fixed">Fixed Expense</option>
-                              <option value="income">Income</option>
-                              <option value="transfer">Transfer</option>
-                              <option value="ignored">Ignored</option>
-                            </select>
-                          </td>
-                          <td style={{ width: 190 }}>
-                            {isExpense ? (
-                              <button
-                                type="button"
-                                className={`btn btn-sm ${effectiveInPlan ? 'btn-primary' : 'btn-subtle'}`}
-                                onClick={() => toggleCatInPlan(sc)}
-                              >
-                                {effectiveInPlan ? '✓ In Spending Plan' : '○ Reports Only'}
-                              </button>
-                            ) : (
-                              <span className="badge badge-neutral">{sc.budget_bucket}</span>
-                            )}
-                          </td>
-                          <td className="right num" style={{ color: 'var(--ink-secondary)', width: 110 }}>
-                            {sc.tx_count || 0}
-                          </td>
-                          <td className="right" style={{ width: 140 }}>
-                            <div style={{ display: 'inline-flex', gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn btn-subtle btn-sm"
-                                onClick={() =>
-                                  setEditingItem({
-                                    kind: 'category',
-                                    id: sc.id,
-                                    name: sc.name,
-                                    icon: sc.icon || getCategoryIcon(sc.name, sc.icon),
-                                    group_id: sc.group_id,
-                                    budget_bucket: sc.budget_bucket,
-                                  })
-                                }
-                              >
-                                Edit / Move
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-subtle btn-sm"
-                                style={{ color: 'var(--status-danger)' }}
-                                onClick={() => handleDeleteCategory(sc)}
-                              >
-                                ✕
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+                              {sc.budget_bucket === 'fixed' ? 'Fixed ↻' : 'Flex ↻'}
+                            </button>
+                          ) : (
+                            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{sc.budget_bucket}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        {isExp && (
+                          <button
+                            type="button"
+                            className={`filter-pill ${inPlan ? 'accent' : ''}`}
+                            style={{ padding: '4px 10px', fontSize: 11.5 }}
+                            onClick={() => toggleCatPlanVisibility(sc, grp)}
+                          >
+                            {inPlan ? '✓ In Plan' : 'Reports Only'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          style={{ padding: '4px 9px' }}
+                          onClick={() =>
+                            setEditingItem({
+                              kind: 'cat',
+                              id: sc.id,
+                              name: sc.name,
+                              icon: scIcon,
+                              group_id: grp.id,
+                              budget_bucket: sc.budget_bucket,
+                            })
+                          }
+                        >
+                          ✎
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </section>
         );
       })}
 
-      {/* Edit Modal */}
-      {editingItem && (
-        <div className="modal-backdrop" onClick={() => setEditingItem(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="panel-header">
-              <h2 className="panel-title">
-                Edit {editingItem.kind === 'group' ? 'Category Group' : 'Category'}
-              </h2>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setEditingItem(null)}>✕</button>
-            </div>
-            <form onSubmit={handleSaveEdit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', gap: 10 }}>
-                <div className="field" style={{ width: 80 }}>
-                  <label>Icon</label>
-                  <input
-                    className="input"
-                    style={{ textAlign: 'center', fontSize: 18 }}
-                    value={editingItem.icon || ''}
-                    onChange={(e) => setEditingItem({ ...editingItem, icon: e.target.value })}
-                  />
-                </div>
-                <div className="field" style={{ flex: 1 }}>
-                  <label>Name</label>
-                  <input
-                    className="input"
-                    value={editingItem.name}
-                    onChange={(e) => setEditingItem({ ...editingItem, name: e.target.value })}
-                    required
-                  />
-                </div>
+      {/* Create Group Sheet */}
+      {createSheet === 'group' && (
+        <SheetModal title="New Category Group" maxWidth={460} onClose={() => setCreateSheet(null)}>
+          <form onSubmit={handleCreateGroup} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <div className="field" style={{ width: 76 }}>
+                <label>Icon</label>
+                <input
+                  className="input"
+                  style={{ textAlign: 'center', fontSize: 18 }}
+                  value={newGroup.icon}
+                  onChange={(e) => setNewGroup({ ...newGroup, icon: e.target.value })}
+                />
               </div>
-
-              {editingItem.kind === 'group' ? (
+              <div className="field" style={{ flex: 1 }}>
+                <label>Group Name</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Housing, Food & Dining"
+                  value={newGroup.name}
+                  onChange={(e) => setNewGroup({ ...newGroup, name: e.target.value })}
+                  required
+                  autoFocus
+                />
+              </div>
+            </div>
+            <div className="form-grid">
+              <div className="field">
+                <label>Section</label>
+                <select
+                  className="select"
+                  value={newGroup.section}
+                  onChange={(e) => setNewGroup({ ...newGroup, section: e.target.value })}
+                >
+                  <option value="expense">Expense</option>
+                  <option value="income">Income</option>
+                  <option value="transfer">Transfer</option>
+                  <option value="ignored">Ignored</option>
+                </select>
+              </div>
+              {newGroup.section === 'expense' && (
                 <div className="field">
-                  <label>Group Section</label>
+                  <label>Spending Plan</label>
                   <select
                     className="select"
-                    value={editingItem.section}
-                    onChange={(e) => setEditingItem({ ...editingItem, section: e.target.value })}
+                    value={newGroup.include_in_budget}
+                    onChange={(e) => setNewGroup({ ...newGroup, include_in_budget: Number(e.target.value) })}
                   >
-                    <option value="expense">Expense</option>
+                    <option value={1}>Show in Spending Plan</option>
+                    <option value={0}>Reports Only</option>
+                  </select>
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 4 }}>
+              <button type="button" className="btn btn-subtle" onClick={() => setCreateSheet(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Create Group</button>
+            </div>
+          </form>
+        </SheetModal>
+      )}
+
+      {/* Create Category Sheet */}
+      {createSheet === 'category' && (
+        <SheetModal title="New Category" maxWidth={460} onClose={() => setCreateSheet(null)}>
+          <form onSubmit={handleCreateCategory} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <div className="field" style={{ width: 76 }}>
+                <label>Icon</label>
+                <input
+                  className="input"
+                  style={{ textAlign: 'center', fontSize: 18 }}
+                  value={newCat.icon}
+                  onChange={(e) => setNewCat({ ...newCat, icon: e.target.value })}
+                />
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label>Category Name</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Groceries, Pet Care"
+                  value={newCat.name}
+                  onChange={(e) => setNewCat({ ...newCat, name: e.target.value })}
+                  required
+                  autoFocus
+                />
+              </div>
+            </div>
+            <div className="form-grid">
+              <div className="field">
+                <label>Group</label>
+                <select
+                  className="select"
+                  value={newCat.group_id || groups[0]?.id || ''}
+                  onChange={(e) => setNewCat({ ...newCat, group_id: e.target.value })}
+                >
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>{g.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Type</label>
+                <select
+                  className="select"
+                  value={newCat.budget_bucket}
+                  onChange={(e) => setNewCat({ ...newCat, budget_bucket: e.target.value })}
+                >
+                  <option value="flex">Flex Expense</option>
+                  <option value="fixed">Fixed Expense</option>
+                  <option value="income">Income</option>
+                  <option value="transfer">Transfer</option>
+                  <option value="ignored">Ignored</option>
+                </select>
+              </div>
+            </div>
+            {(newCat.budget_bucket === 'flex' || newCat.budget_bucket === 'fixed') && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13.5, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(newCat.include_in_budget)}
+                  onChange={(e) => setNewCat({ ...newCat, include_in_budget: e.target.checked ? 1 : 0 })}
+                />
+                Include in Spending Plan
+              </label>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 4 }}>
+              <button type="button" className="btn btn-subtle" onClick={() => setCreateSheet(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Add Category</button>
+            </div>
+          </form>
+        </SheetModal>
+      )}
+
+      {/* Edit Sheet */}
+      {editingItem && (
+        <SheetModal
+          title={editingItem.kind === 'group' ? 'Edit Group' : 'Edit Category'}
+          maxWidth={460}
+          onClose={() => setEditingItem(null)}
+        >
+          <form onSubmit={handleSaveEdit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <div className="field" style={{ width: 76 }}>
+                <label>Icon</label>
+                <input
+                  className="input"
+                  style={{ textAlign: 'center', fontSize: 18 }}
+                  value={editingItem.icon || ''}
+                  onChange={(e) => setEditingItem({ ...editingItem, icon: e.target.value })}
+                />
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label>Name</label>
+                <input
+                  className="input"
+                  value={editingItem.name}
+                  onChange={(e) => setEditingItem({ ...editingItem, name: e.target.value })}
+                  required
+                />
+              </div>
+            </div>
+
+            {editingItem.kind === 'group' ? (
+              <div className="field">
+                <label>Section</label>
+                <select
+                  className="select"
+                  value={editingItem.section}
+                  onChange={(e) => setEditingItem({ ...editingItem, section: e.target.value })}
+                >
+                  <option value="expense">Expense</option>
+                  <option value="income">Income</option>
+                  <option value="transfer">Transfer</option>
+                  <option value="ignored">Ignored</option>
+                </select>
+              </div>
+            ) : (
+              <div className="form-grid">
+                <div className="field">
+                  <label>Parent Group</label>
+                  <select
+                    className="select"
+                    value={editingItem.group_id}
+                    onChange={(e) => setEditingItem({ ...editingItem, group_id: Number(e.target.value) })}
+                  >
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>{g.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Type</label>
+                  <select
+                    className="select"
+                    value={editingItem.budget_bucket}
+                    onChange={(e) => setEditingItem({ ...editingItem, budget_bucket: e.target.value })}
+                  >
+                    <option value="flex">Flex Expense</option>
+                    <option value="fixed">Fixed Expense</option>
                     <option value="income">Income</option>
                     <option value="transfer">Transfer</option>
                     <option value="ignored">Ignored</option>
                   </select>
                 </div>
-              ) : (
-                <div className="form-grid">
-                  <div className="field">
-                    <label>Parent Group</label>
-                    <select
-                      className="select"
-                      value={editingItem.group_id}
-                      onChange={(e) => setEditingItem({ ...editingItem, group_id: Number(e.target.value) })}
-                    >
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>{g.name}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>Bucket</label>
-                    <select
-                      className="select"
-                      value={editingItem.budget_bucket}
-                      onChange={(e) => setEditingItem({ ...editingItem, budget_bucket: e.target.value })}
-                    >
-                      <option value="flex">Flex Expense</option>
-                      <option value="fixed">Fixed Expense</option>
-                      <option value="income">Income</option>
-                      <option value="transfer">Transfer</option>
-                      <option value="ignored">Ignored</option>
-                    </select>
-                  </div>
-                </div>
-              )}
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-                <button type="button" className="btn btn-subtle" onClick={() => setEditingItem(null)}>Cancel</button>
-                <button type="submit" className="btn btn-primary">Save Changes</button>
               </div>
-            </form>
-          </div>
-        </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() =>
+                  editingItem.kind === 'group'
+                    ? handleDeleteGroup({ id: editingItem.id, name: editingItem.name })
+                    : handleDeleteCategory({ id: editingItem.id, name: editingItem.name })
+                }
+              >
+                Delete
+              </button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-subtle" onClick={() => setEditingItem(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary">Save</button>
+              </div>
+            </div>
+          </form>
+        </SheetModal>
       )}
     </div>
   );

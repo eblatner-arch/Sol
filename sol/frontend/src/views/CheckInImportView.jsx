@@ -23,6 +23,8 @@ export default function CheckInImportView({
   onDataChanged,
   notify,
 }) {
+  const [sectionTab, setSectionTab] = useState('transactions'); // 'transactions' | 'balances' | 'export'
+  const [showQuickAdd, setShowQuickAdd] = useState(accounts.length === 0);
   const [snapDate, setSnapDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [showAllAccounts, setShowAllAccounts] = useState(false);
   const [draftBalances, setDraftBalances] = useState({});
@@ -232,31 +234,54 @@ export default function CheckInImportView({
   const resolvedMapping = previewResult?.summary?.resolved_mapping || {};
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      {/* Quick Account Creation Card (always helpful when setting up accounts before importing Monarch/Simplifi CSVs!) */}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div className="pill-rail">
+          <button type="button" className={`filter-pill ${sectionTab === 'transactions' ? 'active' : ''}`} onClick={() => setSectionTab('transactions')}>
+            Transactions CSV
+          </button>
+          <button type="button" className={`filter-pill ${sectionTab === 'balances' ? 'active' : ''}`} onClick={() => setSectionTab('balances')}>
+            Balances &amp; Check-In
+          </button>
+          <button type="button" className={`filter-pill ${sectionTab === 'export' ? 'active' : ''}`} onClick={() => setSectionTab('export')}>
+            Export Bundles
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className={`btn btn-sm ${showQuickAdd ? 'btn-subtle' : ''}`}
+          onClick={() => setShowQuickAdd((v) => !v)}
+        >
+          {showQuickAdd ? 'Close' : '+ New Account'}
+        </button>
+      </div>
+
+      {/* Collapsible Quick Account Creation Card */}
+      {showQuickAdd && (
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Quick Add Account</h2>
+            <h2 className="panel-title">Add Account</h2>
             <p className="panel-subtitle">
-              Create the accounts you want to track in Sol (matching your Monarch / Simplifi account names like <span className="mono">BOA Checking</span>). Both CSV importers automatically skip rows for any accounts you haven&rsquo;t created.
+              Match your Monarch / Simplifi account name (e.g. <span className="mono">BOA Checking</span>). Unknown accounts in CSVs are automatically skipped.
             </p>
           </div>
         </div>
         <form onSubmit={handleQuickCreateAccount} className="panel-body">
           <div className="form-grid">
             <div className="field">
-              <label>Account Name (match CSV &ldquo;Account&rdquo;)</label>
+              <label>Account Name</label>
               <input
                 className="input"
-                placeholder="e.g. BOA Checking, Joint Savings, Eric 401k"
+                placeholder="e.g. BOA Checking, Joint Savings"
                 value={quickAcct.name}
                 onChange={(e) => setQuickAcct({ ...quickAcct, name: e.target.value })}
                 required
               />
             </div>
             <div className="field">
-              <label>Account Type</label>
+              <label>Type</label>
               <select
                 className="select"
                 value={quickAcct.account_type}
@@ -264,10 +289,10 @@ export default function CheckInImportView({
               >
                 <option value="checking">Checking</option>
                 <option value="savings">Savings</option>
-                <option value="credit">Credit Card (Liability)</option>
-                <option value="investment">Investment / Retirement</option>
-                <option value="loan">Loan / Mortgage (Liability)</option>
-                <option value="asset">Property / Other Asset</option>
+                <option value="credit">Credit Card</option>
+                <option value="investment">Investment</option>
+                <option value="loan">Loan / Mortgage</option>
+                <option value="asset">Property / Asset</option>
               </select>
             </div>
             <div className="field">
@@ -284,20 +309,22 @@ export default function CheckInImportView({
           </div>
           <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-              Existing accounts ({accounts.length}): {accounts.length > 0 ? accounts.map((a) => a.name).join(' · ') : 'None yet'}
+              Accounts ({accounts.length}): {accounts.length > 0 ? accounts.map((a) => a.name).join(' · ') : 'None yet'}
             </div>
-            <button type="submit" className="btn btn-primary btn-sm">+ Create Account</button>
+            <button type="submit" className="btn btn-primary btn-sm">Create Account</button>
           </div>
         </form>
       </section>
+      )}
 
       {/* 1. Drag-and-Drop Transaction CSV Importer */}
+      {sectionTab === 'transactions' && (
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Transaction CSV Importer (Monarch, Simplifi &amp; Banks)</h2>
+            <h2 className="panel-title">Transaction CSV Importer</h2>
             <p className="panel-subtitle">
-              Auto-maps Monarch (<span className="mono">Date, Merchant, Category, Account, Original Statement, Notes, Amount, Tags, Reviewed, Pending, Id</span>), Simplifi, and bank CSVs. Rows for accounts not in Sol are cleanly skipped.
+              Auto-maps Monarch, Simplifi, and bank CSVs · matches existing Plaid rows &amp; skips unknown accounts
             </p>
           </div>
           <button
@@ -305,7 +332,7 @@ export default function CheckInImportView({
             className="btn btn-subtle btn-sm"
             onClick={() => setShowColMapper((v) => !v)}
           >
-            {showColMapper ? 'Hide Column Mapper' : '⚙️ Column Mapper'}
+            {showColMapper ? 'Hide Mapper' : 'Column Mapper'}
           </button>
         </div>
 
@@ -697,8 +724,11 @@ export default function CheckInImportView({
           )}
         </div>
       </section>
+      )}
 
       {/* 2. Historical Balance History CSV Importer (Monarch Date,Balance,Account Ready!) */}
+      {sectionTab === 'balances' && (
+      <>
       <section className="panel">
         <div className="panel-header">
           <div>
@@ -854,29 +884,33 @@ export default function CheckInImportView({
           )}
         </form>
       </section>
+      </>
+      )}
 
       {/* 4. Zero-Lock-In Export Bundles (1 Combined CSV + Every Account Individual CSV!) */}
+      {sectionTab === 'export' && (
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Zero Lock-In CSV Export Bundles (.zip)</h2>
+            <h2 className="panel-title">Export Bundles (.zip)</h2>
             <p className="panel-subtitle">
-              Each bundle downloads <strong>everything in 1 combined CSV</strong> AND <strong>every account as an individual CSV</strong> so migrating to Monarch Money or Quicken Simplifi takes seconds.
+              1 combined CSV plus 1 individual CSV per account for Monarch Money or Quicken Simplifi
             </p>
           </div>
         </div>
         <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <a href="./api/export/monarch.zip" download className="btn btn-primary" style={{ textDecoration: 'none' }}>
-            ⬇ Monarch Money Bundle (.zip)
+            Monarch Money (.zip)
           </a>
           <a href="./api/export/simplifi.zip" download className="btn" style={{ textDecoration: 'none' }}>
-            ⬇ Quicken Simplifi Bundle (.zip)
+            Quicken Simplifi (.zip)
           </a>
           <a href="./api/export/sol.zip" download className="btn btn-subtle" style={{ textDecoration: 'none' }}>
-            ⬇ Sol Full CSV Bundle (.zip)
+            Sol Full Backup (.zip)
           </a>
         </div>
       </section>
+      )}
     </div>
   );
 }

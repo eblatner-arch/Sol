@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
 import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
+import SheetModal from '../components/SheetModal';
 import { openPlaidLinkModal } from '../plaidLink';
 
 export default function SettingsView({
@@ -17,8 +18,10 @@ export default function SettingsView({
   const [merchants, setMerchants] = useState([]);
   const [syncing, setSyncing] = useState(false);
 
-  // Plaid Credentials Form (UI-editable, stored Fernet-encrypted in SQLite!)
+  // Collapsible Forms (Progressive Disclosure)
   const [showPlaidKeys, setShowPlaidKeys] = useState(false);
+  const [showAddAcct, setShowAddAcct] = useState(false);
+  const [showRuleForm, setShowRuleForm] = useState(false);
   const [plaidForm, setPlaidForm] = useState({
     plaid_client_id: '',
     plaid_secret: '',
@@ -279,6 +282,7 @@ export default function SettingsView({
         notify(`Rule added · Updated ${res.applied?.updated || 0} transaction(s)`);
       }
       setEditingRuleId(null);
+      setShowRuleForm(false);
       setRuleForm({
         priority: 50,
         match_merchant_regex: '',
@@ -304,6 +308,7 @@ export default function SettingsView({
 
   function startEditRule(r) {
     setEditingRuleId(r.id);
+    setShowRuleForm(true);
     setRuleForm({
       priority: r.priority ?? 50,
       match_merchant_regex: r.match_merchant_regex || '',
@@ -359,21 +364,21 @@ export default function SettingsView({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       {/* Settings Sub-Navigation */}
-      <div className="segmented" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
-        <button type="button" className={subTab === 'categories' ? 'active' : ''} onClick={() => setSubTab('categories')}>
-          🗂️ Categories ({(categoriesTree?.categories || []).length})
+      <div className="pill-rail">
+        <button type="button" className={`filter-pill ${subTab === 'categories' ? 'active' : ''}`} onClick={() => setSubTab('categories')}>
+          Categories ({(categoriesTree?.categories || []).length})
         </button>
-        <button type="button" className={subTab === 'plaid' ? 'active' : ''} onClick={() => setSubTab('plaid')}>
-          🏦 Plaid &amp; Accounts ({accounts.length})
+        <button type="button" className={`filter-pill ${subTab === 'plaid' ? 'active' : ''}`} onClick={() => setSubTab('plaid')}>
+          Accounts &amp; Sync ({accounts.length})
         </button>
-        <button type="button" className={subTab === 'rules' ? 'active' : ''} onClick={() => setSubTab('rules')}>
-          ⚡ Rules ({rules.length})
+        <button type="button" className={`filter-pill ${subTab === 'rules' ? 'active' : ''}`} onClick={() => setSubTab('rules')}>
+          Rules ({rules.length})
         </button>
-        <button type="button" className={subTab === 'merchants' ? 'active' : ''} onClick={() => setSubTab('merchants')}>
-          🏷️ Merchants ({merchants.length})
+        <button type="button" className={`filter-pill ${subTab === 'merchants' ? 'active' : ''}`} onClick={() => setSubTab('merchants')}>
+          Merchants ({merchants.length})
         </button>
-        <button type="button" className={subTab === 'backups' ? 'active' : ''} onClick={() => setSubTab('backups')}>
-          💾 Exports &amp; Backups
+        <button type="button" className={`filter-pill ${subTab === 'backups' ? 'active' : ''}`} onClick={() => setSubTab('backups')}>
+          Exports &amp; Backups
         </button>
       </div>
 
@@ -583,112 +588,121 @@ export default function SettingsView({
             </div>
           </section>
 
-          {/* Accounts Table & Cadence Config */}
+          {/* Accounts & Sync Settings */}
           <section className="panel">
             <div className="panel-header">
               <div>
-                <h2 className="panel-title">Household Accounts &amp; Sync Cadence</h2>
+                <h2 className="panel-title">Accounts</h2>
                 <p className="panel-subtitle">
-                  Configure <span className="mono">transactions</span> vs <span className="mono">balance_only</span> and <span className="mono">daily</span> / <span className="mono">monthly</span> (with catch-up) / <span className="mono">manual</span>.
+                  Control tracking mode, sync schedule, and Plaid cutoff date per account
                 </p>
               </div>
+              <button
+                type="button"
+                className={`btn btn-sm ${showAddAcct ? 'btn-subtle' : 'btn-primary'}`}
+                onClick={() => setShowAddAcct((v) => !v)}
+              >
+                {showAddAcct ? 'Close' : '+ Add Account'}
+              </button>
             </div>
 
-            <form onSubmit={handleCreateAccount} style={{ padding: 18, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)' }}>
-              <div className="form-grid">
-                <div className="field">
-                  <label>Account Name</label>
-                  <input
-                    className="input"
-                    placeholder="e.g. Vanguard 401k, Joint Checking"
-                    value={newAcct.name}
-                    onChange={(e) => setNewAcct({ ...newAcct, name: e.target.value })}
-                    required
-                  />
+            {showAddAcct && (
+              <form
+                onSubmit={async (e) => {
+                  await handleCreateAccount(e);
+                  setShowAddAcct(false);
+                }}
+                style={{ padding: 18, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)' }}
+              >
+                <div className="form-grid">
+                  <div className="field">
+                    <label>Account Name</label>
+                    <input
+                      className="input"
+                      placeholder="e.g. BOA Checking, Vanguard 401k"
+                      value={newAcct.name}
+                      onChange={(e) => setNewAcct({ ...newAcct, name: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Institution</label>
+                    <input
+                      className="input"
+                      placeholder="e.g. Bank of America"
+                      value={newAcct.institution_name}
+                      onChange={(e) => setNewAcct({ ...newAcct, institution_name: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Last 4</label>
+                    <input
+                      className="input mono"
+                      maxLength={4}
+                      placeholder="4821"
+                      value={newAcct.mask}
+                      onChange={(e) => setNewAcct({ ...newAcct, mask: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Type</label>
+                    <select
+                      className="select"
+                      value={newAcct.account_type}
+                      onChange={(e) => setNewAcct({ ...newAcct, account_type: e.target.value })}
+                    >
+                      <option value="checking">Checking</option>
+                      <option value="savings">Savings</option>
+                      <option value="credit">Credit Card</option>
+                      <option value="investment">Investment</option>
+                      <option value="loan">Loan / Mortgage</option>
+                      <option value="asset">Asset / Home</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>Tracking</label>
+                    <select
+                      className="select"
+                      value={newAcct.tracking_mode}
+                      onChange={(e) => setNewAcct({ ...newAcct, tracking_mode: e.target.value })}
+                    >
+                      <option value="transactions">Transactions + Balance</option>
+                      <option value="balance_only">Balance Only</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>Balance ($)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="input num"
+                      placeholder="-850 or 5000"
+                      value={newAcct.initial_balance}
+                      onChange={(e) => setNewAcct({ ...newAcct, initial_balance: e.target.value })}
+                    />
+                  </div>
                 </div>
-                <div className="field">
-                  <label>Institution Label</label>
-                  <input
-                    className="input"
-                    placeholder="e.g. Vanguard"
-                    value={newAcct.institution_name}
-                    onChange={(e) => setNewAcct({ ...newAcct, institution_name: e.target.value })}
-                  />
+                <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowAddAcct(false)}>Cancel</button>
+                  <button type="submit" className="btn btn-primary btn-sm">Add Account</button>
                 </div>
-                <div className="field">
-                  <label>Last 4 Digits</label>
-                  <input
-                    className="input mono"
-                    maxLength={4}
-                    placeholder="4821"
-                    value={newAcct.mask}
-                    onChange={(e) => setNewAcct({ ...newAcct, mask: e.target.value })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Type</label>
-                  <select
-                    className="select"
-                    value={newAcct.account_type}
-                    onChange={(e) => setNewAcct({ ...newAcct, account_type: e.target.value })}
-                  >
-                    <option value="checking">Checking</option>
-                    <option value="savings">Savings</option>
-                    <option value="credit">Credit Card</option>
-                    <option value="investment">Investment</option>
-                    <option value="loan">Loan / Mortgage</option>
-                    <option value="asset">Asset / Home</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>Tracking Mode</label>
-                  <select
-                    className="select"
-                    value={newAcct.tracking_mode}
-                    onChange={(e) => setNewAcct({ ...newAcct, tracking_mode: e.target.value })}
-                  >
-                    <option value="transactions">Transactions + Balance</option>
-                    <option value="balance_only">Balance Only (Net Worth)</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>Initial Balance ($)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    className="input num"
-                    placeholder="-850 for card, 5000 for cash"
-                    value={newAcct.initial_balance}
-                    onChange={(e) => setNewAcct({ ...newAcct, initial_balance: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-                <button type="submit" className="btn btn-primary btn-sm">+ Add Manual Account</button>
-              </div>
-            </form>
+              </form>
+            )}
 
-            <div className="table-wrap">
-              <table className="ledger-table">
-                <thead>
-                  <tr>
-                    <th>Account</th>
-                    <th>Tracking Mode</th>
-                    <th>Sync Cadence</th>
-                    <th>Ignore Plaid Before</th>
-                    <th>Sync Day</th>
-                    <th className="right">Balance</th>
-                    <th className="right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {accounts.map((a) => (
-                    <tr key={a.id} style={{ opacity: a.is_hidden ? 0.55 : 1 }}>
-                      <td>
+            <div className="account-card-list">
+              {accounts.length === 0 ? (
+                <div className="panel-body" style={{ textAlign: 'center', color: 'var(--ink-muted)', padding: 28 }}>
+                  No accounts yet. Link a bank above or add a manual account.
+                </div>
+              ) : (
+                accounts.map((a) => (
+                  <div key={a.id} className="account-card-row" style={{ opacity: a.is_hidden ? 0.55 : 1 }}>
+                    <div className="account-card-top">
+                      <div style={{ flex: 1, minWidth: 0 }}>
                         <input
                           key={`an-${a.id}-${a.name}`}
                           className="inline-input"
-                          style={{ fontWeight: 700 }}
+                          style={{ fontWeight: 750, fontSize: 15, paddingLeft: 4 }}
                           defaultValue={a.name}
                           onBlur={(e) => {
                             if (e.target.value.trim() && e.target.value !== a.name) {
@@ -696,104 +710,111 @@ export default function SettingsView({
                             }
                           }}
                         />
-                        <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', paddingLeft: 7, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                          <span>{a.account_type} · {a.institution_name || 'Manual'} {a.mask ? `··${a.mask}` : ''}</span>
+                        <div style={{ fontSize: 12, color: 'var(--ink-muted)', paddingLeft: 4, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span>{a.account_type} · {a.institution_name || 'Manual'}{a.mask ? ` ··${a.mask}` : ''}</span>
                           {a.dismissed_tx_count > 0 && (
                             <button
                               type="button"
                               className="btn btn-subtle btn-sm"
-                              style={{ padding: '1px 6px', fontSize: 10.5 }}
-                              title="Deleted Plaid transactions remembered so sync won't recreate them. Click to clear."
+                              style={{ padding: '1px 7px', fontSize: 11 }}
+                              title="Deleted Plaid transactions remembered so sync won't recreate them. Tap to clear."
                               onClick={() => handleClearTombstones(a)}
                             >
-                              🛡️ {a.dismissed_tx_count} blocked · Reset
+                              {a.dismissed_tx_count} blocked · Reset
                             </button>
                           )}
                         </div>
-                      </td>
-                      <td>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                        <span className="num" style={{ fontWeight: 800, fontSize: 15 }}>
+                          {a.current_balance !== null && a.current_balance !== undefined ? formatMoney(a.current_balance) : '—'}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          onClick={() => patchAccount(a.id, { is_hidden: a.is_hidden ? 0 : 1 })}
+                        >
+                          {a.is_hidden ? 'Unhide' : 'Hide'}
+                        </button>
+                        <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleDeleteAccount(a)} aria-label="Remove account">
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="account-card-controls">
+                      <div className="field">
+                        <label>Tracking</label>
                         <select
                           className="select"
-                          style={{ padding: '4px 7px', fontSize: 12.5 }}
+                          style={{ padding: '6px 9px', fontSize: 13 }}
                           value={a.tracking_mode}
                           onChange={(e) => patchAccount(a.id, { tracking_mode: e.target.value })}
                         >
-                          <option value="transactions">transactions</option>
-                          <option value="balance_only">balance_only</option>
+                          <option value="transactions">Transactions + Balance</option>
+                          <option value="balance_only">Balance Only</option>
                         </select>
-                      </td>
-                      <td>
+                      </div>
+
+                      <div className="field">
+                        <label>Sync Schedule</label>
                         <select
                           className="select"
-                          style={{ padding: '4px 7px', fontSize: 12.5 }}
+                          style={{ padding: '6px 9px', fontSize: 13 }}
                           value={a.sync_cadence}
                           onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
                         >
-                          <option value="daily">daily</option>
-                          <option value="monthly">monthly (catch-up)</option>
-                          <option value="manual">manual (Plaid paused)</option>
+                          <option value="daily">Daily</option>
+                          <option value="monthly">Monthly</option>
+                          <option value="manual">Manual (Plaid paused)</option>
                         </select>
-                      </td>
-                      <td>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      </div>
+
+                      <div className="field">
+                        <label>Ignore Plaid Before</label>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                           <input
                             key={`cut-${a.id}-${a.sync_start_date || ''}`}
                             type="date"
                             className="input mono"
-                            style={{ padding: '4px 6px', fontSize: 12, width: 132 }}
+                            style={{ flex: 1, padding: '6px 8px', fontSize: 12.5, minWidth: 0 }}
                             defaultValue={a.sync_start_date || ''}
-                            title="Plaid sync will skip any transactions dated before this cutoff"
+                            title="Plaid sync skips transactions dated before this cutoff"
                             onChange={(e) => patchAccount(a.id, { sync_start_date: e.target.value })}
                           />
                           {a.sync_start_date && (
                             <button
                               type="button"
                               className="btn btn-subtle btn-sm"
-                              style={{ padding: '2px 5px', fontSize: 11 }}
-                              title="Clear cutoff date"
+                              style={{ padding: '5px 7px' }}
+                              title="Clear cutoff"
                               onClick={() => patchAccount(a.id, { sync_start_date: '' })}
                             >
                               ✕
                             </button>
                           )}
                         </div>
-                      </td>
-                      <td>
-                        {a.sync_cadence === 'monthly' ? (
+                      </div>
+
+                      {a.sync_cadence === 'monthly' && (
+                        <div className="field">
+                          <label>Monthly Sync Day</label>
                           <input
                             type="number"
                             min="1"
                             max="28"
                             className="input num"
-                            style={{ width: 68, padding: '4px 7px' }}
+                            style={{ padding: '6px 9px', fontSize: 13 }}
                             defaultValue={a.sync_day || 1}
                             onBlur={(e) => patchAccount(a.id, { sync_day: Number(e.target.value || 1) })}
                           />
-                        ) : (
-                          <span style={{ color: 'var(--ink-muted)', fontSize: 12 }}>—</span>
-                        )}
-                      </td>
-                      <td className="right num" style={{ fontWeight: 700 }}>
-                        {a.current_balance !== null && a.current_balance !== undefined ? formatMoney(a.current_balance) : '—'}
-                      </td>
-                      <td className="right">
-                        <div style={{ display: 'inline-flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-subtle btn-sm"
-                            onClick={() => patchAccount(a.id, { is_hidden: a.is_hidden ? 0 : 1 })}
-                          >
-                            {a.is_hidden ? 'Unhide' : 'Hide'}
-                          </button>
-                          <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleDeleteAccount(a)}>
-                            ✕
-                          </button>
                         </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </section>
         </>
@@ -804,37 +825,48 @@ export default function SettingsView({
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">Renaming &amp; Categorization Rules + Smart Fallback</h2>
+              <h2 className="panel-title">Rules</h2>
               <p className="panel-subtitle">
-                User rules run first in priority order. When no rule matches, Sol&apos;s built-in POS cleaner &amp; 70+ brand recognizer auto-cleans and categorizes!
+                Auto-rename merchants and assign categories in priority order
               </p>
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 type="button"
-                className="btn btn-sm"
+                className={`btn btn-sm ${showRuleForm ? 'btn-subtle' : 'btn-primary'}`}
+                onClick={() => {
+                  if (showRuleForm) setEditingRuleId(null);
+                  setShowRuleForm((v) => !v);
+                }}
+              >
+                {showRuleForm ? 'Close' : '+ New Rule'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
                 onClick={async () => {
                   const res = await api.applyRules(true);
                   notify(`Smart-categorized ${res.updated} uncategorized row(s)`);
                   if (onDataChanged) onDataChanged();
                 }}
               >
-                Auto-Categorize Uncategorized
+                Auto-Categorize
               </button>
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
+                className="btn btn-subtle btn-sm"
                 onClick={async () => {
                   const res = await api.applyRules(false);
-                  notify(`Re-applied rules & transfer matching (${res.updated} updated, ${res.linked_transfers} linked)`);
+                  notify(`Re-applied rules (${res.updated} updated, ${res.linked_transfers} transfers linked)`);
                   if (onDataChanged) onDataChanged();
                 }}
               >
-                Run All Rules &amp; Match Transfers
+                Run All Rules
               </button>
             </div>
           </div>
 
+          {showRuleForm && (
           <form onSubmit={handleSubmitRule} style={{ padding: 18, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)' }}>
             <div className="form-grid">
               <div className="field">
@@ -984,11 +1016,12 @@ export default function SettingsView({
                   Test Preview
                 </button>
                 <button type="submit" className="btn btn-primary btn-sm">
-                  {editingRuleId ? 'Update Rule' : '+ Add Rule'}
+                  {editingRuleId ? 'Update Rule' : 'Add Rule'}
                 </button>
               </div>
             </div>
           </form>
+          )}
 
           <div className="table-wrap">
             <table className="ledger-table">
@@ -1194,54 +1227,48 @@ export default function SettingsView({
       )}
 
       {renamingMerchant && (
-        <div className="modal-backdrop" onClick={() => setRenamingMerchant(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="panel-header">
-              <h2 className="panel-title">Rename / Merge Merchant</h2>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setRenamingMerchant(null)}>✕</button>
+        <SheetModal title="Rename / Merge Merchant" maxWidth={480} onClose={() => setRenamingMerchant(null)}>
+          <form onSubmit={handleSaveMerchantRename} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="field">
+              <label>New Clean Merchant Name</label>
+              <input
+                className="input"
+                value={renamingMerchant.new_merchant}
+                onChange={(e) => setRenamingMerchant({ ...renamingMerchant, new_merchant: e.target.value })}
+                required
+              />
             </div>
-            <form onSubmit={handleSaveMerchantRename} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="field">
-                <label>New Clean Merchant Name</label>
-                <input
-                  className="input"
-                  value={renamingMerchant.new_merchant}
-                  onChange={(e) => setRenamingMerchant({ ...renamingMerchant, new_merchant: e.target.value })}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label>Set Category on All Matching Transactions (Optional)</label>
-                <select
-                  className="select"
-                  value={renamingMerchant.default_category_id}
-                  onChange={(e) => setRenamingMerchant({ ...renamingMerchant, default_category_id: e.target.value })}
-                >
-                  <option value="">Keep existing categories</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </div>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={renamingMerchant.create_rule}
-                  onChange={(e) => setRenamingMerchant({ ...renamingMerchant, create_rule: e.target.checked })}
-                />
-                Create persistent Merchant Renaming Rule for future syncs
-              </label>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-subtle" onClick={() => setRenamingMerchant(null)}>Cancel</button>
-                <button type="submit" className="btn btn-primary">Rename Across Ledger</button>
-              </div>
-            </form>
-          </div>
-        </div>
+            <div className="field">
+              <label>Set Category on Matching Transactions (Optional)</label>
+              <select
+                className="select"
+                value={renamingMerchant.default_category_id}
+                onChange={(e) => setRenamingMerchant({ ...renamingMerchant, default_category_id: e.target.value })}
+              >
+                <option value="">Keep existing categories</option>
+                {groups.map((g) => (
+                  <optgroup key={g.id} label={g.name}>
+                    {g.subcategories.map((sc) => (
+                      <option key={sc.id} value={sc.id}>{sc.name}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={renamingMerchant.create_rule}
+                onChange={(e) => setRenamingMerchant({ ...renamingMerchant, create_rule: e.target.checked })}
+              />
+              Create renaming rule for future syncs
+            </label>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn btn-subtle" onClick={() => setRenamingMerchant(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Rename</button>
+            </div>
+          </form>
+        </SheetModal>
       )}
     </div>
   );

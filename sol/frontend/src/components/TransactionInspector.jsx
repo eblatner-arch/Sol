@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import SheetModal from './SheetModal';
 
 function escapeRegexLiteral(text) {
   return (text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
@@ -236,27 +237,19 @@ export default function TransactionInspector({
   const splitDiff = Number((tx.amount - splitSum).toFixed(2));
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        {/* Header */}
-        <div className="panel-header">
-          <div>
-            <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-              {tx.tx_date} · {tx.account_name} · Raw: {tx.merchant_raw}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
-              <span className={`num ${tx.amount > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 24, fontWeight: 800 }}>
-                {formatMoney(tx.amount, { signed: tx.amount > 0 })}
-              </span>
-              {tx.transfer_peer_tx_id && (
-                <span className="badge badge-flex">⇄ Linked Transfer</span>
-              )}
-            </div>
-          </div>
-          <button type="button" className="btn btn-subtle btn-sm" onClick={onClose}>
-            ✕
-          </button>
-        </div>
+    <SheetModal
+      onClose={onClose}
+      maxWidth={560}
+      title={
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+          <span className={`num ${tx.amount > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 22, fontWeight: 800 }}>
+            {formatMoney(tx.amount, { signed: tx.amount > 0 })}
+          </span>
+          {tx.transfer_peer_tx_id && <span className="badge badge-flex">⇄ Transfer</span>}
+        </span>
+      }
+      subtitle={`${tx.tx_date} · ${tx.account_name}${tx.merchant_raw ? ` · ${tx.merchant_raw}` : ''}`}
+    >
 
         {/* Mode Sub-Tabs */}
         <div style={{ padding: '10px 20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -741,7 +734,6 @@ export default function TransactionInspector({
             </div>
           </form>
         )}
-      </div>
-    </div>
+    </SheetModal>
   );
 }

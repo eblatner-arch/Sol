@@ -1,16 +1,29 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import SheetModal from '../components/SheetModal';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
 
 function formatDayHeader(isoDate) {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString('en-US', {
+  if (!isoDate) return '';
+  const dt = new Date(`${isoDate}T12:00:00`);
+  return dt.toLocaleDateString('en-US', {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
-    year: 'numeric',
   });
+}
+
+function formatShortRange(start, end) {
+  const fmt = (d) => {
+    if (!d) return '';
+    const dt = new Date(`${d}T12:00:00`);
+    return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  };
+  if (start && end) return `${fmt(start)} – ${fmt(end)}`;
+  if (start) return `From ${fmt(start)}`;
+  if (end) return `Until ${fmt(end)}`;
+  return 'Dates';
 }
 
 export default function TransactionsView({
@@ -26,6 +39,7 @@ export default function TransactionsView({
   const [scopeAllMonths, setScopeAllMonths] = useState(Boolean(initialFilter.review_status));
   const [startDate, setStartDate] = useState(initialFilter.start_date || '');
   const [endDate, setEndDate] = useState(initialFilter.end_date || '');
+  const [showDateStrip, setShowDateStrip] = useState(Boolean(initialFilter.start_date || initialFilter.end_date));
   const [search, setSearch] = useState(initialFilter.search || '');
   const [accountId, setAccountId] = useState(initialFilter.account_id || '');
   const [categoryId, setCategoryId] = useState(initialFilter.category_id || '');
@@ -35,6 +49,10 @@ export default function TransactionsView({
 
   const [txData, setTxData] = useState({ total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] });
   const [loading, setLoading] = useState(false);
+
+  // Sheets & Modals
+  const [showFilterSheet, setShowFilterSheet] = useState(false);
+  const [showAddSheet, setShowAddSheet] = useState(false);
 
   // Multi-select Bulk Actions
   const [selectMode, setSelectMode] = useState(false);
@@ -49,11 +67,10 @@ export default function TransactionsView({
   const [dupLoading, setDupLoading] = useState(false);
   const [mergingDups, setMergingDups] = useState(false);
 
-  // Slide-Up / Modal Inspector
+  // Slide-Up Inspector
   const [inspectorState, setInspectorState] = useState(null);
 
-  // Manual Add Transaction Drawer
-  const [showAddTx, setShowAddTx] = useState(false);
+  // Manual Add Transaction Draft
   const [newTx, setNewTx] = useState(() => ({
     account_id: '',
     tx_date: new Date().toISOString().slice(0, 10),
@@ -166,7 +183,7 @@ export default function TransactionsView({
         mode: 'smart',
       });
       if (res.merged) {
-        notify('Merged duplicate & remembered ID alias');
+        notify('Merged duplicate');
         const next = await api.findDuplicates({ account_id: accountId });
         setDupPairs(next.pairs || []);
         setDupCount(next.count || 0);
@@ -184,7 +201,7 @@ export default function TransactionsView({
     if (!dupPairs.length) return;
     if (
       !window.confirm(
-        `Merge all ${dupPairs.length} duplicate pair(s)? Sol keeps your Plaid bank links, copies CSV/Monarch categories & notes onto them, and remembers aliases so they won't duplicate again.`
+        `Merge all ${dupPairs.length} duplicate pair(s)? Sol keeps your Plaid bank links, brings over CSV categories/notes, and remembers aliases so they won't duplicate again.`
       )
     ) {
       return;
@@ -195,7 +212,7 @@ export default function TransactionsView({
         account_id: accountId ? Number(accountId) : null,
         mode: 'smart',
       });
-      notify(`Merged ${res.merged} duplicate pair(s) cleanly`);
+      notify(`Merged ${res.merged} duplicate pair(s)`);
       setDupPairs([]);
       setDupCount(0);
       setShowDupModal(false);
@@ -233,7 +250,7 @@ export default function TransactionsView({
   async function handleToggleReviewed(tx) {
     try {
       await api.updateTransaction(tx.id, { is_reviewed: tx.is_reviewed ? 0 : 1 });
-      notify(tx.is_reviewed ? 'Marked Needs Review' : '✓ Reviewed');
+      notify(tx.is_reviewed ? 'Marked Needs Review' : 'Reviewed');
       await loadTransactions();
       if (onDataChanged) onDataChanged();
     } catch (err) {
@@ -245,7 +262,7 @@ export default function TransactionsView({
     try {
       const next = tx.exclude_from_budget ? 0 : 1;
       await api.updateTransaction(tx.id, { exclude_from_budget: next });
-      notify(next ? 'Hidden from Spending Plan / Budget' : 'Restored to Budget');
+      notify(next ? 'Hidden from Spending Plan' : 'Restored to Spending Plan');
       await loadTransactions();
       if (onDataChanged) onDataChanged();
     } catch (err) {
@@ -256,7 +273,7 @@ export default function TransactionsView({
   async function handleReviewAll() {
     try {
       const res = await api.reviewAllTransactions(scopeAllMonths || hasDateRange ? '' : month);
-      notify(`✓ Marked ${res.reviewed} transaction(s) reviewed`);
+      notify(`Marked ${res.reviewed} transaction(s) reviewed`);
       await loadTransactions();
       if (onDataChanged) onDataChanged();
     } catch (err) {
@@ -269,9 +286,10 @@ export default function TransactionsView({
       const res = await api.autoLinkTransfers();
       notify(
         res.linked_pairs > 0
-          ? `⇄ Linked ${res.linked_pairs} cross-account transfer pair(s)`
+          ? `Linked ${res.linked_pairs} transfer pair(s)`
           : 'All eligible transfer pairs are already linked'
       );
+      setShowFilterSheet(false);
       await loadTransactions();
       if (onDataChanged) onDataChanged();
     } catch (err) {
@@ -284,7 +302,7 @@ export default function TransactionsView({
     if (
       action === 'delete' &&
       !window.confirm(
-        `Delete ${selectedIds.length} selected transaction(s)? Any Plaid-synced transactions deleted here will be remembered so Plaid won't re-import them.`
+        `Delete ${selectedIds.length} selected transaction(s)? Any Plaid-synced transactions deleted here will be remembered so Plaid won't recreate them.`
       )
     ) {
       return;
@@ -298,7 +316,7 @@ export default function TransactionsView({
       setSelectedIds([]);
       const tombNote =
         action === 'delete' && res.plaid_tombstones_recorded > 0
-          ? ` · ${res.plaid_tombstones_recorded} Plaid ID(s) blocked from re-import`
+          ? ` (${res.plaid_tombstones_recorded} Plaid IDs blocked)`
           : '';
       notify(
         action === 'delete'
@@ -334,9 +352,9 @@ export default function TransactionsView({
         tags: newTx.tags,
         notes: newTx.notes,
       });
-      setShowAddTx(false);
+      setShowAddSheet(false);
       setNewTx({ ...newTx, merchant_raw: '', amount: '', tags: '', notes: '' });
-      notify('Transaction added (auto-cleaned & categorized)');
+      notify('Transaction added');
       await loadTransactions();
       if (onDataChanged) onDataChanged();
     } catch (err) {
@@ -348,7 +366,32 @@ export default function TransactionsView({
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   }
 
+  function clearAllFilters() {
+    setStartDate('');
+    setEndDate('');
+    setShowDateStrip(false);
+    setAccountId('');
+    setCategoryId('');
+    setBucket('');
+    setReviewStatus('');
+    setIncludeHidden(false);
+    setScopeAllMonths(false);
+    setSelectedIds([]);
+  }
+
   const groups = categoriesTree?.groups || [];
+  const activeFilterCount =
+    (accountId ? 1 : 0) +
+    (categoryId ? 1 : 0) +
+    (bucket && bucket !== 'uncategorized' ? 1 : 0) +
+    (hasDateRange ? 1 : 0) +
+    (includeHidden ? 1 : 0) +
+    (scopeAllMonths && !hasDateRange ? 1 : 0);
+
+  const selectedAccountName = accountId ? accounts.find((a) => String(a.id) === String(accountId))?.name : '';
+  const selectedCategoryName = categoryId
+    ? (categoriesTree?.categories || []).find((c) => String(c.id) === String(categoryId))?.name
+    : '';
 
   const byDate = {};
   txData.transactions.forEach((tx) => {
@@ -358,40 +401,239 @@ export default function TransactionsView({
   const sortedDates = Object.keys(byDate).sort((a, b) => b.localeCompare(a));
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* Search, Review Queue & Bulk Toolbar */}
-      <section className="panel">
-        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {/* Row 1: Calm Monarch-Style Search Bar + Compact Actions */}
+      <div className="search-bar-row">
+        <div className="search-pill-wrap">
+          <span className="search-pill-icon">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M20 20l-3.5-3.5" strokeLinecap="round" />
+            </svg>
+          </span>
+          <input
+            id="tx-search-input"
+            type="search"
+            className="search-pill-input"
+            placeholder="Search merchants, notes, tags…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+
+        <button
+          type="button"
+          className={`btn btn-sm ${activeFilterCount > 0 ? 'btn-primary' : ''}`}
+          style={{ borderRadius: 999, padding: '8px 13px' }}
+          onClick={() => setShowFilterSheet(true)}
+          aria-label="Filters"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+            <path d="M4 6h16M7 12h10M10 18h4" />
+          </svg>
+          <span>Filter{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}</span>
+        </button>
+
+        <button
+          id="btn-add-manual-tx"
+          type="button"
+          className="btn btn-primary btn-sm"
+          style={{ borderRadius: 999, width: 36, height: 36, padding: 0 }}
+          onClick={() => setShowAddSheet(true)}
+          title="Add transaction"
+          aria-label="Add transaction"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+      </div>
+
+      {/* Row 2: Single Sleek Pill Rail */}
+      <div className="pill-rail">
+        <button
+          type="button"
+          className={`filter-pill ${!bucket && !reviewStatus ? 'active' : ''}`}
+          onClick={() => {
+            setBucket('');
+            setReviewStatus('');
+          }}
+        >
+          All
+        </button>
+
+        <button
+          type="button"
+          className={`filter-pill ${reviewStatus === 'needs_review' ? 'active' : txData.needs_review_count > 0 ? 'accent' : ''}`}
+          onClick={() => setReviewStatus((s) => (s === 'needs_review' ? '' : 'needs_review'))}
+        >
+          Needs Review{txData.needs_review_count > 0 ? ` (${txData.needs_review_count})` : ''}
+        </button>
+
+        <button
+          type="button"
+          className={`filter-pill ${bucket === 'uncategorized' ? 'active' : ''}`}
+          onClick={() => setBucket((b) => (b === 'uncategorized' ? '' : 'uncategorized'))}
+        >
+          Uncategorized
+        </button>
+
+        <button
+          type="button"
+          className={`filter-pill ${hasDateRange || showDateStrip ? 'active' : ''}`}
+          onClick={() => setShowDateStrip((v) => !v)}
+        >
+          {formatShortRange(startDate, endDate)}
+        </button>
+
+        {dupCount > 0 && (
+          <button
+            type="button"
+            className="filter-pill accent active"
+            onClick={openDuplicatesModal}
+          >
+            Duplicates ({dupCount})
+          </button>
+        )}
+
+        {selectedAccountName && (
+          <button type="button" className="filter-pill active" onClick={() => setAccountId('')}>
+            {selectedAccountName} ✕
+          </button>
+        )}
+
+        {selectedCategoryName && (
+          <button type="button" className="filter-pill active" onClick={() => setCategoryId('')}>
+            {selectedCategoryName} ✕
+          </button>
+        )}
+      </div>
+
+      {/* Collapsible Compact Date Picker Strip */}
+      {showDateStrip && (
+        <div
+          className="panel"
+          style={{
+            padding: '12px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 130px' }}>
+            <label htmlFor="tx-date-from" style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-muted)' }}>
+              From
+            </label>
             <input
-              id="tx-search-input"
-              type="search"
-              className="input"
-              style={{ flex: '1 1 230px' }}
-              placeholder="Search merchants, raw descriptions, categories, #tags, or notes…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              id="tx-date-from"
+              type="date"
+              className="input mono"
+              style={{ flex: 1, padding: '6px 9px', fontSize: 13 }}
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                setSelectedIds([]);
+              }}
             />
-
-            <select
-              aria-label="Filter by account"
-              className="select"
-              value={accountId}
-              onChange={(e) => setAccountId(e.target.value)}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 130px' }}>
+            <label htmlFor="tx-date-to" style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-muted)' }}>
+              To
+            </label>
+            <input
+              id="tx-date-to"
+              type="date"
+              className="input mono"
+              style={{ flex: 1, padding: '6px 9px', fontSize: 13 }}
+              value={endDate}
+              onChange={(e) => {
+                setEndDate(e.target.value);
+                setSelectedIds([]);
+              }}
+            />
+          </div>
+          {hasDateRange && (
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              onClick={() => {
+                setStartDate('');
+                setEndDate('');
+                setSelectedIds([]);
+              }}
             >
-              <option value="">All Accounts</option>
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>{a.name}</option>
-              ))}
-            </select>
+              Clear
+            </button>
+          )}
+        </div>
+      )}
 
+      {/* Quiet Summary + Select Controls Line */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '0 4px', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+        <span>
+          <strong style={{ color: 'var(--ink-primary)' }}>{txData.total_count}</strong>{' '}
+          {txData.total_count === 1 ? 'transaction' : 'transactions'} · Net{' '}
+          <strong className={`num ${txData.net_sum >= 0 ? 'amt-positive' : ''}`} style={{ color: txData.net_sum < 0 ? 'var(--ink-primary)' : undefined }}>
+            {formatMoney(txData.net_sum, { signed: true })}
+          </strong>
+          {loading ? ' …' : ''}
+        </span>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {txData.needs_review_count > 0 && !selectMode && (
+            <button type="button" className="btn btn-subtle btn-sm" onClick={handleReviewAll}>
+              Review All
+            </button>
+          )}
+          <button
+            type="button"
+            className={`btn btn-sm ${selectMode && selectedIds.length >= txData.total_count && txData.total_count > 0 ? 'btn-primary' : 'btn-subtle'}`}
+            disabled={txData.total_count === 0 || selectingAll}
+            onClick={handleToggleSelectAll}
+          >
+            {selectingAll
+              ? 'Selecting…'
+              : selectMode && selectedIds.length >= txData.total_count && txData.total_count > 0
+                ? 'Deselect All'
+                : 'Select All'}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${selectMode ? 'btn-primary' : 'btn-subtle'}`}
+            onClick={() => {
+              setSelectMode((v) => !v);
+              setSelectedIds([]);
+            }}
+          >
+            {selectMode ? 'Done' : 'Select'}
+          </button>
+        </div>
+      </div>
+
+      {/* Multi-Select Bulk Action Bar */}
+      {selectMode && (
+        <div
+          className="panel"
+          style={{
+            padding: '12px 14px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 10,
+          }}
+        >
+          <span style={{ fontSize: 13, fontWeight: 700 }}>{selectedIds.length} selected</span>
+
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <select
-              aria-label="Filter by category"
               className="select"
-              value={categoryId}
-              onChange={(e) => setCategoryId(e.target.value)}
+              style={{ padding: '5px 9px', fontSize: 12.5 }}
+              value={bulkCatId}
+              onChange={(e) => setBulkCatId(e.target.value)}
             >
-              <option value="">All Categories</option>
+              <option value="">Category…</option>
               {groups.map((g) => (
                 <optgroup key={g.id} label={g.name}>
                   {g.subcategories.map((sc) => (
@@ -400,340 +642,37 @@ export default function TransactionsView({
                 </optgroup>
               ))}
             </select>
-
             <button
               type="button"
-              className={`btn btn-sm ${selectMode && selectedIds.length > 0 && selectedIds.length >= txData.total_count ? 'btn-primary' : ''}`}
-              disabled={txData.total_count === 0 || selectingAll}
-              onClick={handleToggleSelectAll}
-              title="Select all matching transactions across the current filter/date range"
+              className="btn btn-sm"
+              disabled={!bulkCatId || selectedIds.length === 0}
+              onClick={() => handleBulkAction('categorize', { category_id: Number(bulkCatId) })}
             >
-              {selectingAll
-                ? 'Selecting…'
-                : selectMode && selectedIds.length > 0 && selectedIds.length >= txData.total_count
-                  ? `☑ Deselect All (${selectedIds.length})`
-                  : `☑ Select All (${txData.total_count})`}
+              Apply
             </button>
-
-            <button
-              type="button"
-              className={`btn btn-sm ${selectMode ? 'btn-primary' : 'btn-subtle'}`}
-              onClick={() => {
-                setSelectMode((v) => !v);
-                setSelectedIds([]);
-              }}
-            >
-              {selectMode ? 'Done Selecting' : 'Bulk Edit'}
+            <button type="button" className="btn btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('review')}>
+              Review
             </button>
-
-            <button
-              id="btn-add-manual-tx"
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => setShowAddTx((v) => !v)}
-            >
-              {showAddTx ? 'Close' : '+ Transaction'}
+            <button type="button" className="btn btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('hide_budget')}>
+              Hide Plan
+            </button>
+            <button type="button" className="btn btn-danger btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('delete')}>
+              Delete
             </button>
           </div>
-
-          {/* Date Range Picker Row */}
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }} htmlFor="tx-date-from">
-                📅 From
-              </label>
-              <input
-                id="tx-date-from"
-                type="date"
-                className="input mono"
-                style={{ padding: '5px 8px', fontSize: 12.5, width: 145 }}
-                value={startDate}
-                onChange={(e) => {
-                  setStartDate(e.target.value);
-                  setSelectedIds([]);
-                }}
-              />
-              <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }} htmlFor="tx-date-to">
-                To
-              </label>
-              <input
-                id="tx-date-to"
-                type="date"
-                className="input mono"
-                style={{ padding: '5px 8px', fontSize: 12.5, width: 145 }}
-                value={endDate}
-                onChange={(e) => {
-                  setEndDate(e.target.value);
-                  setSelectedIds([]);
-                }}
-              />
-              {hasDateRange && (
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  onClick={() => {
-                    setStartDate('');
-                    setEndDate('');
-                    setSelectedIds([]);
-                  }}
-                >
-                  ✕ Clear Dates
-                </button>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className={`btn btn-sm ${dupCount > 0 ? 'btn-primary' : 'btn-subtle'}`}
-              onClick={openDuplicatesModal}
-              title="Find and merge duplicate transactions across Plaid, CSV, and manual entries"
-            >
-              🔍 {dupCount > 0 ? `Duplicates (${dupCount})` : 'Check Duplicates'}
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <div className="segmented" style={{ overflowX: 'auto' }}>
-                {[
-                  ['', 'All'],
-                  ['uncategorized', 'Uncategorized'],
-                  ['bills', '★ Bills & Subs'],
-                  ['flex', 'Flex'],
-                  ['fixed', 'Fixed'],
-                  ['income', 'Income'],
-                  ['transfer', '⇄ Transfers'],
-                ].map(([val, lbl]) => (
-                  <button
-                    key={val || 'all'}
-                    type="button"
-                    className={bucket === val ? 'active' : ''}
-                    onClick={() => setBucket(val)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                className={`btn btn-sm ${reviewStatus === 'needs_review' ? 'btn-primary' : 'btn-subtle'}`}
-                onClick={() => setReviewStatus((s) => (s === 'needs_review' ? '' : 'needs_review'))}
-              >
-                ● Needs Review ({txData.needs_review_count})
-              </button>
-
-              {txData.needs_review_count > 0 && (
-                <button type="button" className="btn btn-subtle btn-sm" onClick={handleReviewAll}>
-                  ✓ Review All
-                </button>
-              )}
-
-              <button type="button" className="btn btn-subtle btn-sm" onClick={handleAutoMatchTransfers}>
-                ⇄ Match Transfers
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', gap: 14, alignItems: 'center', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-              {!hasDateRange && (
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={scopeAllMonths}
-                    onChange={(e) => setScopeAllMonths(e.target.checked)}
-                  />
-                  All months
-                </label>
-              )}
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={includeHidden}
-                  onChange={(e) => setIncludeHidden(e.target.checked)}
-                />
-                Hidden
-              </label>
-              <span>
-                <strong>{txData.total_count}</strong> · Net{' '}
-                <strong className={`num ${txData.net_sum >= 0 ? 'amt-positive' : ''}`}>
-                  {formatMoney(txData.net_sum, { signed: true })}
-                </strong>
-                {loading ? ' …' : ''}
-              </span>
-            </div>
-          </div>
-
-          {/* Multi-Select Bulk Action Bar */}
-          {selectMode && (
-            <div style={{ padding: '10px 14px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  disabled={selectingAll}
-                  onClick={handleToggleSelectAll}
-                >
-                  {selectedIds.length > 0 && selectedIds.length >= txData.total_count
-                    ? 'Deselect All'
-                    : `Select All (${txData.total_count})`}
-                </button>
-                <span style={{ fontSize: 12.5, fontWeight: 700 }}>{selectedIds.length} selected</span>
-              </div>
-
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <select
-                  className="select"
-                  style={{ padding: '4px 8px', fontSize: 12 }}
-                  value={bulkCatId}
-                  onChange={(e) => setBulkCatId(e.target.value)}
-                >
-                  <option value="">Bulk Category…</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={!bulkCatId || selectedIds.length === 0}
-                  onClick={() => handleBulkAction('categorize', { category_id: Number(bulkCatId) })}
-                >
-                  Apply Cat
-                </button>
-                <button type="button" className="btn btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('review')}>
-                  ✓ Review
-                </button>
-                <button type="button" className="btn btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('hide_budget')}>
-                  Hide Budget
-                </button>
-                <button type="button" className="btn btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('hide_reports')}>
-                  Hide Reports
-                </button>
-                <button type="button" className="btn btn-danger btn-sm" disabled={selectedIds.length === 0} onClick={() => handleBulkAction('delete')}>
-                  Delete
-                </button>
-              </div>
-            </div>
-          )}
         </div>
+      )}
 
-        {showAddTx && (
-          <form
-            onSubmit={handleAddTx}
-            style={{ padding: 18, background: 'var(--bg-canvas)', borderTop: '1px solid var(--border-hairline)' }}
-          >
-            <div className="form-grid">
-              <div className="field">
-                <label>Date</label>
-                <input
-                  type="date"
-                  className="input mono"
-                  value={newTx.tx_date}
-                  onChange={(e) => setNewTx({ ...newTx, tx_date: e.target.value })}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label>Account</label>
-                <select
-                  className="select"
-                  value={newTx.account_id || accounts[0]?.id || ''}
-                  onChange={(e) => setNewTx({ ...newTx, account_id: e.target.value })}
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>Merchant (Raw or Clean)</label>
-                <input
-                  className="input"
-                  placeholder="e.g. SQ *VERVE COFFEE 0029"
-                  value={newTx.merchant_raw}
-                  onChange={(e) => setNewTx({ ...newTx, merchant_raw: e.target.value })}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label>Type &amp; Amount ($)</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <select
-                    className="select"
-                    value={newTx.type}
-                    onChange={(e) => setNewTx({ ...newTx, type: e.target.value })}
-                  >
-                    <option value="expense">Expense (-)</option>
-                    <option value="income">Income (+)</option>
-                  </select>
-                  <input
-                    type="number"
-                    step="0.01"
-                    className="input num"
-                    style={{ width: '100%' }}
-                    placeholder="42.50"
-                    value={newTx.amount}
-                    onChange={(e) => setNewTx({ ...newTx, amount: e.target.value })}
-                    required
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label>Category (Blank = Smart Auto-Guess!)</label>
-                <select
-                  className="select"
-                  value={newTx.category_id}
-                  onChange={(e) => setNewTx({ ...newTx, category_id: e.target.value })}
-                >
-                  <option value="">✨ Smart Auto-Categorize…</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>Tags</label>
-                <input
-                  className="input"
-                  placeholder="vacation, date-night"
-                  value={newTx.tags}
-                  onChange={(e) => setNewTx({ ...newTx, tags: e.target.value })}
-                />
-              </div>
-            </div>
-            <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(newTx.is_bill)}
-                  onChange={(e) => setNewTx({ ...newTx, is_bill: e.target.checked ? 1 : 0 })}
-                />
-                ★ Count in Top Bills &amp; Subscriptions
-              </label>
-              <button type="submit" className="btn btn-primary">Add Transaction</button>
-            </div>
-          </form>
-        )}
-      </section>
-
-      {/* Swipeable Date-Grouped Feed */}
+      {/* Clean Date-Grouped Feed */}
       <section className="panel">
-        <div style={{ padding: '8px 18px', fontSize: 12, color: 'var(--ink-muted)', borderBottom: '1px solid var(--border-hairline)', display: 'flex', justifyContent: 'space-between' }}>
-          <span>Tip: On touch screens, swipe right to ✓ Review · swipe left to 🏷️ Categorize, ✂️ Split, or 🙈 Hide</span>
-          <span>Tap any row to open full Inspector</span>
-        </div>
-
         {sortedDates.length === 0 ? (
-          <div className="panel-body" style={{ textAlign: 'center', padding: 36, color: 'var(--ink-muted)' }}>
-            No matching transactions found.
+          <div className="panel-body" style={{ textAlign: 'center', padding: 40, color: 'var(--ink-muted)' }}>
+            <div style={{ fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 4 }}>No matching transactions</div>
+            {activeFilterCount > 0 && (
+              <button type="button" className="btn btn-subtle btn-sm" style={{ marginTop: 8 }} onClick={clearAllFilters}>
+                Clear filters
+              </button>
+            )}
           </div>
         ) : (
           sortedDates.map((dt) => {
@@ -763,93 +702,301 @@ export default function TransactionsView({
         )}
       </section>
 
-      {showDupModal && (
-        <div className="modal-backdrop" onClick={() => setShowDupModal(false)}>
-          <div className="modal-card" style={{ maxWidth: 760 }} onClick={(e) => e.stopPropagation()}>
-            <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Find &amp; Merge Duplicates</h2>
-                <p className="panel-subtitle">
-                  Matches same-account transactions with identical amounts within ±4 days across Plaid, CSV, and manual entries. Merging keeps your Plaid link, brings over CSV categories/notes, and remembers aliases so they never re-duplicate.
-                </p>
+      {/* Filter & Tools Sheet (Swipe down to close) */}
+      {showFilterSheet && (
+        <SheetModal
+          title="Filter Transactions"
+          maxWidth={480}
+          onClose={() => setShowFilterSheet(false)}
+          headerRight={
+            activeFilterCount > 0 && (
+              <button type="button" className="btn btn-subtle btn-sm" onClick={clearAllFilters}>
+                Reset
+              </button>
+            )
+          }
+        >
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="form-grid">
+              <div className="field">
+                <label>From Date</label>
+                <input
+                  type="date"
+                  className="input mono"
+                  value={startDate}
+                  onChange={(e) => {
+                    setStartDate(e.target.value);
+                    setSelectedIds([]);
+                  }}
+                />
               </div>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowDupModal(false)}>✕</button>
+              <div className="field">
+                <label>To Date</label>
+                <input
+                  type="date"
+                  className="input mono"
+                  value={endDate}
+                  onChange={(e) => {
+                    setEndDate(e.target.value);
+                    setSelectedIds([]);
+                  }}
+                />
+              </div>
             </div>
-            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '65vh', overflowY: 'auto' }}>
-              {dupLoading ? (
-                <div style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>Scanning for duplicates…</div>
-              ) : dupPairs.length === 0 ? (
-                <div style={{ textAlign: 'center', padding: 28, color: 'var(--ink-secondary)' }}>
-                  <div style={{ fontSize: 28, marginBottom: 6 }}>✅</div>
-                  <strong>No duplicates found!</strong>
-                  <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 4 }}>
-                    All transactions look unique across your accounts.
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                    <span style={{ fontSize: 13, fontWeight: 700 }}>
-                      Found {dupPairs.length} duplicate pair{dupPairs.length === 1 ? '' : 's'}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={mergingDups}
-                      onClick={handleMergeAllDuplicates}
-                    >
-                      {mergingDups ? 'Merging…' : `Merge All (${dupPairs.length})`}
-                    </button>
-                  </div>
 
-                  {dupPairs.map((pair) => (
-                    <div
-                      key={`${pair.keep.id}-${pair.remove.id}`}
-                      style={{
-                        border: '1px solid var(--border-hairline)',
-                        borderRadius: 12,
-                        padding: 12,
-                        background: 'var(--bg-canvas)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 12,
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <div style={{ flex: '1 1 360px', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span className="badge badge-fixed">Keep · {pair.keep.source}</span>
-                          <span className="mono">{pair.keep.tx_date}</span>
-                          <strong>{pair.keep.merchant_clean || pair.keep.merchant_raw}</strong>
-                          <span className="num" style={{ fontWeight: 700 }}>{formatMoney(pair.keep.amount, { signed: true })}</span>
-                          {pair.keep.category_name && <span className="badge badge-flex">{pair.keep.category_name}</span>}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: 'var(--ink-secondary)' }}>
-                          <span className="badge">Merge &amp; Remove · {pair.remove.source}</span>
-                          <span className="mono">{pair.remove.tx_date}</span>
-                          <span>{pair.remove.merchant_clean || pair.remove.merchant_raw}</span>
-                          {pair.remove.category_name && <span className="badge badge-flex">{pair.remove.category_name}</span>}
-                          <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                            {pair.keep.account_name} · {pair.day_diff === 0 ? 'same day' : `${pair.day_diff}d apart`}
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={mergingDups}
-                        onClick={() => handleMergePair(pair)}
-                      >
-                        Merge
-                      </button>
-                    </div>
+            <div className="form-grid">
+              <div className="field">
+                <label>Account</label>
+                <select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+                  <option value="">All Accounts</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.name}</option>
                   ))}
-                </>
+                </select>
+              </div>
+              <div className="field">
+                <label>Category</label>
+                <select className="select" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+                  <option value="">All Categories</option>
+                  {groups.map((g) => (
+                    <optgroup key={g.id} label={g.name}>
+                      {g.subcategories.map((sc) => (
+                        <option key={sc.id} value={sc.id}>{sc.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="field">
+              <label>Type</label>
+              <div className="pill-rail">
+                {[
+                  ['', 'All'],
+                  ['uncategorized', 'Uncategorized'],
+                  ['bills', 'Bills & Subs'],
+                  ['flex', 'Flex'],
+                  ['fixed', 'Fixed'],
+                  ['income', 'Income'],
+                  ['transfer', 'Transfers'],
+                ].map(([val, lbl]) => (
+                  <button
+                    key={val || 'all'}
+                    type="button"
+                    className={`filter-pill ${bucket === val ? 'active' : ''}`}
+                    onClick={() => setBucket(val)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', fontSize: 13.5 }}>
+              {!hasDateRange && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={scopeAllMonths} onChange={(e) => setScopeAllMonths(e.target.checked)} />
+                  Show all months
+                </label>
               )}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                <input type="checkbox" checked={includeHidden} onChange={(e) => setIncludeHidden(e.target.checked)} />
+                Include hidden
+              </label>
+            </div>
+
+            <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 12, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-subtle btn-sm" onClick={handleAutoMatchTransfers}>
+                  Match Transfers
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() => {
+                    setShowFilterSheet(false);
+                    openDuplicatesModal();
+                  }}
+                >
+                  Check Duplicates{dupCount > 0 ? ` (${dupCount})` : ''}
+                </button>
+              </div>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowFilterSheet(false)}>
+                Done
+              </button>
             </div>
           </div>
-        </div>
+        </SheetModal>
+      )}
+
+      {/* Add Transaction Sheet (Swipe down to close) */}
+      {showAddSheet && (
+        <SheetModal title="New Transaction" maxWidth={500} onClose={() => setShowAddSheet(false)}>
+          <form onSubmit={handleAddTx} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="form-grid">
+              <div className="field">
+                <label>Merchant</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Trader Joe's"
+                  value={newTx.merchant_raw}
+                  onChange={(e) => setNewTx({ ...newTx, merchant_raw: e.target.value })}
+                  required
+                  autoFocus
+                />
+              </div>
+              <div className="field">
+                <label>Amount ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  className="input num"
+                  placeholder="42.50"
+                  value={newTx.amount}
+                  onChange={(e) => setNewTx({ ...newTx, amount: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Date</label>
+                <input
+                  type="date"
+                  className="input mono"
+                  value={newTx.tx_date}
+                  onChange={(e) => setNewTx({ ...newTx, tx_date: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Type</label>
+                <select className="select" value={newTx.type} onChange={(e) => setNewTx({ ...newTx, type: e.target.value })}>
+                  <option value="expense">Expense (-)</option>
+                  <option value="income">Income (+)</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>Account</label>
+                <select
+                  className="select"
+                  value={newTx.account_id || accounts[0]?.id || ''}
+                  onChange={(e) => setNewTx({ ...newTx, account_id: e.target.value })}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Category</label>
+                <select
+                  className="select"
+                  value={newTx.category_id}
+                  onChange={(e) => setNewTx({ ...newTx, category_id: e.target.value })}
+                >
+                  <option value="">Auto-categorize</option>
+                  {groups.map((g) => (
+                    <optgroup key={g.id} label={g.name}>
+                      {g.subcategories.map((sc) => (
+                        <option key={sc.id} value={sc.id}>{sc.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label>Notes</label>
+              <input
+                className="input"
+                placeholder="Optional memo"
+                value={newTx.notes}
+                onChange={(e) => setNewTx({ ...newTx, notes: e.target.value })}
+              />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 4 }}>
+              <button type="button" className="btn btn-subtle" onClick={() => setShowAddSheet(false)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Add Transaction</button>
+            </div>
+          </form>
+        </SheetModal>
+      )}
+
+      {/* Duplicates Finder Sheet (Swipe down to close) */}
+      {showDupModal && (
+        <SheetModal
+          title="Duplicate Transactions"
+          subtitle="Keeps Plaid links, copies CSV categories & notes, and remembers aliases"
+          maxWidth={680}
+          onClose={() => setShowDupModal(false)}
+        >
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {dupLoading ? (
+              <div style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>Scanning…</div>
+            ) : dupPairs.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: 28, color: 'var(--ink-secondary)' }}>
+                <div style={{ fontSize: 28, marginBottom: 6 }}>✓</div>
+                <strong>No duplicates found</strong>
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontSize: 13, fontWeight: 700 }}>
+                    {dupPairs.length} duplicate pair{dupPairs.length === 1 ? '' : 's'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={mergingDups}
+                    onClick={handleMergeAllDuplicates}
+                  >
+                    {mergingDups ? 'Merging…' : `Merge All (${dupPairs.length})`}
+                  </button>
+                </div>
+
+                {dupPairs.map((pair) => (
+                  <div
+                    key={`${pair.keep.id}-${pair.remove.id}`}
+                    style={{
+                      border: '1px solid var(--border-hairline)',
+                      borderRadius: 14,
+                      padding: 13,
+                      background: 'var(--bg-canvas)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ flex: '1 1 300px', display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <span className="badge badge-income">Keep · {pair.keep.source}</span>
+                        <span className="mono">{pair.keep.tx_date}</span>
+                        <strong>{pair.keep.merchant_clean || pair.keep.merchant_raw}</strong>
+                        <span className="num" style={{ fontWeight: 700 }}>{formatMoney(pair.keep.amount, { signed: true })}</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', color: 'var(--ink-secondary)' }}>
+                        <span className="badge badge-neutral">Merge · {pair.remove.source}</span>
+                        <span className="mono">{pair.remove.tx_date}</span>
+                        <span>{pair.remove.merchant_clean || pair.remove.merchant_raw}</span>
+                        {pair.remove.category_name && <span className="badge badge-flex">{pair.remove.category_name}</span>}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={mergingDups}
+                      onClick={() => handleMergePair(pair)}
+                    >
+                      Merge
+                    </button>
+                  </div>
+                ))}
+              </>
+            )}
+          </div>
+        </SheetModal>
       )}
 
       {inspectorState && (

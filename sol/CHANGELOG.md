@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0
+- **Fixed Settings Blank Screen Crash:** Fixed `getGroupVisual` crashing with `NaN` index on custom/imported category groups (e.g., Monarch `Bills & Utilities` / `Financial & Taxes`) and added a global React `ErrorBoundary` so no screen can ever blank out.
+- **Refined Calm Fintech UI:** Warm stone light theme & deep layered charcoal dark theme, tabular sans numerals, streamlined single-row mobile header (hiding month picker on Import/Settings), pill rails, progressive disclosure (collapsing Add Account / New Rule / Create Category forms until needed), and touch-friendly Account cards instead of cramped horizontal tables.
+- **Decluttered Transactions Screen:** Monarch-style search bar + single horizontal filter rail (`All`, `Needs Review`, `Uncategorized`, collapsible `Dates` range strip, `Duplicates`), Filter & Add sheets, and 1-tap `Select All`.
+- **Native Swipe Gestures:** Every popup/sheet (`SheetModal`) supports smooth interactive swipe-down and left-edge swipe-right dismissal with grab handles; left-edge swipe-back and iOS Safari browser history sync navigate back inside Sol instead of exiting the app.
+
 ## 1.4.0
 - **Smart Cross-Source Matching (Plaid ↔ CSV ↔ Manual):** Both the CSV importer and Plaid sync now fuzzy-match existing transactions on the same account with identical amounts within ±4 days (preferring closest date & merchant similarity, 1-to-1) and record ID aliases in `transaction_aliases` so neither CSV imports nor Plaid syncs create duplicates.
 - **CSV Enrichment Merge:** Importing a Monarch/Simplifi/bank CSV matches existing Plaid rows and brings over your clean merchant name, category, notes, tags, and reviewed state while keeping the Plaid bank link intact.

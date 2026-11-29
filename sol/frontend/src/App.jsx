@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatMonthLabel, shiftMonth } from './api';
+import ErrorBoundary from './components/ErrorBoundary';
+import { useEdgeSwipeBack } from './hooks/useEdgeSwipeBack';
 import BudgetView from './views/BudgetView';
 import CheckInImportView from './views/CheckInImportView';
 import DashboardView from './views/DashboardView';
@@ -7,13 +9,14 @@ import ReportsView from './views/ReportsView';
 import SettingsView from './views/SettingsView';
 import TransactionsView from './views/TransactionsView';
 
+const MONTH_TABS = new Set(['dashboard', 'budget', 'transactions', 'reports']);
+
 const NAV_ITEMS = [
   {
     id: 'dashboard',
-    label: 'Dashboard',
+    label: 'Home',
     shortLabel: 'Home',
-    title: 'Dashboard',
-    subtitle: 'Household net worth, spending pace, and cash flow',
+    title: 'Overview',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6h-5v6H4a1 1 0 01-1-1v-9.5z" strokeLinejoin="round" />
@@ -25,7 +28,6 @@ const NAV_ITEMS = [
     label: 'Spending Plan',
     shortLabel: 'Plan',
     title: 'Spending Plan',
-    subtitle: 'Income minus top bills & subs, followed by group & subcategory budgets',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <rect x="3" y="4" width="18" height="16" rx="3" />
@@ -38,7 +40,6 @@ const NAV_ITEMS = [
     label: 'Transactions',
     shortLabel: 'Activity',
     title: 'Transactions',
-    subtitle: 'Date-grouped household activity with slide-up inspector and rules',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M4 7h16M4 12h16M4 17h12" strokeLinecap="round" />
@@ -47,10 +48,9 @@ const NAV_ITEMS = [
   },
   {
     id: 'reports',
-    label: 'Cash Flow & Reports',
+    label: 'Reports',
     shortLabel: 'Reports',
-    title: 'Reports & Cash Flow',
-    subtitle: 'True category ring breakdown including recurring bills & subscriptions',
+    title: 'Reports',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055z" />
@@ -60,10 +60,9 @@ const NAV_ITEMS = [
   },
   {
     id: 'checkin',
-    label: 'Check-In & CSV',
-    shortLabel: 'CSV',
-    title: 'Check-In & CSV Import',
-    subtitle: '30-second manual balance updates and deduplicated CSV uploads',
+    label: 'Import',
+    shortLabel: 'Import',
+    title: 'Import & Check-In',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" strokeLinecap="round" strokeLinejoin="round" />
@@ -72,10 +71,9 @@ const NAV_ITEMS = [
   },
   {
     id: 'settings',
-    label: 'Accounts & Rules',
+    label: 'Settings',
     shortLabel: 'Settings',
-    title: 'Accounts, Rules & Backups',
-    subtitle: 'Plaid OAuth sync, ordered rules engine, and portable SQLite/CSV exports',
+    title: 'Settings',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <circle cx="12" cy="12" r="3" />
@@ -88,6 +86,7 @@ const NAV_ITEMS = [
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [txFilter, setTxFilter] = useState({});
+  const [navHistory, setNavHistory] = useState([]);
   const [currentMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [month, setMonth] = useState(currentMonth);
   const [navCounter, setNavCounter] = useState(0);
@@ -123,7 +122,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toastMsg) return undefined;
-    const t = setTimeout(() => setToastMsg(null), 3400);
+    const t = setTimeout(() => setToastMsg(null), 3200);
     return () => clearTimeout(t);
   }, [toastMsg]);
 
@@ -165,21 +164,66 @@ export default function App() {
   const activeMeta = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
 
   useEffect(() => {
-    document.title = `${activeMeta.label} · Sol Household Budget`;
+    document.title = `${activeMeta.label} · Sol`;
   }, [activeMeta]);
 
-  function handleNavigate(tabId, filter = {}) {
+  // Keep browser history in sync so iOS Safari edge-swipe goes back inside Sol
+  useEffect(() => {
+    try {
+      window.history.replaceState({ solTab: 'dashboard', solFilter: {} }, '');
+    } catch {
+      // ignore sandboxed iframe history restrictions
+    }
+    function onPopState(e) {
+      if (e.state && e.state.solTab) {
+        setActiveTab(e.state.solTab);
+        setTxFilter(e.state.solFilter || {});
+        setNavCounter((c) => c + 1);
+        setNavHistory((prev) => prev.slice(0, -1));
+      }
+    }
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleNavigate = useCallback((tabId, filter = {}) => {
+    setNavHistory((prev) => {
+      if (tabId === activeTab && Object.keys(filter).length === 0) return prev;
+      return [...prev.slice(-14), { tab: activeTab, filter: txFilter }];
+    });
     setTxFilter(filter);
     setNavCounter((c) => c + 1);
     setActiveTab(tabId);
+    try {
+      window.history.pushState({ solTab: tabId, solFilter: filter }, '');
+    } catch {
+      // ignore
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }
+  }, [activeTab, txFilter]);
+
+  const handleGoBack = useCallback(() => {
+    setNavHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setActiveTab(last.tab);
+      setTxFilter(last.filter || {});
+      setNavCounter((c) => c + 1);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const edgeSwipe = useEdgeSwipeBack({
+    enabled: navHistory.length > 0,
+    onBack: handleGoBack,
+  });
 
   async function handleSeedDemo() {
     setSeeding(true);
     try {
       const res = await api.seedDemo();
-      notify(res.seeded ? `Loaded ${res.transactions_created} sample household transactions!` : res.message);
+      notify(res.seeded ? `Loaded ${res.transactions_created} sample transactions` : res.message);
       await loadCoreData(month);
     } catch (err) {
       notify(err.message);
@@ -190,6 +234,7 @@ export default function App() {
 
   const unhealthyInstitutions = dashboard?.sync_health?.unhealthy_institutions || [];
   const accounts = dashboard?.accounts || [];
+  const showMonthStepper = MONTH_TABS.has(activeTab);
 
   return (
     <div className="app-shell">
@@ -204,9 +249,10 @@ export default function App() {
           </div>
           <button
             type="button"
-            className="btn btn-subtle btn-sm"
+            className="theme-icon-btn"
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
             title="Toggle Light / Dark Mode"
+            aria-label="Toggle theme"
           >
             {theme === 'dark' ? '☀' : '☾'}
           </button>
@@ -228,7 +274,7 @@ export default function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div>SQLite WAL · Zero Lock-In</div>
+          <div>Portable Exports</div>
           <div style={{ display: 'flex', gap: 8 }}>
             <a href="./api/export/monarch.zip" download style={{ color: 'var(--accent-sol)', textDecoration: 'none', fontWeight: 700 }}>
               Monarch
@@ -239,7 +285,7 @@ export default function App() {
             </a>
             <span>·</span>
             <a href="./api/export/sqlite" download style={{ color: 'var(--ink-secondary)', textDecoration: 'none', fontWeight: 600 }}>
-              Backup DB
+              SQLite
             </a>
           </div>
         </div>
@@ -247,33 +293,47 @@ export default function App() {
 
       <div className="workspace">
         <header className="topbar">
-          <div>
+          <div className="topbar-left">
+            {navHistory.length > 0 && (
+              <button
+                type="button"
+                className="back-icon-btn"
+                onClick={handleGoBack}
+                aria-label="Go back"
+                title="Back (or swipe from left edge)"
+              >
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M15 18l-6-6 6-6" />
+                </svg>
+              </button>
+            )}
             <h1 className="page-heading">{activeMeta.title}</h1>
-            <p className="page-subheading">{activeMeta.subtitle}</p>
           </div>
 
           <div className="topbar-controls">
-            <div className="month-stepper" role="group" aria-label="Selected budget month">
-              <button
-                id="btn-prev-month"
-                type="button"
-                onClick={() => setMonth((m) => shiftMonth(m, -1))}
-                title="Previous month"
-              >
-                ‹
-              </button>
-              <span className="month-label">{formatMonthLabel(month)}</span>
-              <button
-                id="btn-next-month"
-                type="button"
-                onClick={() => setMonth((m) => shiftMonth(m, 1))}
-                title="Next month"
-              >
-                ›
-              </button>
-            </div>
+            {showMonthStepper && (
+              <div className="month-stepper" role="group" aria-label="Selected month">
+                <button
+                  id="btn-prev-month"
+                  type="button"
+                  onClick={() => setMonth((m) => shiftMonth(m, -1))}
+                  title="Previous month"
+                >
+                  ‹
+                </button>
+                <span className="month-label">{formatMonthLabel(month)}</span>
+                <button
+                  id="btn-next-month"
+                  type="button"
+                  onClick={() => setMonth((m) => shiftMonth(m, 1))}
+                  title="Next month"
+                >
+                  ›
+                </button>
+              </div>
+            )}
 
-            {month !== currentMonth && (
+            {showMonthStepper && month !== currentMonth && (
               <button
                 type="button"
                 className="btn btn-subtle btn-sm"
@@ -285,11 +345,12 @@ export default function App() {
 
             <button
               type="button"
-              className="btn btn-subtle btn-sm"
+              className="theme-icon-btn"
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-              title="Toggle theme"
+              title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-label="Toggle theme"
             >
-              {theme === 'dark' ? '☀ Light' : '☾ Dark'}
+              {theme === 'dark' ? '☀' : '☾'}
             </button>
           </div>
         </header>
@@ -299,96 +360,113 @@ export default function App() {
             <section className="sync-banner" role="alert">
               <div>
                 <div className="sync-banner-title">
-                  Bank Sync Attention Needed ({unhealthyInstitutions.length} institution{unhealthyInstitutions.length > 1 ? 's' : ''})
+                  Bank connection needs attention ({unhealthyInstitutions.length})
                 </div>
                 <div className="sync-banner-detail">
-                  {unhealthyInstitutions.map((i) => `${i.name} (${i.status}${i.last_error ? `: ${i.last_error}` : ''})`).join(' · ')}
+                  {unhealthyInstitutions.map((i) => `${i.name}${i.last_error ? ` · ${i.last_error}` : ''}`).join(' · ')}
                 </div>
               </div>
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
-                onClick={() => handleNavigate('settings')}
+                onClick={() => handleNavigate('settings', { subTab: 'plaid' })}
               >
-                Update Mode Re-Auth →
+                Reconnect →
               </button>
             </section>
           )}
 
-          {activeTab === 'dashboard' && (
-            <DashboardView
-              dashboard={dashboard}
-              categoriesTree={categoriesTree}
-              bills={billsList}
-              onNavigate={handleNavigate}
-              onRefresh={() => loadCoreData(month)}
-              onSeedDemo={handleSeedDemo}
-              seeding={seeding}
-              notify={notify}
-            />
-          )}
+          <ErrorBoundary key={`eb-${activeTab}-${navCounter}`} onGoHome={() => handleNavigate('dashboard')}>
+            {activeTab === 'dashboard' && (
+              <DashboardView
+                dashboard={dashboard}
+                categoriesTree={categoriesTree}
+                bills={billsList}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadCoreData(month)}
+                onSeedDemo={handleSeedDemo}
+                seeding={seeding}
+                notify={notify}
+              />
+            )}
 
-          {activeTab === 'budget' && (
-            <BudgetView
-              month={month}
-              budget={dashboard?.budget}
-              categoriesTree={categoriesTree}
-              accounts={accounts}
-              onRefresh={() => loadCoreData(month)}
-              notify={notify}
-              onNavigate={handleNavigate}
-            />
-          )}
+            {activeTab === 'budget' && (
+              <BudgetView
+                month={month}
+                budget={dashboard?.budget}
+                categoriesTree={categoriesTree}
+                accounts={accounts}
+                onRefresh={() => loadCoreData(month)}
+                notify={notify}
+                onNavigate={handleNavigate}
+              />
+            )}
 
-          {activeTab === 'transactions' && (
-            <TransactionsView
-              key={`tx-${navCounter}`}
-              month={month}
-              accounts={accounts}
-              categoriesTree={categoriesTree}
-              bills={billsList}
-              initialFilter={txFilter}
-              onDataChanged={() => loadCoreData(month)}
-              onNavigate={handleNavigate}
-              notify={notify}
-            />
-          )}
+            {activeTab === 'transactions' && (
+              <TransactionsView
+                key={`tx-${navCounter}`}
+                month={month}
+                accounts={accounts}
+                categoriesTree={categoriesTree}
+                bills={billsList}
+                initialFilter={txFilter}
+                onDataChanged={() => loadCoreData(month)}
+                onNavigate={handleNavigate}
+                notify={notify}
+              />
+            )}
 
-          {activeTab === 'reports' && (
-            <ReportsView
-              key={`rep-${navCounter}`}
-              month={month}
-              accounts={accounts}
-              categoriesTree={categoriesTree}
-              bills={billsList}
-              initialFilter={txFilter}
-              onDataChanged={() => loadCoreData(month)}
-              onNavigate={handleNavigate}
-              notify={notify}
-            />
-          )}
+            {activeTab === 'reports' && (
+              <ReportsView
+                key={`rep-${navCounter}`}
+                month={month}
+                accounts={accounts}
+                categoriesTree={categoriesTree}
+                bills={billsList}
+                initialFilter={txFilter}
+                onDataChanged={() => loadCoreData(month)}
+                onNavigate={handleNavigate}
+                notify={notify}
+              />
+            )}
 
-          {activeTab === 'checkin' && (
-            <CheckInImportView
-              accounts={accounts}
-              onDataChanged={() => loadCoreData(month)}
-              notify={notify}
-            />
-          )}
+            {activeTab === 'checkin' && (
+              <CheckInImportView
+                accounts={accounts}
+                onDataChanged={() => loadCoreData(month)}
+                notify={notify}
+              />
+            )}
 
-          {activeTab === 'settings' && (
-            <SettingsView
-              key={`settings-${navCounter}`}
-              initialSubTab={txFilter.subTab || 'categories'}
-              accounts={accounts}
-              categoriesTree={categoriesTree}
-              bills={billsList}
-              onDataChanged={() => loadCoreData(month)}
-              notify={notify}
-            />
-          )}
+            {activeTab === 'settings' && (
+              <SettingsView
+                key={`settings-${navCounter}`}
+                initialSubTab={txFilter.subTab || 'categories'}
+                accounts={accounts}
+                categoriesTree={categoriesTree}
+                bills={billsList}
+                onDataChanged={() => loadCoreData(month)}
+                notify={notify}
+              />
+            )}
+          </ErrorBoundary>
         </main>
       </div>
+
+      {/* Left-Edge Swipe Back Visual Pill */}
+      {edgeSwipe.pullPx > 8 && (
+        <div
+          className={`edge-back-pill ${edgeSwipe.ready ? 'ready' : ''}`}
+          style={{
+            transform: `translate3d(${Math.min(28, edgeSwipe.pullPx * 0.42 - 22)}px, -50%, 0)`,
+            opacity: Math.min(1, edgeSwipe.pullPx / 50),
+          }}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M15 18l-6-6 6-6" />
+          </svg>
+        </div>
+      )}
 
       <nav className="mobile-tabbar" aria-label="Mobile navigation">
         {NAV_ITEMS.map((item) => (

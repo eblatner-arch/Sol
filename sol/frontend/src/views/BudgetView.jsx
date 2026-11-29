@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon, getGroupVisual, getMonthPacePercent } from '../categoryMeta';
 import { PaceProgressBar } from '../components/Charts';
+import SheetModal from '../components/SheetModal';
 
 export default function BudgetView({
   month,
@@ -920,162 +921,155 @@ export default function BudgetView({
         </section>
       )}
 
-      {/* Edit Recurring Bill Modal */}
+      {/* Edit Recurring Bill Sheet */}
       {editingBill && (
-        <div className="modal-backdrop" onClick={() => setEditingBill(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="panel-header">
-              <h2 className="panel-title">Edit Recurring Bill / Subscription</h2>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setEditingBill(null)}>✕</button>
+        <SheetModal title="Edit Recurring Bill" maxWidth={520} onClose={() => setEditingBill(null)}>
+          <form onSubmit={handleSaveBillEdit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="form-grid">
+              <div className="field">
+                <label>Name</label>
+                <input
+                  className="input"
+                  value={editingBill.name}
+                  onChange={(e) => setEditingBill({ ...editingBill, name: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Expected Monthly ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  className="input num"
+                  value={editingBill.expected_amount}
+                  onChange={(e) => setEditingBill({ ...editingBill, expected_amount: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Due Day</label>
+                <input
+                  type="number"
+                  min="1"
+                  max="31"
+                  className="input num"
+                  value={editingBill.due_day}
+                  onChange={(e) => setEditingBill({ ...editingBill, due_day: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Type</label>
+                <select
+                  className="select"
+                  value={editingBill.is_subscription}
+                  onChange={(e) => setEditingBill({ ...editingBill, is_subscription: Number(e.target.value) })}
+                >
+                  <option value={0}>Fixed Bill</option>
+                  <option value={1}>Subscription</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>Report Category</label>
+                <select
+                  className="select"
+                  value={editingBill.category_id}
+                  onChange={(e) => setEditingBill({ ...editingBill, category_id: e.target.value })}
+                >
+                  <option value="">None</option>
+                  {allExpenseCats.map((c) => (
+                    <option key={c.id} value={c.id}>{c.groupName} › {c.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Auto-Match Regex</label>
+                <input
+                  className="input mono"
+                  value={editingBill.match_merchant_regex}
+                  onChange={(e) => setEditingBill({ ...editingBill, match_merchant_regex: e.target.value })}
+                />
+              </div>
             </div>
-            <form onSubmit={handleSaveBillEdit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="form-grid">
-                <div className="field">
-                  <label>Name</label>
-                  <input
-                    className="input"
-                    value={editingBill.name}
-                    onChange={(e) => setEditingBill({ ...editingBill, name: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label>Expected Monthly ($)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    className="input num"
-                    value={editingBill.expected_amount}
-                    onChange={(e) => setEditingBill({ ...editingBill, expected_amount: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label>Due Day</label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="31"
-                    className="input num"
-                    value={editingBill.due_day}
-                    onChange={(e) => setEditingBill({ ...editingBill, due_day: e.target.value })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Type</label>
-                  <select
-                    className="select"
-                    value={editingBill.is_subscription}
-                    onChange={(e) => setEditingBill({ ...editingBill, is_subscription: Number(e.target.value) })}
-                  >
-                    <option value={0}>Fixed Bill</option>
-                    <option value={1}>Subscription</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>Report Category</label>
-                  <select
-                    className="select"
-                    value={editingBill.category_id}
-                    onChange={(e) => setEditingBill({ ...editingBill, category_id: e.target.value })}
-                  >
-                    <option value="">None</option>
-                    {allExpenseCats.map((c) => (
-                      <option key={c.id} value={c.id}>{c.groupName} › {c.name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label>Auto-Match Regex</label>
-                  <input
-                    className="input mono"
-                    value={editingBill.match_merchant_regex}
-                    onChange={(e) => setEditingBill({ ...editingBill, match_merchant_regex: e.target.value })}
-                  />
-                </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDeleteBill(editingBill)}>
+                Delete Bill
+              </button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-subtle" onClick={() => setEditingBill(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary">Save</button>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDeleteBill(editingBill)}>
-                  Delete Bill
-                </button>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="btn btn-subtle" onClick={() => setEditingBill(null)}>Cancel</button>
-                  <button type="submit" className="btn btn-primary">Save Bill</button>
-                </div>
-              </div>
-            </form>
-          </div>
-        </div>
+            </div>
+          </form>
+        </SheetModal>
       )}
 
-      {/* Edit Category / Group Modal */}
+      {/* Edit Category / Group Sheet */}
       {editingCat && (
-        <div className="modal-backdrop" onClick={() => setEditingCat(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="panel-header">
-              <h2 className="panel-title">Edit {editingCat.kind === 'group' ? 'Category Group' : 'Subcategory'}</h2>
-              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setEditingCat(null)}>✕</button>
+        <SheetModal
+          title={editingCat.kind === 'group' ? 'Edit Category Group' : 'Edit Subcategory'}
+          maxWidth={480}
+          onClose={() => setEditingCat(null)}
+        >
+          <form onSubmit={handleSaveCategoryEdit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <div className="field" style={{ width: 76 }}>
+                <label>Icon</label>
+                <input
+                  className="input"
+                  style={{ textAlign: 'center', fontSize: 18 }}
+                  value={editingCat.icon || ''}
+                  onChange={(e) => setEditingCat({ ...editingCat, icon: e.target.value })}
+                />
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label>Name</label>
+                <input
+                  className="input"
+                  value={editingCat.name}
+                  onChange={(e) => setEditingCat({ ...editingCat, name: e.target.value })}
+                  required
+                />
+              </div>
             </div>
-            <form onSubmit={handleSaveCategoryEdit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="form-grid">
-                <div className="field">
-                  <label>Icon / Emoji</label>
-                  <input
-                    className="input"
-                    value={editingCat.icon || ''}
-                    onChange={(e) => setEditingCat({ ...editingCat, icon: e.target.value })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Name</label>
-                  <input
-                    className="input"
-                    value={editingCat.name}
-                    onChange={(e) => setEditingCat({ ...editingCat, name: e.target.value })}
-                    required
-                  />
-                </div>
-                {editingCat.kind === 'sub' && (
-                  <div className="field">
-                    <label>Parent Group</label>
-                    <select
-                      className="select"
-                      value={editingCat.group_id}
-                      onChange={(e) => setEditingCat({ ...editingCat, group_id: e.target.value })}
-                    >
-                      {expenseGroups.map((g) => (
-                        <option key={g.id} value={g.id}>{g.name}</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+            {editingCat.kind === 'sub' && (
+              <div className="field">
+                <label>Parent Group</label>
+                <select
+                  className="select"
+                  value={editingCat.group_id}
+                  onChange={(e) => setEditingCat({ ...editingCat, group_id: e.target.value })}
+                >
+                  {expenseGroups.map((g) => (
+                    <option key={g.id} value={g.id}>{g.name}</option>
+                  ))}
+                </select>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button type="button" className="btn btn-danger btn-sm" onClick={handleDeleteCategoryItem}>
-                    Delete
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-subtle btn-sm"
-                    title="Keep it for transactions & reports, but remove it from the Spending Plan"
-                    onClick={() =>
-                      editingCat.kind === 'group'
-                        ? setGroupPlanVisibility(editingCat.id, editingCat.name, false)
-                        : setCategoryPlanVisibility(editingCat, false)
-                    }
-                  >
-                    Hide from Plan
-                  </button>
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="btn btn-subtle" onClick={() => setEditingCat(null)}>Cancel</button>
-                  <button type="submit" className="btn btn-primary">Save</button>
-                </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6, flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-danger btn-sm" onClick={handleDeleteCategoryItem}>
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  title="Keep it for transactions & reports, remove from Spending Plan"
+                  onClick={() =>
+                    editingCat.kind === 'group'
+                      ? setGroupPlanVisibility(editingCat.id, editingCat.name, false)
+                      : setCategoryPlanVisibility(editingCat, false)
+                  }
+                >
+                  Hide from Plan
+                </button>
               </div>
-            </form>
-          </div>
-        </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-subtle" onClick={() => setEditingCat(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary">Save</button>
+              </div>
+            </div>
+          </form>
+        </SheetModal>
       )}
     </div>
   );

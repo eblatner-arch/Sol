@@ -19,7 +19,7 @@ const FALLBACK_PALETTE = [
 ];
 
 export function getGroupVisual(groupName = '', idx = 0) {
-  const low = groupName.toLowerCase();
+  const low = String(groupName || '').toLowerCase();
   if (low.includes('food') || low.includes('dining')) return GROUP_STYLES.food;
   if (low.includes('entertain')) return GROUP_STYLES.entertainment;
   if (low.includes('hous') || low.includes('home')) return GROUP_STYLES.housing;
@@ -29,7 +29,8 @@ export function getGroupVisual(groupName = '', idx = 0) {
   if (low.includes('travel') || low.includes('vacation') || low.includes('life')) return GROUP_STYLES.travel;
   if (low.includes('income')) return GROUP_STYLES.income;
   if (low.includes('transfer') || low.includes('ignore')) return GROUP_STYLES.transfer;
-  return FALLBACK_PALETTE[idx % FALLBACK_PALETTE.length];
+  const numIdx = typeof idx === 'number' && Number.isFinite(idx) ? Math.abs(Math.trunc(idx)) : 0;
+  return FALLBACK_PALETTE[numIdx % FALLBACK_PALETTE.length];
 }
 
 export function getCategoryIcon(categoryName = '', groupName = '', explicitIcon = null) {
