@@ -1,21 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatMonthLabel, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
-import { useEdgeSwipeBack } from './hooks/useEdgeSwipeBack';
+import { useLeftDrawerSwipe } from './hooks/useLeftDrawerSwipe';
 import BudgetView from './views/BudgetView';
 import CheckInImportView from './views/CheckInImportView';
 import DashboardView from './views/DashboardView';
+import RecurringView from './views/RecurringView';
 import ReportsView from './views/ReportsView';
 import SettingsView from './views/SettingsView';
 import TransactionsView from './views/TransactionsView';
 
-const MONTH_TABS = new Set(['dashboard', 'budget', 'transactions', 'reports']);
+const MONTH_TABS = new Set(['dashboard', 'budget', 'recurring', 'transactions', 'reports']);
 
 const NAV_ITEMS = [
   {
     id: 'dashboard',
     label: 'Home',
-    shortLabel: 'Home',
     title: 'Overview',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -26,7 +26,6 @@ const NAV_ITEMS = [
   {
     id: 'budget',
     label: 'Spending Plan',
-    shortLabel: 'Plan',
     title: 'Spending Plan',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -36,9 +35,21 @@ const NAV_ITEMS = [
     ),
   },
   {
+    id: 'recurring',
+    label: 'Recurring',
+    title: 'Recurring',
+    icon: (
+      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M17 2l4 4-4 4" />
+        <path d="M3 11v-1a4 4 0 014-4h14" />
+        <path d="M7 22l-4-4 4-4" />
+        <path d="M21 13v1a4 4 0 01-4 4H3" />
+      </svg>
+    ),
+  },
+  {
     id: 'transactions',
     label: 'Transactions',
-    shortLabel: 'Activity',
     title: 'Transactions',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -49,7 +60,6 @@ const NAV_ITEMS = [
   {
     id: 'reports',
     label: 'Reports',
-    shortLabel: 'Reports',
     title: 'Reports',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -60,9 +70,8 @@ const NAV_ITEMS = [
   },
   {
     id: 'checkin',
-    label: 'Import',
-    shortLabel: 'Import',
-    title: 'Import & Check-In',
+    label: 'Import & Export',
+    title: 'Import & Export',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" strokeLinecap="round" strokeLinejoin="round" />
@@ -72,7 +81,6 @@ const NAV_ITEMS = [
   {
     id: 'settings',
     label: 'Settings',
-    shortLabel: 'Settings',
     title: 'Settings',
     icon: (
       <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -87,6 +95,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [txFilter, setTxFilter] = useState({});
   const [navHistory, setNavHistory] = useState([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [currentMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [month, setMonth] = useState(currentMonth);
   const [navCounter, setNavCounter] = useState(0);
@@ -167,15 +176,16 @@ export default function App() {
     document.title = `${activeMeta.label} · Sol`;
   }, [activeMeta]);
 
-  // Keep browser history in sync so iOS Safari edge-swipe goes back inside Sol
+  // Sync browser history so native back gestures navigate within Sol
   useEffect(() => {
     try {
       window.history.replaceState({ solTab: 'dashboard', solFilter: {} }, '');
     } catch {
-      // ignore sandboxed iframe history restrictions
+      // ignore
     }
     function onPopState(e) {
       if (e.state && e.state.solTab) {
+        setDrawerOpen(false);
         setActiveTab(e.state.solTab);
         setTxFilter(e.state.solFilter || {});
         setNavCounter((c) => c + 1);
@@ -186,7 +196,22 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  useEffect(() => {
+    if (!drawerOpen) return undefined;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    function onKey(e) {
+      if (e.key === 'Escape') setDrawerOpen(false);
+    }
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [drawerOpen]);
+
   const handleNavigate = useCallback((tabId, filter = {}) => {
+    setDrawerOpen(false);
     setNavHistory((prev) => {
       if (tabId === activeTab && Object.keys(filter).length === 0) return prev;
       return [...prev.slice(-14), { tab: activeTab, filter: txFilter }];
@@ -203,6 +228,7 @@ export default function App() {
   }, [activeTab, txFilter]);
 
   const handleGoBack = useCallback(() => {
+    setDrawerOpen(false);
     setNavHistory((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
@@ -214,9 +240,10 @@ export default function App() {
     });
   }, []);
 
-  const edgeSwipe = useEdgeSwipeBack({
-    enabled: navHistory.length > 0,
-    onBack: handleGoBack,
+  const { dragOffset, drawerWidth } = useLeftDrawerSwipe({
+    isOpen: drawerOpen,
+    onOpen: () => setDrawerOpen(true),
+    onClose: () => setDrawerOpen(false),
   });
 
   async function handleSeedDemo() {
@@ -236,9 +263,13 @@ export default function App() {
   const accounts = dashboard?.accounts || [];
   const showMonthStepper = MONTH_TABS.has(activeTab);
 
-  return (
-    <div className="app-shell">
-      <aside className="sidebar" aria-label="Primary navigation">
+  const drawerVisible = drawerOpen || dragOffset !== null;
+  const openPx = dragOffset !== null ? dragOffset : drawerOpen ? drawerWidth : 0;
+  const drawerProgress = Math.max(0, Math.min(1, openPx / drawerWidth));
+
+  function renderNavContents(isDrawer = false) {
+    return (
+      <>
         <div className="brand-lockup">
           <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
             <img src="./icon-192.png" alt="Sol icon" className="brand-icon" />
@@ -247,22 +278,35 @@ export default function App() {
               <div className="brand-subtitle">Household Finance</div>
             </div>
           </div>
-          <button
-            type="button"
-            className="theme-icon-btn"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            title="Toggle Light / Dark Mode"
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? '☀' : '☾'}
-          </button>
+          {isDrawer ? (
+            <button
+              type="button"
+              className="icon-close-btn"
+              onClick={() => setDrawerOpen(false)}
+              aria-label="Close menu"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+                <path d="M18 6L6 18M6 6l12 12" />
+              </svg>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="theme-icon-btn"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title="Toggle Light / Dark Mode"
+              aria-label="Toggle theme"
+            >
+              {theme === 'dark' ? '☀' : '☾'}
+            </button>
+          )}
         </div>
 
         <nav className="nav-list">
           {NAV_ITEMS.map((item) => (
             <button
-              key={item.id}
-              id={`nav-${item.id}`}
+              key={`${isDrawer ? 'drw-' : ''}${item.id}`}
+              id={isDrawer ? undefined : `nav-${item.id}`}
               type="button"
               className={`nav-btn ${activeTab === item.id ? 'active' : ''}`}
               onClick={() => handleNavigate(item.id)}
@@ -289,20 +333,66 @@ export default function App() {
             </a>
           </div>
         </div>
+      </>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      {/* Desktop Permanent Left Sidebar */}
+      <aside className="sidebar" aria-label="Primary navigation">
+        {renderNavContents(false)}
       </aside>
+
+      {/* Mobile Pull-Out Left Hamburger Drawer */}
+      {drawerVisible && (
+        <div
+          className="drawer-backdrop"
+          style={{
+            backgroundColor: `rgba(8, 11, 18, ${(0.54 * drawerProgress).toFixed(3)})`,
+            transition: dragOffset !== null ? 'none' : 'background-color 0.24s ease',
+          }}
+          onClick={() => setDrawerOpen(false)}
+        >
+          <aside
+            className="mobile-drawer"
+            aria-label="Mobile menu"
+            style={{
+              width: drawerWidth,
+              transform: `translate3d(${openPx - drawerWidth}px, 0, 0)`,
+              transition: dragOffset !== null ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderNavContents(true)}
+          </aside>
+        </div>
+      )}
 
       <div className="workspace">
         <header className="topbar">
           <div className="topbar-left">
+            <button
+              type="button"
+              className="menu-icon-btn"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open menu"
+              title="Open menu (or swipe from left edge)"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                <path d="M4 7h16M4 12h16M4 17h16" />
+              </svg>
+            </button>
+
             {navHistory.length > 0 && (
               <button
                 type="button"
                 className="back-icon-btn"
                 onClick={handleGoBack}
                 aria-label="Go back"
-                title="Back (or swipe from left edge)"
+                title="Back"
               >
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M15 18l-6-6 6-6" />
                 </svg>
               </button>
@@ -395,10 +485,21 @@ export default function App() {
                 month={month}
                 budget={dashboard?.budget}
                 categoriesTree={categoriesTree}
-                accounts={accounts}
                 onRefresh={() => loadCoreData(month)}
                 notify={notify}
                 onNavigate={handleNavigate}
+              />
+            )}
+
+            {activeTab === 'recurring' && (
+              <RecurringView
+                month={month}
+                budget={dashboard?.budget}
+                categoriesTree={categoriesTree}
+                accounts={accounts}
+                onRefresh={() => loadCoreData(month)}
+                onNavigate={handleNavigate}
+                notify={notify}
               />
             )}
 
@@ -452,35 +553,6 @@ export default function App() {
           </ErrorBoundary>
         </main>
       </div>
-
-      {/* Left-Edge Swipe Back Visual Pill */}
-      {edgeSwipe.pullPx > 8 && (
-        <div
-          className={`edge-back-pill ${edgeSwipe.ready ? 'ready' : ''}`}
-          style={{
-            transform: `translate3d(${Math.min(28, edgeSwipe.pullPx * 0.42 - 22)}px, -50%, 0)`,
-            opacity: Math.min(1, edgeSwipe.pullPx / 50),
-          }}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M15 18l-6-6 6-6" />
-          </svg>
-        </div>
-      )}
-
-      <nav className="mobile-tabbar" aria-label="Mobile navigation">
-        {NAV_ITEMS.map((item) => (
-          <button
-            key={`mob-${item.id}`}
-            type="button"
-            className={`mobile-tab-btn ${activeTab === item.id ? 'active' : ''}`}
-            onClick={() => handleNavigate(item.id)}
-          >
-            {item.icon}
-            <span>{item.shortLabel}</span>
-          </button>
-        ))}
-      </nav>
 
       {toastMsg && (
         <div className="toast" role="status" aria-live="polite">

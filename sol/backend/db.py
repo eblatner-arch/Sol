@@ -83,13 +83,17 @@ CREATE TABLE IF NOT EXISTS categories (
 CREATE TABLE IF NOT EXISTS bills (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    expected_amount REAL NOT NULL,       -- Positive monthly planned bill/sub amount
+    expected_amount REAL NOT NULL,       -- Positive planned amount per occurrence
     due_day INTEGER DEFAULT 1,           -- 1..31
+    frequency TEXT NOT NULL DEFAULT 'monthly', -- 'weekly' | 'monthly' | 'yearly' | 'custom_dates'
+    interval_count INTEGER NOT NULL DEFAULT 1, -- e.g. every 1 week, every 2 weeks, every 3 months
+    anchor_date TEXT,                    -- Optional 'YYYY-MM-DD' start/reference due date
+    custom_dates TEXT DEFAULT '[]',      -- JSON list of 'YYYY-MM-DD' dates when frequency='custom_dates'
     category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     match_merchant_regex TEXT,
     is_autopay INTEGER DEFAULT 1,
-    is_subscription INTEGER DEFAULT 0,   -- 0 = Fixed Bill, 1 = Recurring Subscription
+    is_subscription INTEGER DEFAULT 0,   -- 0 = Bill, 1 = Subscription
     is_active INTEGER DEFAULT 1,
     sort_order INTEGER DEFAULT 0,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -458,6 +462,10 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "categories", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")
         _ensure_column(conn, "categories", "icon", "TEXT")
         _ensure_column(conn, "categories", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "bills", "frequency", "TEXT NOT NULL DEFAULT 'monthly'")
+        _ensure_column(conn, "bills", "interval_count", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "bills", "anchor_date", "TEXT")
+        _ensure_column(conn, "bills", "custom_dates", "TEXT DEFAULT '[]'")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")

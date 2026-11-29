@@ -2,17 +2,17 @@ import { useState } from 'react';
 import { formatMoney } from '../api';
 import { getGroupVisual } from '../categoryMeta';
 
-export function PaceProgressBar({ spent = 0, planned = 0, color = 'var(--accent-flex)', pacePct = null }) {
+export function PaceProgressBar({ spent = 0, planned = 0, color = 'var(--accent-sol)', pacePct = null, height = 7 }) {
   const pct =
     planned > 0
       ? Math.min(100, Math.round((spent / planned) * 100))
       : spent > 0
         ? 100
         : 0;
-  const isOver = planned > 0 && spent > planned;
+  const isOver = spent > planned && spent > 0;
 
   return (
-    <div className="progress-track">
+    <div className="progress-track" style={{ height }}>
       <div
         className="progress-fill"
         style={{

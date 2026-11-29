@@ -155,17 +155,6 @@ export default function CategoriesManagerPanel({
     }
   }
 
-  async function toggleCatBucket(cat) {
-    if (cat.budget_bucket !== 'flex' && cat.budget_bucket !== 'fixed') return;
-    const nextBucket = cat.budget_bucket === 'fixed' ? 'flex' : 'fixed';
-    try {
-      await api.updateCategory(cat.id, { budget_bucket: nextBucket });
-      if (onDataChanged) await onDataChanged();
-    } catch (err) {
-      notify(err.message);
-    }
-  }
-
   async function handleDeleteGroup(group) {
     if (!window.confirm(`Delete group "${group.name}" and its categories? Transactions become Uncategorized.`)) return;
     try {
@@ -392,24 +381,7 @@ export default function CategoriesManagerPanel({
                           <div style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {sc.name}
                           </div>
-                          {isExp ? (
-                            <button
-                              type="button"
-                              onClick={() => toggleCatBucket(sc)}
-                              style={{
-                                border: 'none',
-                                background: 'none',
-                                padding: 0,
-                                fontSize: 11.5,
-                                color: 'var(--ink-muted)',
-                                cursor: 'pointer',
-                                fontWeight: 600,
-                              }}
-                              title="Tap to switch Flex / Fixed"
-                            >
-                              {sc.budget_bucket === 'fixed' ? 'Fixed ↻' : 'Flex ↻'}
-                            </button>
-                          ) : (
+                          {!isExp && (
                             <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{sc.budget_bucket}</span>
                           )}
                         </div>
@@ -437,7 +409,7 @@ export default function CategoriesManagerPanel({
                               name: sc.name,
                               icon: scIcon,
                               group_id: grp.id,
-                              budget_bucket: sc.budget_bucket,
+                              budget_bucket: isExp ? 'flex' : sc.budget_bucket,
                             })
                           }
                         >
@@ -558,11 +530,10 @@ export default function CategoriesManagerPanel({
                 <label>Type</label>
                 <select
                   className="select"
-                  value={newCat.budget_bucket}
+                  value={newCat.budget_bucket === 'fixed' ? 'flex' : newCat.budget_bucket}
                   onChange={(e) => setNewCat({ ...newCat, budget_bucket: e.target.value })}
                 >
-                  <option value="flex">Flex Expense</option>
-                  <option value="fixed">Fixed Expense</option>
+                  <option value="flex">Expense</option>
                   <option value="income">Income</option>
                   <option value="transfer">Transfer</option>
                   <option value="ignored">Ignored</option>
@@ -648,11 +619,10 @@ export default function CategoriesManagerPanel({
                   <label>Type</label>
                   <select
                     className="select"
-                    value={editingItem.budget_bucket}
+                    value={editingItem.budget_bucket === 'fixed' ? 'flex' : editingItem.budget_bucket}
                     onChange={(e) => setEditingItem({ ...editingItem, budget_bucket: e.target.value })}
                   >
-                    <option value="flex">Flex Expense</option>
-                    <option value="fixed">Fixed Expense</option>
+                    <option value="flex">Expense</option>
                     <option value="income">Income</option>
                     <option value="transfer">Transfer</option>
                     <option value="ignored">Ignored</option>

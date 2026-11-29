@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import re
 import sqlite3
 import tempfile
@@ -16,9 +17,11 @@ from pydantic import BaseModel, Field
 
 from .budget_service import (
     current_month_str,
+    enrich_bill_metadata,
     get_monthly_budget_view,
     get_net_worth_history,
     get_reports_view,
+    parse_custom_dates,
     upsert_monthly_budget,
 )
 from .config import get_settings
@@ -90,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.5.0",
+    version="1.6.0",
     lifespan=lifespan,
 )
 
@@ -199,6 +202,10 @@ class BillCreatePayload(BaseModel):
     name: str
     expected_amount: float
     due_day: int = Field(default=1, ge=1, le=31)
+    frequency: str = "monthly"  # 'weekly' | 'monthly' | 'yearly' | 'custom_dates'
+    interval_count: int = Field(default=1, ge=1, le=60)
+    anchor_date: Optional[str] = None
+    custom_dates: List[str] = Field(default_factory=list)
     category_id: Optional[int] = None
     account_id: Optional[int] = None
     match_merchant_regex: Optional[str] = None
@@ -212,6 +219,10 @@ class BillUpdatePayload(BaseModel):
     name: Optional[str] = None
     expected_amount: Optional[float] = None
     due_day: Optional[int] = Field(default=None, ge=1, le=31)
+    frequency: Optional[str] = None
+    interval_count: Optional[int] = Field(default=None, ge=1, le=60)
+    anchor_date: Optional[str] = None
+    custom_dates: Optional[List[str]] = None
     category_id: Optional[int] = None
     clear_category: bool = False
     account_id: Optional[int] = None
@@ -1242,7 +1253,7 @@ def api_list_bills():
             ORDER BY b.is_active DESC, b.due_day ASC, b.sort_order ASC, b.id ASC
             """
         ).fetchall()
-    return {"bills": [dict(r) for r in rows]}
+    return {"bills": [enrich_bill_metadata(dict(r)) for r in rows]}
 
 
 @app.post("/api/bills")
@@ -1252,18 +1263,34 @@ def api_create_bill(payload: BillCreatePayload):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    freq = (payload.frequency or "monthly").strip().lower()
+    if freq not in ("weekly", "monthly", "yearly", "custom_dates"):
+        raise HTTPException(status_code=400, detail="Unsupported frequency")
+    anchor = (payload.anchor_date or "").strip()[:10] or None
+    custom_list = parse_custom_dates(payload.custom_dates)
+    due_day = payload.due_day
+    if anchor and due_day == 1:
+        try:
+            due_day = date.fromisoformat(anchor).day
+        except ValueError:
+            pass
+
     with get_db() as conn:
         cur = conn.execute(
             """
             INSERT INTO bills (
-                name, expected_amount, due_day, category_id, account_id,
-                match_merchant_regex, is_autopay, is_subscription, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates,
+                category_id, account_id, match_merchant_regex, is_autopay, is_subscription, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
                 round(abs(float(payload.expected_amount)), 2),
-                payload.due_day,
+                due_day,
+                freq,
+                max(1, int(payload.interval_count)),
+                anchor,
+                json.dumps(custom_list),
                 payload.category_id,
                 payload.account_id,
                 (payload.match_merchant_regex or "").strip() or None,
@@ -1300,6 +1327,20 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             else existing["expected_amount"]
         )
         due_day = payload.due_day if payload.due_day is not None else existing["due_day"]
+        freq = (payload.frequency or existing["frequency"] or "monthly").strip().lower()
+        if freq not in ("weekly", "monthly", "yearly", "custom_dates"):
+            raise HTTPException(status_code=400, detail="Unsupported frequency")
+        interval_count = max(1, int(payload.interval_count if payload.interval_count is not None else (existing["interval_count"] or 1)))
+        anchor_date = (
+            ((payload.anchor_date.strip()[:10]) or None)
+            if payload.anchor_date is not None
+            else existing["anchor_date"]
+        )
+        custom_dates_json = (
+            json.dumps(parse_custom_dates(payload.custom_dates))
+            if payload.custom_dates is not None
+            else (existing["custom_dates"] or "[]")
+        )
         category_id = None if payload.clear_category else (
             payload.category_id if payload.category_id is not None else existing["category_id"]
         )
@@ -1318,7 +1359,8 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
         conn.execute(
             """
             UPDATE bills
-            SET name = ?, expected_amount = ?, due_day = ?, category_id = ?, account_id = ?,
+            SET name = ?, expected_amount = ?, due_day = ?, frequency = ?, interval_count = ?,
+                anchor_date = ?, custom_dates = ?, category_id = ?, account_id = ?,
                 match_merchant_regex = ?, is_autopay = ?, is_subscription = ?, is_active = ?
             WHERE id = ?
             """,
@@ -1326,6 +1368,10 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 name,
                 expected_amount,
                 due_day,
+                freq,
+                interval_count,
+                anchor_date,
+                custom_dates_json,
                 category_id,
                 account_id,
                 match_regex,

@@ -884,3 +884,97 @@ def test_cross_source_dedup_plaid_tombstones_cutoff_and_date_filter(tmp_path: Pa
         assert conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()["c"] == 1
 
 
+def test_recurring_occurrences_weekly_months_years_and_custom_dates(tmp_path: Path, monkeypatch):
+    """
+    Verifies weekly (every 1 & 2 weeks), every-N-months (quarterly), yearly, and custom-date
+    recurring items calculate exact occurrences per month and only affect budgets in months
+    where they actually occur.
+    """
+    from fastapi.testclient import TestClient
+
+    from sol.backend import main
+
+    db_file = tmp_path / "rec_test.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    init_db(str(db_file))
+
+    with TestClient(main.app) as client:
+        # 1. Biweekly lawn care ($50 every 2 weeks starting 2026-11-02 -> occurs Nov 2, Nov 16, Nov 30 = 3x = $150)
+        r = client.post(
+            "/api/bills",
+            json={
+                "name": "Lawn Care",
+                "expected_amount": 50.0,
+                "frequency": "weekly",
+                "interval_count": 2,
+                "anchor_date": "2026-11-02",
+            },
+        )
+        assert r.status_code == 200
+
+        # 2. Quarterly pest control ($120 every 3 months starting 2026-09-10 -> occurs Sep, Dec (NOT Nov!))
+        r = client.post(
+            "/api/bills",
+            json={
+                "name": "Pest Control",
+                "expected_amount": 120.0,
+                "frequency": "monthly",
+                "interval_count": 3,
+                "anchor_date": "2026-09-10",
+            },
+        )
+        assert r.status_code == 200
+
+        # 3. Yearly car tabs ($300 every 1 year on Apr 15 -> NOT Nov, YES Apr 2027)
+        r = client.post(
+            "/api/bills",
+            json={
+                "name": "Car Registration",
+                "expected_amount": 300.0,
+                "frequency": "yearly",
+                "interval_count": 1,
+                "anchor_date": "2026-04-15",
+            },
+        )
+        assert r.status_code == 200
+
+        # 4. Custom dates property tax ($1000 on 2026-04-30 and 2026-11-15 -> YES Nov, NOT Dec)
+        r = client.post(
+            "/api/bills",
+            json={
+                "name": "Property Tax",
+                "expected_amount": 1000.0,
+                "frequency": "custom_dates",
+                "custom_dates": ["2026-04-30", "2026-11-15"],
+            },
+        )
+        assert r.status_code == 200
+
+        # Check November 2026: Lawn Care (3x $50 = $150) + Property Tax ($1000) = $1150; all_recurring has all 4
+        b_nov = client.get("/api/budget?month=2026-11").json()
+        nov_names = {i["name"]: i for i in b_nov["bills_section"]["items"]}
+        assert set(nov_names.keys()) == {"Lawn Care", "Property Tax"}
+        assert nov_names["Lawn Care"]["occurrences_in_month"] == ["2026-11-02", "2026-11-16", "2026-11-30"]
+        assert nov_names["Lawn Care"]["planned_amount"] == 150.0
+        assert nov_names["Property Tax"]["planned_amount"] == 1000.0
+        assert b_nov["waterfall"]["planned_bills_total"] == 1150.0
+        assert len(b_nov["bills_section"]["all_recurring"]) == 4
+
+        # Check December 2026: Lawn Care (Dec 14, Dec 28 = $100) + Pest Control ($120) = $220
+        b_dec = client.get("/api/budget?month=2026-12").json()
+        dec_names = {i["name"]: i for i in b_dec["bills_section"]["items"]}
+        assert set(dec_names.keys()) == {"Lawn Care", "Pest Control"}
+        assert dec_names["Lawn Care"]["planned_amount"] == 100.0
+        assert dec_names["Pest Control"]["planned_amount"] == 120.0
+        assert b_dec["waterfall"]["planned_bills_total"] == 220.0
+
+        # Check April 2027: Car Registration ($300) + Lawn Care
+        b_apr = client.get("/api/budget?month=2027-04").json()
+        apr_names = {i["name"]: i for i in b_apr["bills_section"]["items"]}
+        assert "Car Registration" in apr_names
+        assert apr_names["Car Registration"]["planned_amount"] == 300.0
+
+
+

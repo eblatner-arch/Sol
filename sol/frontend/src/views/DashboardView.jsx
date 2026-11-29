@@ -42,10 +42,12 @@ export default function DashboardView({
 
   const pacePct = getMonthPacePercent(month);
   const daysLeft = getDaysRemainingInMonth(month);
-  const flexLeft = (wf.flex_pool_planned || 0) - (wf.flex_categories_spent || 0);
-  const dailySafe = daysLeft > 0 ? Math.max(0, Math.round(flexLeft / daysLeft)) : 0;
-  const expectedByToday = ((pacePct || 0) / 100) * (wf.flex_pool_planned || 0);
-  const paceDelta = Math.round(expectedByToday - (wf.flex_categories_spent || 0));
+  const catPlanned = wf.total_category_planned || 0;
+  const catSpent = wf.total_category_spent || 0;
+  const catLeft = catPlanned - catSpent;
+  const dailySafe = daysLeft > 0 ? Math.max(0, Math.round(catLeft / daysLeft)) : 0;
+  const expectedByToday = ((pacePct || 0) / 100) * catPlanned;
+  const paceDelta = Math.round(expectedByToday - catSpent);
 
   const groupedAccounts = {};
   activeAccounts.forEach((a) => {
@@ -169,70 +171,67 @@ export default function DashboardView({
             </section>
           )}
 
-          {/* Flexible Spending Pace Card */}
+          {/* Spending Pace Card */}
           <section className="panel">
             <div className="panel-header">
               <div>
-                <h2 className="panel-title">Flexible Spending Pace</h2>
+                <h2 className="panel-title">Spending Pace</h2>
                 <p className="panel-subtitle">
-                  Excludes Top Bills &amp; Subscriptions · Vertical tick marks today ({pacePct}%)
+                  Category budgets · Today is {pacePct}% through the month
                 </p>
               </div>
-              <button type="button" className="btn btn-sm" onClick={() => onNavigate('budget')}>
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('budget')}>
                 Spending Plan →
               </button>
             </div>
-            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 10 }}>
                 <div>
-                  <span className={`num ${flexLeft < 0 ? 'amt-over' : ''}`} style={{ fontSize: 26, fontWeight: 800 }}>
-                    {formatMoney(flexLeft, { decimals: 0 })}
+                  <span className={`num ${catLeft < 0 ? 'amt-over' : ''}`} style={{ fontSize: 24, fontWeight: 800 }}>
+                    {formatMoney(catLeft, { decimals: 0 })}
                   </span>
                   <span style={{ marginLeft: 8, fontSize: 13, color: 'var(--ink-secondary)' }}>
-                    left of {formatMoney(wf.flex_pool_planned || 0, { decimals: 0 })} Flex pool
+                    left of {formatMoney(catPlanned, { decimals: 0 })} budgeted
                   </span>
                 </div>
 
-                {wf.flex_pool_planned > 0 && daysLeft > 0 && (
-                  <span className={`badge ${paceDelta >= 0 ? 'badge-income' : 'badge-fixed'}`}>
+                {catPlanned > 0 && daysLeft > 0 && (
+                  <span className={`badge ${paceDelta >= 0 ? 'badge-income' : 'badge-danger'}`}>
                     {paceDelta >= 0
-                      ? `✓ ${formatMoney(paceDelta, { decimals: 0 })} under target pace`
+                      ? `${formatMoney(paceDelta, { decimals: 0 })} under pace`
                       : `${formatMoney(Math.abs(paceDelta), { decimals: 0 })} ahead of pace`}
                   </span>
                 )}
               </div>
 
               <PaceProgressBar
-                spent={wf.flex_categories_spent || 0}
-                planned={wf.flex_pool_planned || 0}
-                color="var(--accent-flex)"
+                spent={catSpent}
+                planned={catPlanned}
+                color="var(--accent-sol)"
                 pacePct={pacePct}
               />
 
-              {daysLeft > 0 && wf.flex_pool_planned > 0 && (
+              {daysLeft > 0 && catPlanned > 0 && (
                 <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-                  Safe daily discretionary pace: <strong className="num" style={{ color: 'var(--ink-primary)' }}>{formatMoney(dailySafe, { decimals: 0 })}/day</strong> across {daysLeft} remaining days
+                  Safe daily pace: <strong className="num" style={{ color: 'var(--ink-primary)' }}>{formatMoney(dailySafe, { decimals: 0 })}/day</strong> for {daysLeft} days left
                 </div>
               )}
 
-              <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {groups
                   .filter((g) => g.planned_amount > 0 || g.actual_spent > 0)
                   .slice(0, 5)
                   .map((g, idx) => {
                     const vis = getGroupVisual(g.name, idx);
-                    const over = g.planned_amount > 0 && g.actual_spent > g.planned_amount;
+                    const over = g.actual_spent > g.planned_amount && g.actual_spent > 0;
                     return (
-                      <div key={g.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div key={g.id} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                            <span className="squircle-sm" style={{ background: vis.tint }}>{g.icon || vis.icon}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span className="squircle-sm" style={{ background: vis.tint, width: 26, height: 26, fontSize: 13 }}>{g.icon || vis.icon}</span>
                             <span style={{ fontWeight: 700 }}>{g.name}</span>
-                            <span className="badge badge-neutral">
-                              {g.budget_mode === 'group' ? 'Group' : 'Subcats'}
-                            </span>
                           </div>
-                          <span className={`num ${over ? 'amt-over' : ''}`} style={{ fontWeight: 600 }}>
+                          <span className={`num ${over ? 'amt-over' : ''}`} style={{ fontWeight: 650 }}>
                             {formatMoney(g.actual_spent, { decimals: 0 })} / {formatMoney(g.planned_amount, { decimals: 0 })}
                           </span>
                         </div>
@@ -241,6 +240,7 @@ export default function DashboardView({
                           planned={g.planned_amount}
                           color={vis.color}
                           pacePct={pacePct}
+                          height={5}
                         />
                       </div>
                     );

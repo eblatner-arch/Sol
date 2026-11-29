@@ -1152,8 +1152,109 @@ textarea {
   animation: sheetSlideUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.mobile-tabbar {
+/* Compact Spending Plan Styles */
+.plan-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+}
+
+.plan-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compact-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-hairline) 70%, transparent);
+}
+
+.compact-sub-row:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
+.budget-pill-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg-subtle);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 3px 7px;
+  font-size: 13px;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.budget-pill-input:focus-within {
+  border-color: var(--accent-sol);
+  background: var(--bg-paper);
+}
+
+.budget-pill-input span {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.budget-pill-input input {
+  width: 58px;
+  border: none;
+  background: transparent;
+  text-align: right;
+  font-weight: 700;
+  font-size: 13px;
+  padding: 0;
+  outline: none;
+}
+
+/* Pull-Out Left Hamburger Drawer */
+.menu-icon-btn {
   display: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  color: var(--ink-primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.menu-icon-btn:active {
+  transform: scale(0.94);
+}
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.mobile-drawer {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-modal);
+  padding: calc(18px + env(safe-area-inset-top, 0px)) 14px calc(22px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  overflow-y: auto;
+  will-change: transform;
 }
 
 @media (max-width: 920px) {
@@ -1173,40 +1274,52 @@ textarea {
   .sidebar {
     display: none;
   }
+  .menu-icon-btn {
+    display: inline-flex;
+  }
   .topbar {
     padding: 10px 14px;
     min-height: 54px;
   }
   .page-heading {
-    font-size: 18px;
+    font-size: 17.5px;
   }
   .page-subheading {
     display: none;
   }
   .month-stepper .month-label {
-    min-width: 92px;
-    padding: 0 6px;
+    min-width: 88px;
+    padding: 0 5px;
     font-size: 12px;
   }
   .content-container {
-    padding: 14px 14px calc(92px + env(safe-area-inset-bottom, 0px));
-    gap: 14px;
+    padding: 12px 12px calc(32px + env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+  .plan-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 10px;
+  }
+  .plan-summary-grid .plan-metric:nth-child(2),
+  .plan-summary-grid .plan-metric:nth-child(4) {
+    text-align: right;
+    align-items: flex-end;
   }
   .panel-header {
-    padding: 14px 16px;
+    padding: 13px 15px;
   }
   .panel-body {
-    padding: 16px;
+    padding: 15px;
   }
   .kpi-strip {
     grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    gap: 8px;
   }
   .kpi-cell {
-    padding: 13px 14px;
+    padding: 12px 13px;
   }
   .kpi-value {
-    font-size: 19px;
+    font-size: 18px;
   }
   .modal-backdrop {
     align-items: flex-end;
@@ -1222,43 +1335,8 @@ textarea {
     max-height: 92dvh;
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
-  .mobile-tabbar {
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    z-index: 50;
-    display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    background: color-mix(in srgb, var(--bg-paper) 88%, transparent);
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
-    border-top: 1px solid var(--border-hairline);
-    padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
-    gap: 2px;
-  }
-  .mobile-tab-btn {
-    border: none;
-    background: transparent;
-    border-radius: 12px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 3px;
-    padding: 6px 2px;
-    font-size: 10px;
-    font-weight: 650;
-    color: var(--ink-muted);
-    cursor: pointer;
-    transition: color 0.14s ease, background-color 0.14s ease;
-  }
-  .mobile-tab-btn.active {
-    color: var(--accent-sol);
-    background: var(--accent-sol-soft);
-  }
   .toast {
-    bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
     left: 14px;
     right: 14px;
     text-align: center;

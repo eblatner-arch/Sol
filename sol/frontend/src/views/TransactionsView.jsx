@@ -775,9 +775,7 @@ export default function TransactionsView({
                 {[
                   ['', 'All'],
                   ['uncategorized', 'Uncategorized'],
-                  ['bills', 'Bills & Subs'],
-                  ['flex', 'Flex'],
-                  ['fixed', 'Fixed'],
+                  ['bills', 'Recurring'],
                   ['income', 'Income'],
                   ['transfer', 'Transfers'],
                 ].map(([val, lbl]) => (

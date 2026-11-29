@@ -1,10 +1,214 @@
+import calendar
+import json
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 
 def current_month_str() -> str:
     return date.today().strftime("%Y-%m")
+
+
+def parse_custom_dates(raw: Any) -> List[str]:
+    if not raw:
+        return []
+    items: List[Any] = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                items = parsed
+            else:
+                items = [s]
+        except Exception:
+            items = [part.strip() for part in s.split(",") if part.strip()]
+    out = set()
+    for val in items:
+        try:
+            d = date.fromisoformat(str(val).strip()[:10])
+            out.add(d.isoformat())
+        except ValueError:
+            continue
+    return sorted(out)
+
+
+def _clamped_day(year: int, month: int, day: int) -> date:
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, max(1, min(day, last_day)))
+
+
+def _anchor_date_for_bill(bill: Dict[str, Any], fallback_year: int, fallback_month: int) -> date:
+    raw_anchor = (bill.get("anchor_date") or "").strip()
+    if raw_anchor:
+        try:
+            return date.fromisoformat(raw_anchor[:10])
+        except ValueError:
+            pass
+    due_day = int(bill.get("due_day") or 1)
+    return _clamped_day(fallback_year, fallback_month, due_day)
+
+
+def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[str]:
+    """
+    Returns sorted ISO date strings ('YYYY-MM-DD') on which `bill` occurs during `month_str` ('YYYY-MM').
+    Supports:
+      - frequency='weekly'       (every `interval_count` week(s) from anchor_date)
+      - frequency='monthly'      (every `interval_count` month(s) on due_day / anchor_date)
+      - frequency='yearly'       (every `interval_count` year(s) on anchor_date month/day)
+      - frequency='custom_dates' (exact user-picked calendar dates)
+    """
+    try:
+        year = int(month_str[:4])
+        month = int(month_str[5:7])
+    except (ValueError, IndexError):
+        today = date.today()
+        year, month = today.year, today.month
+
+    freq = (bill.get("frequency") or "monthly").strip().lower()
+    interval = max(1, int(bill.get("interval_count") or 1))
+    m_start = date(year, month, 1)
+    m_end = date(year, month, calendar.monthrange(year, month)[1])
+
+    if freq == "custom_dates":
+        return [d for d in parse_custom_dates(bill.get("custom_dates")) if d[:7] == f"{year:04d}-{month:02d}"]
+
+    if freq == "weekly":
+        anchor = _anchor_date_for_bill(bill, year, month)
+        step = interval * 7
+        delta = (m_start - anchor).days
+        if delta >= 0:
+            rem = delta % step
+            first = m_start if rem == 0 else m_start + timedelta(days=step - rem)
+        else:
+            # Target month is before anchor: step backward to keep preview consistent, unless anchor is explicitly set
+            if (bill.get("anchor_date") or "").strip():
+                first = anchor
+            else:
+                rem = (-delta) % step
+                first = m_start + timedelta(days=rem)
+        dates: List[str] = []
+        cur = first
+        while cur <= m_end:
+            if cur >= m_start:
+                dates.append(cur.isoformat())
+            cur += timedelta(days=step)
+        return dates
+
+    if freq == "yearly":
+        anchor = _anchor_date_for_bill(bill, year, month)
+        if month != anchor.month:
+            return []
+        if (bill.get("anchor_date") or "").strip() and year < anchor.year:
+            return []
+        if (year - anchor.year) % interval != 0:
+            return []
+        return [_clamped_day(year, month, anchor.day).isoformat()]
+
+    # Default: monthly (every `interval` month(s))
+    due_day = int(bill.get("due_day") or 1)
+    raw_anchor = (bill.get("anchor_date") or "").strip()
+    if interval == 1:
+        if raw_anchor:
+            try:
+                anc = date.fromisoformat(raw_anchor[:10])
+                if (year, month) < (anc.year, anc.month):
+                    return []
+                due_day = anc.day if not bill.get("due_day") else due_day
+            except ValueError:
+                pass
+        return [_clamped_day(year, month, due_day).isoformat()]
+
+    anchor = _anchor_date_for_bill(bill, year, 1)
+    month_diff = (year - anchor.year) * 12 + (month - anchor.month)
+    if raw_anchor and month_diff < 0:
+        return []
+    if month_diff % interval != 0:
+        return []
+    return [_clamped_day(year, month, anchor.day if raw_anchor else due_day).isoformat()]
+
+
+def get_next_occurrence_date(bill: Dict[str, Any], today: Optional[date] = None) -> Optional[str]:
+    ref = today or date.today()
+    freq = (bill.get("frequency") or "monthly").strip().lower()
+    if freq == "custom_dates":
+        for d in parse_custom_dates(bill.get("custom_dates")):
+            if d >= ref.isoformat():
+                return d
+        return None
+    # Scan up to 36 months ahead for the first occurrence >= ref
+    y, m = ref.year, ref.month
+    ref_iso = ref.isoformat()
+    for _ in range(36):
+        occs = get_bill_occurrences_in_month(bill, f"{y:04d}-{m:02d}")
+        for d in occs:
+            if d >= ref_iso:
+                return d
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return None
+
+
+def compute_monthly_equivalent(bill: Dict[str, Any]) -> float:
+    amt = abs(float(bill.get("expected_amount") or 0.0))
+    freq = (bill.get("frequency") or "monthly").strip().lower()
+    interval = max(1, int(bill.get("interval_count") or 1))
+    if freq == "weekly":
+        return round(amt * (52.0 / (interval * 12.0)), 2)
+    if freq == "yearly":
+        return round(amt / (interval * 12.0), 2)
+    if freq == "custom_dates":
+        dates = parse_custom_dates(bill.get("custom_dates"))
+        if not dates:
+            return 0.0
+        years = {d[:4] for d in dates}
+        return round((amt * len(dates)) / (max(1, len(years)) * 12.0), 2)
+    return round(amt / interval, 2)
+
+
+def format_occurrence_label(bill: Dict[str, Any]) -> str:
+    freq = (bill.get("frequency") or "monthly").strip().lower()
+    interval = max(1, int(bill.get("interval_count") or 1))
+    if freq == "custom_dates":
+        dates = parse_custom_dates(bill.get("custom_dates"))
+        if not dates:
+            return "Custom dates"
+        return f"{len(dates)} custom date{'s' if len(dates) != 1 else ''}"
+    if freq == "weekly":
+        if interval == 1:
+            return "Every week"
+        if interval == 2:
+            return "Every 2 weeks"
+        return f"Every {interval} weeks"
+    if freq == "yearly":
+        if interval == 1:
+            return "Yearly"
+        return f"Every {interval} years"
+    due_day = int(bill.get("due_day") or 1)
+    if interval == 1:
+        return f"Monthly · Day {due_day}"
+    if interval == 3:
+        return "Quarterly"
+    if interval == 6:
+        return "Every 6 months"
+    return f"Every {interval} months"
+
+
+def enrich_bill_metadata(bill: Dict[str, Any], today: Optional[date] = None) -> Dict[str, Any]:
+    out = dict(bill)
+    out["frequency"] = (out.get("frequency") or "monthly").strip().lower()
+    out["interval_count"] = max(1, int(out.get("interval_count") or 1))
+    out["custom_dates"] = parse_custom_dates(out.get("custom_dates"))
+    out["occurrence_label"] = format_occurrence_label(out)
+    out["next_due_date"] = get_next_occurrence_date(out, today=today)
+    out["monthly_equivalent"] = compute_monthly_equivalent(out)
+    return out
 
 
 def _resolve_budget_targets(conn: sqlite3.Connection, month: str) -> Dict[Tuple[str, int, int, int, str], float]:
@@ -158,46 +362,66 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     ).fetchall()
 
     bills_checklist: List[Dict[str, Any]] = []
+    all_recurring: List[Dict[str, Any]] = []
     planned_bills_total = 0.0
     actual_bills_paid = 0.0
     remaining_unpaid_bills = 0.0
+    monthly_avg_recurring = 0.0
 
     for b_row in bill_rows:
-        b = dict(b_row)
+        b = enrich_bill_metadata(dict(b_row))
         bid = int(b["id"])
+        occurrences = get_bill_occurrences_in_month(b, target_month)
+        occurs_this_month = len(occurrences) > 0
         override_amt = targets.get(("bill", 0, 0, bid, ""))
-        planned_amt = round(override_amt if override_amt is not None else float(b["expected_amount"]), 2)
+        if override_amt is not None:
+            planned_amt = round(override_amt, 2)
+        else:
+            planned_amt = round(float(b["expected_amount"]) * len(occurrences), 2)
+
         matched = bill_txs_by_bill_id.get(bid, [])
         paid_amt = round(max(0.0, sum(-float(t["amount"]) for t in matched)), 2)
-        is_paid = len(matched) > 0
+        is_paid = (len(matched) >= len(occurrences)) if occurs_this_month else (len(matched) > 0)
 
-        planned_bills_total += planned_amt
-        actual_bills_paid += paid_amt
-        if not is_paid:
-            remaining_unpaid_bills += planned_amt
+        monthly_avg_recurring += float(b["monthly_equivalent"])
 
-        bills_checklist.append(
-            {
-                "id": bid,
-                "name": b["name"],
-                "expected_amount": float(b["expected_amount"]),
-                "planned_amount": planned_amt,
-                "actual_paid": paid_amt,
-                "is_paid": is_paid,
-                "paid_date": matched[0]["tx_date"] if matched else None,
-                "due_day": b["due_day"],
-                "category_id": b["category_id"],
-                "category_name": b["category_name"],
-                "category_icon": b["category_icon"],
-                "category_group_name": b["category_group_name"],
-                "account_id": b["account_id"],
-                "account_name": b["account_name"],
-                "match_merchant_regex": b["match_merchant_regex"],
-                "is_autopay": bool(b["is_autopay"]),
-                "is_subscription": bool(b["is_subscription"]),
-                "matched_tx_count": len(matched),
-            }
-        )
+        item = {
+            "id": bid,
+            "name": b["name"],
+            "expected_amount": float(b["expected_amount"]),
+            "planned_amount": planned_amt,
+            "actual_paid": paid_amt,
+            "is_paid": is_paid,
+            "paid_date": matched[0]["tx_date"] if matched else None,
+            "due_day": b["due_day"],
+            "frequency": b["frequency"],
+            "interval_count": b["interval_count"],
+            "anchor_date": b.get("anchor_date"),
+            "custom_dates": b["custom_dates"],
+            "occurrence_label": b["occurrence_label"],
+            "occurrences_in_month": occurrences,
+            "occurs_this_month": occurs_this_month,
+            "next_due_date": b["next_due_date"],
+            "monthly_equivalent": b["monthly_equivalent"],
+            "category_id": b["category_id"],
+            "category_name": b["category_name"],
+            "category_icon": b["category_icon"],
+            "category_group_name": b["category_group_name"],
+            "account_id": b["account_id"],
+            "account_name": b["account_name"],
+            "match_merchant_regex": b["match_merchant_regex"],
+            "is_autopay": bool(b["is_autopay"]),
+            "is_subscription": bool(b["is_subscription"]),
+            "matched_tx_count": len(matched),
+        }
+        all_recurring.append(item)
+
+        if occurs_this_month or len(matched) > 0:
+            planned_bills_total += planned_amt
+            actual_bills_paid += paid_amt
+            if not is_paid and planned_amt > paid_amt:
+                remaining_unpaid_bills += round(planned_amt - paid_amt, 2)
+            bills_checklist.append(item)
 
     adhoc_bills_paid = round(max(0.0, sum(-float(t["amount"]) for t in unlinked_bill_txs)), 2)
     if adhoc_bills_paid > 0:
@@ -385,6 +609,8 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         },
         "bills_section": {
             "items": bills_checklist,
+            "all_recurring": all_recurring,
+            "monthly_average_total": round(monthly_avg_recurring, 2),
             "adhoc_bill_transactions": unlinked_bill_txs,
             "adhoc_bills_paid": adhoc_bills_paid,
         },

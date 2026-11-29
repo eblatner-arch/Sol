@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.0
+- **Dedicated Recurring Tab & Flexible Occurrence Schedules:** New `Recurring` screen supporting weekly, every N weeks, monthly, every N months (quarterly, semi-annual), yearly, every N years, and exact picked calendar dates (`custom_dates`). Monthly budgets automatically calculate exact occurrences for each month so non-monthly bills only count in months they actually occur.
+- **Pull-Out Left Hamburger Menu (No Bottom Bar):** Moved mobile navigation from the bottom tab bar to a top-left hamburger menu (`☰`) that also pulls out interactively by swiping right from the left edge (and closes by swiping left), freeing up the full bottom of the screen.
+- **Compact Spending Plan & Zero Fixed/Flex:** Redesigned Spending Plan cards to be 3x more compact with zero wasted vertical space, fixed over-budget red formatting when spent exceeds $0 budget, and removed the Fixed vs Flex category/group distinction across the app.
+
 ## 1.5.0
 - **Fixed Settings Blank Screen Crash:** Fixed `getGroupVisual` crashing with `NaN` index on custom/imported category groups (e.g., Monarch `Bills & Utilities` / `Financial & Taxes`) and added a global React `ErrorBoundary` so no screen can ever blank out.
 - **Refined Calm Fintech UI:** Warm stone light theme & deep layered charcoal dark theme, tabular sans numerals, streamlined single-row mobile header (hiding month picker on Import/Settings), pill rails, progressive disclosure (collapsing Add Account / New Rule / Create Category forms until needed), and touch-friendly Account cards instead of cramped horizontal tables.
