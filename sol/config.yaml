@@ -1,0 +1,32 @@
+name: "Sol Household Budget"
+version: "1.2.0"
+slug: "sol"
+description: "Self-hosted household budget, CSV ledger, top bills & subscriptions, custom category groups, and Plaid sync."
+url: "https://github.com/eblatner-arch/Sol"
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: application
+boot: auto
+ports:
+  8000/tcp: 8000
+ports_description:
+  8000/tcp: "Sol Web UI & API (target for Cloudflare Tunnel)"
+webui: "http://[HOST]:[PORT:8000]"
+options:
+  plaid_client_id: ""
+  plaid_secret: ""
+  plaid_env: "production"
+  sync_enabled: true
+  sync_hour: 3
+  sync_minute: 17
+  timezone: "America/Los_Angeles"
+schema:
+  plaid_client_id: "str?"
+  plaid_secret: "password?"
+  plaid_env: "list(production|sandbox)"
+  sync_enabled: "bool"
+  sync_hour: "int(0,23)"
+  sync_minute: "int(0,59)"
+  timezone: "str?"

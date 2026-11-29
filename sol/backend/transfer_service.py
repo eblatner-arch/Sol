@@ -1,0 +1,193 @@
+import sqlite3
+from datetime import datetime
+from typing import Any, Dict, List
+
+
+def _days_between(d1: str, d2: str) -> int:
+    try:
+        dt1 = datetime.strptime(d1[:10], "%Y-%m-%d")
+        dt2 = datetime.strptime(d2[:10], "%Y-%m-%d")
+        return abs((dt1 - dt2).days)
+    except Exception:
+        return 999
+
+
+def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[str, int]:
+    """
+    Automatically detects and links matching opposite-sign transfer pairs across distinct accounts
+    (e.g., -$1,350.00 from Joint Checking and +$1,350.00 on Sapphire Credit Card within 5 days).
+    Respects `transfer_unlinked = 1` so manually unlinked pairs are never re-linked automatically!
+    """
+    candidates = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT t.id, t.account_id, a.account_type, t.tx_date, t.amount, t.merchant_raw, t.merchant_clean,
+                   t.is_transfer, t.is_bill, t.bill_id, t.transfer_peer_tx_id, COALESCE(t.transfer_unlinked, 0) AS unlinked
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE COALESCE(t.is_split_parent, 0) = 0
+              AND t.is_hidden = 0
+              AND t.transfer_peer_tx_id IS NULL
+              AND COALESCE(t.transfer_unlinked, 0) = 0
+              AND COALESCE(t.is_bill, 0) = 0
+              AND t.bill_id IS NULL
+              AND t.amount != 0
+            ORDER BY t.tx_date DESC, t.id DESC
+            """
+        ).fetchall()
+    ]
+
+    outflows = [t for t in candidates if float(t["amount"]) < 0]
+    inflows = [t for t in candidates if float(t["amount"]) > 0]
+
+    used_ids = set()
+    linked_pairs = 0
+
+    transfer_keywords = (
+        "payment", "autopay", "pymt", "transfer", "xfer", "online banking transfer",
+        "thank you", "ach pmt", "crd autopay", "zelle", "epayment", "venmo cashout",
+    )
+
+    for out_tx in outflows:
+        if out_tx["id"] in used_ids:
+            continue
+        target_abs = round(abs(float(out_tx["amount"])), 2)
+
+        best_match = None
+        best_score = 999
+
+        for in_tx in inflows:
+            if in_tx["id"] in used_ids:
+                continue
+            if int(in_tx["account_id"]) == int(out_tx["account_id"]):
+                continue
+            if abs(round(float(in_tx["amount"]), 2) - target_abs) > 0.009:
+                continue
+
+            gap = _days_between(out_tx["tx_date"], in_tx["tx_date"])
+            if gap > max_day_gap:
+                continue
+
+            combined_text = (
+                f"{out_tx['merchant_raw'] or ''} {out_tx['merchant_clean'] or ''} "
+                f"{in_tx['merchant_raw'] or ''} {in_tx['merchant_clean'] or ''}"
+            ).lower()
+            cross_acct_transfer_shape = (
+                out_tx["account_type"] in ("checking", "savings")
+                and in_tx["account_type"] in ("credit", "savings", "investment", "loan", "checking")
+                and target_abs >= 25.0
+            )
+            has_hint = (
+                bool(out_tx["is_transfer"])
+                or bool(in_tx["is_transfer"])
+                or any(kw in combined_text for kw in transfer_keywords)
+                or cross_acct_transfer_shape
+            )
+            if not has_hint:
+                continue
+
+            if gap < best_score:
+                best_score = gap
+                best_match = in_tx
+
+        if best_match is not None:
+            oid = int(out_tx["id"])
+            iid = int(best_match["id"])
+            used_ids.add(oid)
+            used_ids.add(iid)
+            conn.execute(
+                "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ? WHERE id = ?",
+                (iid, oid),
+            )
+            conn.execute(
+                "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ? WHERE id = ?",
+                (oid, iid),
+            )
+            linked_pairs += 1
+
+    return {"linked_pairs": linked_pairs}
+
+
+def find_transfer_candidates(conn: sqlite3.Connection, tx_id: int, max_day_gap: int = 10) -> List[Dict[str, Any]]:
+    """Returns opposite-sign transactions on other accounts near `tx_id` for 1-tap manual linking."""
+    tx = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    if not tx:
+        return []
+
+    target_signed = round(-float(tx["amount"]), 2)
+    rows = conn.execute(
+        """
+        SELECT t.id, t.account_id, a.name AS account_name, t.tx_date, t.amount,
+               t.merchant_clean, t.merchant_raw, t.transfer_peer_tx_id
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE t.id != ?
+          AND t.account_id != ?
+          AND COALESCE(t.is_split_parent, 0) = 0
+          AND ABS(t.amount - ?) < 0.02
+        ORDER BY ABS(julianday(t.tx_date) - julianday(?)) ASC
+        LIMIT 10
+        """,
+        (tx_id, tx["account_id"], target_signed, tx["tx_date"]),
+    ).fetchall()
+
+    out = []
+    for r in rows:
+        d = dict(r)
+        if _days_between(tx["tx_date"], d["tx_date"]) <= max_day_gap:
+            out.append(d)
+    return out
+
+
+def link_transfer_pair(conn: sqlite3.Connection, tx_id: int, peer_tx_id: int) -> Dict[str, Any]:
+    tx1 = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    tx2 = conn.execute("SELECT * FROM transactions WHERE id = ?", (peer_tx_id,)).fetchone()
+    if not tx1 or not tx2:
+        raise ValueError("Both transactions must exist to link a transfer.")
+    if int(tx1["account_id"]) == int(tx2["account_id"]):
+        raise ValueError("Linked transfers must be between two different accounts.")
+
+    # Unlink any previous peers cleanly first
+    for old_peer in (tx1["transfer_peer_tx_id"], tx2["transfer_peer_tx_id"]):
+        if old_peer:
+            conn.execute(
+                "UPDATE transactions SET transfer_peer_tx_id = NULL WHERE id = ?",
+                (old_peer,),
+            )
+
+    conn.execute(
+        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_unlinked = 0 WHERE id = ?",
+        (peer_tx_id, tx_id),
+    )
+    conn.execute(
+        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_unlinked = 0 WHERE id = ?",
+        (tx_id, peer_tx_id),
+    )
+    return {"linked": [tx_id, peer_tx_id]}
+
+
+def unlink_transfer_pair(conn: sqlite3.Connection, tx_id: int) -> Dict[str, Any]:
+    """
+    Unlinks a transfer pair and marks `transfer_unlinked = 1` on both rows so future syncs
+    or auto-match runs never re-link them automatically!
+    """
+    tx = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    if not tx:
+        raise ValueError("Transaction not found.")
+
+    peer_id = tx["transfer_peer_tx_id"]
+    unlinked_ids = [tx_id]
+
+    conn.execute(
+        "UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id = ?",
+        (tx_id,),
+    )
+    if peer_id is not None:
+        conn.execute(
+            "UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id = ?",
+            (int(peer_id),),
+        )
+        unlinked_ids.append(int(peer_id))
+
+    return {"unlinked_ids": unlinked_ids}

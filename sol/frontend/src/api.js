@@ -1,0 +1,173 @@
+const API_BASE = './api';
+
+async function request(path, options = {}) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: options.body instanceof FormData
+      ? undefined
+      : { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+
+  if (!res.ok) {
+    let detail = `Request failed (${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson?.detail) detail = errJson.detail;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+export const api = {
+  getHealth: () => request('/health'),
+  seedDemo: () => request('/demo/seed', { method: 'POST' }),
+  resetData: () => request('/demo/reset', { method: 'POST' }),
+
+  getDashboard: (month) => request(`/dashboard${month ? `?month=${encodeURIComponent(month)}` : ''}`),
+  getBudget: (month) => request(`/budget${month ? `?month=${encodeURIComponent(month)}` : ''}`),
+  putBudgetTarget: (payload) =>
+    request('/budget/target', { method: 'PUT', body: JSON.stringify(payload) }),
+
+  getCategories: () => request('/categories'),
+  createCategoryGroup: (payload) =>
+    request('/category-groups', { method: 'POST', body: JSON.stringify(payload) }),
+  updateCategoryGroup: (id, payload) =>
+    request(`/category-groups/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteCategoryGroup: (id) =>
+    request(`/category-groups/${id}`, { method: 'DELETE' }),
+
+  createCategory: (payload) =>
+    request('/categories', { method: 'POST', body: JSON.stringify(payload) }),
+  updateCategory: (id, payload) =>
+    request(`/categories/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteCategory: (id) =>
+    request(`/categories/${id}`, { method: 'DELETE' }),
+
+  getBills: () => request('/bills'),
+  createBill: (payload) =>
+    request('/bills', { method: 'POST', body: JSON.stringify(payload) }),
+  updateBill: (id, payload) =>
+    request(`/bills/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteBill: (id) =>
+    request(`/bills/${id}`, { method: 'DELETE' }),
+
+  getTransactions: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/transactions${suffix}`);
+  },
+  createTransaction: (payload) =>
+    request('/transactions', { method: 'POST', body: JSON.stringify(payload) }),
+  updateTransaction: (id, payload) =>
+    request(`/transactions/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteTransaction: (id) =>
+    request(`/transactions/${id}`, { method: 'DELETE' }),
+  splitTransaction: (id, payload) =>
+    request(`/transactions/${id}/split`, { method: 'POST', body: JSON.stringify(payload) }),
+  unsplitTransaction: (id) =>
+    request(`/transactions/${id}/unsplit`, { method: 'POST' }),
+  bulkUpdateTransactions: (payload) =>
+    request('/transactions/bulk', { method: 'POST', body: JSON.stringify(payload) }),
+  reviewAllTransactions: (month) =>
+    request(`/transactions/review-all${month ? `?month=${encodeURIComponent(month)}` : ''}`, { method: 'POST' }),
+
+  getMerchantSummary: (txId) => request(`/transactions/${txId}/merchant-summary`),
+  getTransferCandidates: (txId) => request(`/transactions/${txId}/transfer-candidates`),
+  linkTransfer: (txId, peerTxId) =>
+    request(`/transactions/${txId}/link-transfer`, {
+      method: 'POST',
+      body: JSON.stringify({ peer_tx_id: peerTxId }),
+    }),
+  unlinkTransfer: (txId) =>
+    request(`/transactions/${txId}/unlink-transfer`, { method: 'POST' }),
+  autoLinkTransfers: () =>
+    request('/transfers/auto-link', { method: 'POST' }),
+
+  getMerchants: () => request('/merchants'),
+  renameMerchant: (payload) =>
+    request('/merchants/rename', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getRules: () => request('/rules'),
+  createRule: (payload) =>
+    request('/rules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateRule: (id, payload) =>
+    request(`/rules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteRule: (id) =>
+    request(`/rules/${id}`, { method: 'DELETE' }),
+  previewRule: (payload) =>
+    request('/rules/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  applyRules: (onlyUncategorized = false) =>
+    request(`/rules/apply?only_uncategorized=${onlyUncategorized}`, { method: 'POST' }),
+
+  getReports: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    return request(`/reports?${qs.toString()}`);
+  },
+
+  getAccounts: () => request('/accounts'),
+  createAccount: (payload) =>
+    request('/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAccount: (id, payload) =>
+    request(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteAccount: (id) =>
+    request(`/accounts/${id}`, { method: 'DELETE' }),
+  submitBalanceCheckin: (payload) =>
+    request('/balances/checkin', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getInstitutions: () => request('/institutions'),
+  savePlaidSettings: (payload) =>
+    request('/settings/plaid', { method: 'PUT', body: JSON.stringify(payload) }),
+  createPlaidLinkToken: (payload) =>
+    request('/plaid/link-token', { method: 'POST', body: JSON.stringify(payload) }),
+  exchangePlaidToken: (payload) =>
+    request('/plaid/exchange', { method: 'POST', body: JSON.stringify(payload) }),
+  simulatePlaid: (payload) =>
+    request('/plaid/simulate', { method: 'POST', body: JSON.stringify(payload) }),
+  completeReauthSync: (instId) =>
+    request(`/institutions/${instId}/mark-reauth-complete`, { method: 'POST' }),
+  runSync: (payload = {}) =>
+    request('/sync/run', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getCsvPresets: () => request('/csv/presets'),
+  previewCsv: (formData) =>
+    request('/csv/preview', { method: 'POST', body: formData }),
+  commitCsv: (formData) =>
+    request('/csv/commit', { method: 'POST', body: formData }),
+  importBalancesCsv: (formData) =>
+    request('/csv/balances', { method: 'POST', body: formData }),
+};
+
+export function formatMoney(value, { signed = false, decimals = 2 } = {}) {
+  const num = Number(value || 0);
+  const absFormatted = Math.abs(num).toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+  if (num < 0) return `-$${absFormatted}`;
+  if (signed && num > 0) return `+$${absFormatted}`;
+  return `$${absFormatted}`;
+}
+
+export function formatMonthLabel(monthStr) {
+  if (!monthStr || !monthStr.includes('-')) return monthStr || '';
+  const [y, m] = monthStr.split('-').map(Number);
+  const d = new Date(y, m - 1, 1);
+  return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+
+export function shiftMonth(monthStr, delta) {
+  const [y, m] = monthStr.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  const ny = d.getFullYear();
+  const nm = String(d.getMonth() + 1).padStart(2, '0');
+  return `${ny}-${nm}`;
+}

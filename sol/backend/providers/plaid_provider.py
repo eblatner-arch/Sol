@@ -1,0 +1,359 @@
+import json
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from ..config import Settings, get_settings
+from .base import (
+    NormalizedAccount,
+    NormalizedTransaction,
+    ProviderSyncResult,
+    SyncProvider,
+)
+
+
+class PlaidBillingGuardrailError(RuntimeError):
+    """Raised if code ever attempts to call a per-call paid Plaid endpoint or forbidden product."""
+
+
+class PlaidApiError(RuntimeError):
+    def __init__(self, message: str, error_code: Optional[str] = None, error_type: Optional[str] = None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.error_type = error_type
+
+
+# STRICT PLAID BILLING GUARDRAILS (Spec Section 3):
+# NEVER permit /accounts/balance/get ($0.10/call), /transactions/refresh ($0.12/call),
+# /investments/refresh ($0.12/call), Auth ($1.50), Identity ($1.50), Liabilities ($0.20/mo),
+# or Recurring Transactions ($0.15/mo).
+ALLOWED_PLAID_ENDPOINTS = frozenset(
+    {
+        "/link/token/create",
+        "/item/public_token/exchange",
+        "/transactions/sync",
+        "/investments/holdings/get",
+        "/accounts/get",
+    }
+)
+
+FORBIDDEN_PLAID_ENDPOINTS = frozenset(
+    {
+        "/accounts/balance/get",
+        "/transactions/refresh",
+        "/investments/refresh",
+        "/auth/get",
+        "/identity/get",
+        "/liabilities/get",
+        "/transactions/recurring/get",
+        "/item/remove",  # Blocked on Trial: removing an Item does NOT restore the 10-Item lifetime slot!
+    }
+)
+
+ALLOWED_PLAID_PRODUCTS = frozenset({"transactions", "investments"})
+REAUTH_ERROR_CODES = frozenset(
+    {
+        "ITEM_LOGIN_REQUIRED",
+        "PENDING_EXPIRATION",
+        "PENDING_DISCONNECT",
+        "USER_PERMISSION_REVOKED",
+        "USER_SETUP_REQUIRED",
+    }
+)
+
+
+def map_plaid_account_type(plaid_type: str, plaid_subtype: Optional[str]) -> str:
+    t = (plaid_type or "").lower()
+    st = (plaid_subtype or "").lower()
+    if t == "depository":
+        if "saving" in st or "money market" in st or "cd" in st or "hsa" in st:
+            return "savings"
+        return "checking"
+    if t == "credit":
+        return "credit"
+    if t == "investment" or t == "brokerage":
+        return "investment"
+    if t == "loan":
+        return "loan"
+    return "asset"
+
+
+def normalize_plaid_balance(raw_current: Optional[float], account_type: str) -> float:
+    val = float(raw_current or 0.0)
+    # Plaid reports credit card and loan owed balances as positive numbers.
+    # Sol schema stores liabilities/credit owed as negative numbers for accurate Net Worth!
+    if account_type in ("credit", "loan"):
+        return round(-val, 2) if val != 0 else 0.0
+    return round(val, 2)
+
+
+def normalize_plaid_tx_amount(plaid_amount: float) -> float:
+    # Plaid convention: positive = outflow/expense, negative = inflow/deposit/refund.
+    # Sol convention: negative = outflow/expense, positive = inflow/deposit!
+    flipped = round(-float(plaid_amount), 2)
+    return 0.0 if flipped == 0.0 else flipped
+
+
+class PlaidProvider(SyncProvider):
+    provider_name = "plaid"
+
+    def __init__(self, settings: Optional[Settings] = None, http_client: Optional[httpx.Client] = None):
+        self.settings = settings or get_settings()
+        self._client = http_client
+
+    @property
+    def base_url(self) -> str:
+        env = (self.settings.plaid_env or "production").lower()
+        if env == "sandbox":
+            return "https://sandbox.plaid.com"
+        return "https://production.plaid.com"
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.settings.plaid_client_id and self.settings.plaid_secret)
+
+    def _assert_endpoint_allowed(self, endpoint: str) -> None:
+        if endpoint in FORBIDDEN_PLAID_ENDPOINTS or endpoint not in ALLOWED_PLAID_ENDPOINTS:
+            raise PlaidBillingGuardrailError(
+                f"Blocked Plaid endpoint '{endpoint}'. Strictly restricted to {sorted(ALLOWED_PLAID_ENDPOINTS)} "
+                "to prevent per-call balance/refresh fees and 10-Item Trial slot loss."
+            )
+
+    def _assert_products_allowed(self, products: List[str]) -> None:
+        if not products or len(products) != 1:
+            raise PlaidBillingGuardrailError(
+                "Each Plaid Link token must request strictly ONE product: ['transactions'] or ['investments']."
+            )
+        for p in products:
+            if p not in ALLOWED_PLAID_PRODUCTS:
+                raise PlaidBillingGuardrailError(
+                    f"Blocked Plaid product '{p}'. Allowed products: {sorted(ALLOWED_PLAID_PRODUCTS)}."
+                )
+
+    def _post(self, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._assert_endpoint_allowed(endpoint)
+        if not self.is_configured:
+            raise PlaidApiError(
+                "Plaid credentials are not configured. Set PLAID_CLIENT_ID and PLAID_SECRET in Add-on options or env."
+            )
+
+        body = {
+            "client_id": self.settings.plaid_client_id,
+            "secret": self.settings.plaid_secret,
+            **payload,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Plaid-Version": "2020-09-14",
+        }
+
+        if self._client is not None:
+            resp = self._client.post(f"{self.base_url}{endpoint}", json=body, headers=headers, timeout=30.0)
+        else:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(f"{self.base_url}{endpoint}", json=body, headers=headers)
+
+        data = resp.json() if resp.content else {}
+        if resp.status_code >= 400:
+            err_code = data.get("error_code")
+            err_type = data.get("error_type")
+            msg = data.get("display_message") or data.get("error_message") or f"HTTP {resp.status_code}"
+            raise PlaidApiError(msg, error_code=err_code, error_type=err_type)
+        return data
+
+    def create_link_token(
+        self,
+        client_user_id: str = "sol-household",
+        product_scope: str = "transactions",
+        access_token_for_update: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Creates a Plaid Link token.
+        - New connection: strictly scoped to ['transactions'] OR ['investments'].
+        - Update Mode (re-auth): passes `access_token` with NO `products` array so zero new Item slots are used.
+        """
+        payload: Dict[str, Any] = {
+            "user": {"client_user_id": client_user_id},
+            "client_name": "Sol Household Budget",
+            "country_codes": ["US"],
+            "language": "en",
+        }
+        if access_token_for_update:
+            payload["access_token"] = access_token_for_update
+        else:
+            products = [product_scope]
+            self._assert_products_allowed(products)
+            payload["products"] = products
+            if product_scope == "transactions":
+                payload["transactions"] = {"days_requested": 730}
+
+        resp = self._post("/link/token/create", payload)
+        return {
+            "link_token": resp["link_token"],
+            "expiration": resp.get("expiration"),
+            "mode": "update" if access_token_for_update else "create",
+            "product_scope": product_scope,
+        }
+
+    def exchange_public_token(self, public_token: str) -> Dict[str, str]:
+        resp = self._post("/item/public_token/exchange", {"public_token": public_token})
+        return {
+            "access_token": resp["access_token"],
+            "item_id": resp["item_id"],
+        }
+
+    def fetch_free_accounts(self, access_token: str) -> List[NormalizedAccount]:
+        """
+        Calls FREE /accounts/get ($0) to read cached daily balances.
+        NEVER calls /accounts/balance/get ($0.10/call).
+        """
+        resp = self._post("/accounts/get", {"access_token": access_token})
+        out: List[NormalizedAccount] = []
+        for acct in resp.get("accounts", []):
+            acct_type = map_plaid_account_type(acct.get("type", ""), acct.get("subtype"))
+            balances = acct.get("balances") or {}
+            norm_current = normalize_plaid_balance(balances.get("current"), acct_type)
+            avail_raw = balances.get("available")
+            limit_raw = balances.get("limit")
+            out.append(
+                NormalizedAccount(
+                    external_account_id=acct["account_id"],
+                    name=acct.get("name") or acct.get("official_name") or "Account",
+                    official_name=acct.get("official_name"),
+                    mask=acct.get("mask"),
+                    account_type=acct_type,
+                    current_balance=norm_current,
+                    available_balance=round(float(avail_raw), 2) if avail_raw is not None else None,
+                    credit_limit=round(float(limit_raw), 2) if limit_raw is not None else None,
+                )
+            )
+        return out
+
+    def fetch_investment_holdings_accounts(self, access_token: str) -> List[NormalizedAccount]:
+        """
+        Calls /investments/holdings/get ($0.18/item/mo) for brokerage accounts.
+        Skips $0.35/item/mo Investments Transactions.
+        """
+        resp = self._post("/investments/holdings/get", {"access_token": access_token})
+        holdings_by_acct: Dict[str, float] = {}
+        for h in resp.get("holdings", []):
+            aid = h.get("account_id")
+            val = float(h.get("institution_value") or 0.0)
+            if aid:
+                holdings_by_acct[aid] = holdings_by_acct.get(aid, 0.0) + val
+
+        out: List[NormalizedAccount] = []
+        for acct in resp.get("accounts", []):
+            aid = acct["account_id"]
+            acct_type = map_plaid_account_type(acct.get("type", "investment"), acct.get("subtype"))
+            balances = acct.get("balances") or {}
+            raw_cur = balances.get("current")
+            if raw_cur is None and aid in holdings_by_acct:
+                raw_cur = holdings_by_acct[aid]
+            norm_current = normalize_plaid_balance(raw_cur, acct_type)
+            out.append(
+                NormalizedAccount(
+                    external_account_id=aid,
+                    name=acct.get("name") or acct.get("official_name") or "Investment Account",
+                    official_name=acct.get("official_name"),
+                    mask=acct.get("mask"),
+                    account_type=acct_type,
+                    current_balance=norm_current,
+                    available_balance=(
+                        round(float(balances["available"]), 2) if balances.get("available") is not None else None
+                    ),
+                    credit_limit=None,
+                )
+            )
+        return out
+
+    def _map_plaid_tx(self, ptx: Dict[str, Any]) -> NormalizedTransaction:
+        tx_date = ptx.get("authorized_date") or ptx.get("date") or ""
+        # Prefer posting date once posted, authorized_date if date is missing
+        if not ptx.get("pending") and ptx.get("date"):
+            tx_date = ptx["date"]
+        merchant_raw = ptx.get("name") or ptx.get("merchant_name") or "Unknown"
+        merchant_clean = ptx.get("merchant_name") or merchant_raw
+        return NormalizedTransaction(
+            external_tx_id=ptx["transaction_id"],
+            external_account_id=ptx["account_id"],
+            tx_date=tx_date,
+            amount=normalize_plaid_tx_amount(float(ptx.get("amount") or 0.0)),
+            merchant_raw=merchant_raw,
+            merchant_clean=merchant_clean,
+            is_pending=bool(ptx.get("pending", False)),
+            pending_external_tx_id=ptx.get("pending_transaction_id"),
+            raw_payload=json.dumps(ptx, ensure_ascii=False),
+        )
+
+    def sync_institution(
+        self,
+        decrypted_credential: str,
+        sync_cursor: Optional[str] = None,
+        product_scope: str = "transactions",
+    ) -> ProviderSyncResult:
+        try:
+            if product_scope == "investments":
+                accounts = self.fetch_investment_holdings_accounts(decrypted_credential)
+                return ProviderSyncResult(
+                    accounts=accounts,
+                    added=[],
+                    modified=[],
+                    removed_external_tx_ids=[],
+                    next_cursor=sync_cursor,
+                    status="ok",
+                )
+
+            # Free cached account balances via /accounts/get ($0)
+            accounts = self.fetch_free_accounts(decrypted_credential)
+
+            # Incremental cursor loop via /transactions/sync
+            cursor = sync_cursor or ""
+            added: List[NormalizedTransaction] = []
+            modified: List[NormalizedTransaction] = []
+            removed_ids: List[str] = []
+            has_more = True
+            safety_pages = 0
+
+            while has_more and safety_pages < 50:
+                safety_pages += 1
+                req_body: Dict[str, Any] = {"access_token": decrypted_credential, "count": 500}
+                if cursor:
+                    req_body["cursor"] = cursor
+                resp = self._post("/transactions/sync", req_body)
+
+                for ptx in resp.get("added", []):
+                    added.append(self._map_plaid_tx(ptx))
+                for ptx in resp.get("modified", []):
+                    modified.append(self._map_plaid_tx(ptx))
+                for rem in resp.get("removed", []):
+                    rem_id = rem.get("transaction_id") if isinstance(rem, dict) else str(rem)
+                    if rem_id:
+                        removed_ids.append(rem_id)
+
+                cursor = resp.get("next_cursor") or cursor
+                has_more = bool(resp.get("has_more", False))
+
+            return ProviderSyncResult(
+                accounts=accounts,
+                added=added,
+                modified=modified,
+                removed_external_tx_ids=removed_ids,
+                next_cursor=cursor,
+                status="ok",
+            )
+        except PlaidApiError as exc:
+            status = "needs_reauth" if exc.error_code in REAUTH_ERROR_CODES else "error"
+            return ProviderSyncResult(
+                status=status,
+                error_message=f"{exc.error_code + ': ' if exc.error_code else ''}{exc}",
+                next_cursor=sync_cursor,
+            )
+        except PlaidBillingGuardrailError:
+            raise
+        except Exception as exc:
+            return ProviderSyncResult(
+                status="error",
+                error_message=str(exc),
+                next_cursor=sync_cursor,
+            )

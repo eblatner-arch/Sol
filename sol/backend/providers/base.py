@@ -1,0 +1,56 @@
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class NormalizedAccount:
+    external_account_id: str
+    name: str
+    official_name: Optional[str]
+    mask: Optional[str]
+    account_type: str  # 'checking' | 'savings' | 'credit' | 'investment' | 'loan' | 'asset'
+    current_balance: float  # Positive for assets, negative for liabilities/credit owed
+    available_balance: Optional[float] = None
+    credit_limit: Optional[float] = None
+
+
+@dataclass
+class NormalizedTransaction:
+    external_tx_id: str
+    external_account_id: str
+    tx_date: str  # 'YYYY-MM-DD'
+    amount: float  # Outflow negative, inflow positive
+    merchant_raw: str
+    merchant_clean: Optional[str] = None
+    is_pending: bool = False
+    pending_external_tx_id: Optional[str] = None
+    raw_payload: str = "{}"
+
+
+@dataclass
+class ProviderSyncResult:
+    accounts: List[NormalizedAccount] = field(default_factory=list)
+    added: List[NormalizedTransaction] = field(default_factory=list)
+    modified: List[NormalizedTransaction] = field(default_factory=list)
+    removed_external_tx_ids: List[str] = field(default_factory=list)
+    next_cursor: Optional[str] = None
+    status: str = "ok"  # 'ok' | 'needs_reauth' | 'error'
+    error_message: Optional[str] = None
+
+
+class SyncProvider(ABC):
+    provider_name: str = "base"
+
+    @abstractmethod
+    def sync_institution(
+        self,
+        decrypted_credential: str,
+        sync_cursor: Optional[str] = None,
+        product_scope: str = "transactions",
+    ) -> ProviderSyncResult:
+        """
+        Fetch cached balances and incremental transactions/holdings for one connected institution.
+        Must normalize transaction signs (outflow < 0, inflow > 0) and liability balances (< 0).
+        """
+        raise NotImplementedError

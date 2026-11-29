@@ -1,0 +1,728 @@
+import sqlite3
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def current_month_str() -> str:
+    return date.today().strftime("%Y-%m")
+
+
+def _resolve_budget_targets(conn: sqlite3.Connection, month: str) -> Dict[Tuple[str, int, int, int, str], float]:
+    rows = conn.execute(
+        """
+        SELECT month, scope_type, COALESCE(category_id, 0) AS cid,
+               COALESCE(group_id, 0) AS gid, COALESCE(bill_id, 0) AS bid,
+               COALESCE(bucket_name, '') AS bname, planned_amount
+        FROM monthly_budgets
+        WHERE month <= ?
+        ORDER BY month ASC, id ASC
+        """,
+        (month,),
+    ).fetchall()
+
+    targets: Dict[Tuple[str, int, int, int, str], float] = {}
+    for r in rows:
+        key = (r["scope_type"], int(r["cid"]), int(r["gid"]), int(r["bid"]), r["bname"])
+        targets[key] = float(r["planned_amount"])
+    return targets
+
+
+def upsert_monthly_budget(
+    conn: sqlite3.Connection,
+    month: str,
+    scope_type: str,
+    planned_amount: float,
+    category_id: Optional[int] = None,
+    group_id: Optional[int] = None,
+    bill_id: Optional[int] = None,
+    bucket_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    cid = category_id if category_id else None
+    gid = group_id if group_id else None
+    bid = bill_id if bill_id else None
+    bname = bucket_name if bucket_name else None
+
+    existing = conn.execute(
+        """
+        SELECT id FROM monthly_budgets
+        WHERE month = ?
+          AND scope_type = ?
+          AND COALESCE(category_id, 0) = COALESCE(?, 0)
+          AND COALESCE(group_id, 0) = COALESCE(?, 0)
+          AND COALESCE(bill_id, 0) = COALESCE(?, 0)
+          AND COALESCE(bucket_name, '') = COALESCE(?, '')
+        """,
+        (month, scope_type, cid, gid, bid, bname),
+    ).fetchone()
+
+    if existing:
+        conn.execute(
+            "UPDATE monthly_budgets SET planned_amount = ? WHERE id = ?",
+            (round(float(planned_amount), 2), existing["id"]),
+        )
+        row_id = existing["id"]
+    else:
+        cur = conn.execute(
+            """
+            INSERT INTO monthly_budgets (month, scope_type, category_id, group_id, bill_id, bucket_name, planned_amount)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (month, scope_type, cid, gid, bid, bname, round(float(planned_amount), 2)),
+        )
+        row_id = cur.lastrowid
+
+    return {"id": row_id, "month": month, "scope_type": scope_type, "planned_amount": round(float(planned_amount), 2)}
+
+
+def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = None) -> Dict[str, Any]:
+    target_month = month or current_month_str()
+    targets = _resolve_budget_targets(conn, target_month)
+
+    tx_rows = conn.execute(
+        """
+        SELECT
+            t.*,
+            a.name AS account_name,
+            c.name AS category_name,
+            c.icon AS category_icon,
+            c.group_id AS category_group_id,
+            c.group_name AS category_group_name,
+            c.budget_bucket AS category_bucket,
+            cg.section AS group_section
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN category_groups cg ON cg.id = c.group_id
+        WHERE strftime('%Y-%m', t.tx_date) = ?
+          AND t.is_hidden = 0
+          AND COALESCE(t.exclude_from_budget, 0) = 0
+          AND COALESCE(t.is_split_parent, 0) = 0
+          AND t.is_transfer = 0
+          AND a.is_hidden = 0
+          AND COALESCE(c.budget_bucket, '') NOT IN ('transfer', 'ignored')
+        ORDER BY t.tx_date DESC, t.id DESC
+        """,
+        (target_month,),
+    ).fetchall()
+
+    actual_income = 0.0
+    income_txs: List[Dict[str, Any]] = []
+    bill_txs_by_bill_id: Dict[int, List[Dict[str, Any]]] = {}
+    unlinked_bill_txs: List[Dict[str, Any]] = []
+    non_bill_spent_by_cat: Dict[int, float] = {}
+    uncategorized_non_bill_spent = 0.0
+    uncategorized_count = 0
+
+    for row in tx_rows:
+        tx = dict(row)
+        amt = float(tx["amount"])
+        is_bill_tx = bool(tx.get("is_bill")) or (tx.get("bill_id") is not None)
+        cat_bucket = tx.get("category_bucket")
+        grp_section = tx.get("group_section")
+
+        if cat_bucket == "income" or grp_section == "income" or (amt > 0 and tx.get("category_id") is None and not is_bill_tx):
+            actual_income += amt
+            income_txs.append(tx)
+            continue
+
+        if is_bill_tx:
+            bid = tx.get("bill_id")
+            if bid is not None:
+                bill_txs_by_bill_id.setdefault(int(bid), []).append(tx)
+            else:
+                unlinked_bill_txs.append(tx)
+            continue
+
+        net_spend = -amt
+        cid = tx.get("category_id")
+        if cid is None:
+            if net_spend > 0:
+                uncategorized_non_bill_spent += net_spend
+                uncategorized_count += 1
+        else:
+            non_bill_spent_by_cat[int(cid)] = non_bill_spent_by_cat.get(int(cid), 0.0) + net_spend
+
+    actual_income = round(actual_income, 2)
+    planned_income = round(targets.get(("income", 0, 0, 0, "income"), 0.0), 2)
+    income_basis = planned_income if planned_income > 0 else actual_income
+
+    bill_rows = conn.execute(
+        """
+        SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name, a.name AS account_name
+        FROM bills b
+        LEFT JOIN categories c ON c.id = b.category_id
+        LEFT JOIN accounts a ON a.id = b.account_id
+        WHERE b.is_active = 1
+        ORDER BY b.due_day ASC, b.sort_order ASC, b.id ASC
+        """
+    ).fetchall()
+
+    bills_checklist: List[Dict[str, Any]] = []
+    planned_bills_total = 0.0
+    actual_bills_paid = 0.0
+    remaining_unpaid_bills = 0.0
+
+    for b_row in bill_rows:
+        b = dict(b_row)
+        bid = int(b["id"])
+        override_amt = targets.get(("bill", 0, 0, bid, ""))
+        planned_amt = round(override_amt if override_amt is not None else float(b["expected_amount"]), 2)
+        matched = bill_txs_by_bill_id.get(bid, [])
+        paid_amt = round(max(0.0, sum(-float(t["amount"]) for t in matched)), 2)
+        is_paid = len(matched) > 0
+
+        planned_bills_total += planned_amt
+        actual_bills_paid += paid_amt
+        if not is_paid:
+            remaining_unpaid_bills += planned_amt
+
+        bills_checklist.append(
+            {
+                "id": bid,
+                "name": b["name"],
+                "expected_amount": float(b["expected_amount"]),
+                "planned_amount": planned_amt,
+                "actual_paid": paid_amt,
+                "is_paid": is_paid,
+                "paid_date": matched[0]["tx_date"] if matched else None,
+                "due_day": b["due_day"],
+                "category_id": b["category_id"],
+                "category_name": b["category_name"],
+                "category_icon": b["category_icon"],
+                "category_group_name": b["category_group_name"],
+                "account_id": b["account_id"],
+                "account_name": b["account_name"],
+                "match_merchant_regex": b["match_merchant_regex"],
+                "is_autopay": bool(b["is_autopay"]),
+                "is_subscription": bool(b["is_subscription"]),
+                "matched_tx_count": len(matched),
+            }
+        )
+
+    adhoc_bills_paid = round(max(0.0, sum(-float(t["amount"]) for t in unlinked_bill_txs)), 2)
+    if adhoc_bills_paid > 0:
+        planned_bills_total += adhoc_bills_paid
+        actual_bills_paid += adhoc_bills_paid
+
+    planned_bills_total = round(planned_bills_total, 2)
+    actual_bills_paid = round(actual_bills_paid, 2)
+    remaining_unpaid_bills = round(remaining_unpaid_bills, 2)
+    effective_bills_total = round(actual_bills_paid + remaining_unpaid_bills, 2)
+    available_after_bills = round(income_basis - effective_bills_total, 2)
+
+    group_rows = conn.execute(
+        """
+        SELECT * FROM category_groups
+        WHERE section = 'expense'
+        ORDER BY sort_order ASC, id ASC
+        """
+    ).fetchall()
+    cat_rows = conn.execute(
+        """
+        SELECT * FROM categories
+        ORDER BY sort_order ASC, id ASC
+        """
+    ).fetchall()
+    cats_by_group: Dict[int, List[Dict[str, Any]]] = {}
+    for cr in cat_rows:
+        if cr["group_id"] is not None:
+            cats_by_group.setdefault(int(cr["group_id"]), []).append(dict(cr))
+
+    expense_groups: List[Dict[str, Any]] = []
+    fixed_categories_planned = 0.0
+    fixed_categories_spent = 0.0
+    flex_categories_planned = 0.0
+    flex_categories_spent = 0.0
+
+    for gr in group_rows:
+        g = dict(gr)
+        gid = int(g["id"])
+        mode = g["budget_mode"]
+        group_bucket = g["budget_bucket"] if g["budget_bucket"] in ("fixed", "flex") else "flex"
+        subcats_raw = cats_by_group.get(gid, [])
+
+        subcategories_out: List[Dict[str, Any]] = []
+        group_spent = 0.0
+        subcat_planned_sum = 0.0
+
+        for sc in subcats_raw:
+            cid = int(sc["id"])
+            sc_bucket = sc["budget_bucket"] if sc["budget_bucket"] in ("fixed", "flex") else group_bucket
+            sc_spent = round(max(0.0, non_bill_spent_by_cat.get(cid, 0.0)), 2)
+            sc_planned = round(targets.get(("category", cid, 0, 0, ""), 0.0), 2)
+
+            group_spent += sc_spent
+            subcat_planned_sum += sc_planned
+
+            if mode == "subcategory":
+                if sc_bucket == "fixed":
+                    fixed_categories_planned += sc_planned
+                    fixed_categories_spent += sc_spent
+                else:
+                    flex_categories_planned += sc_planned
+                    flex_categories_spent += sc_spent
+
+            subcategories_out.append(
+                {
+                    "id": cid,
+                    "group_id": gid,
+                    "name": sc["name"],
+                    "icon": sc.get("icon"),
+                    "budget_bucket": sc_bucket,
+                    "planned_amount": sc_planned,
+                    "actual_spent": sc_spent,
+                    "remaining": round(sc_planned - sc_spent, 2),
+                }
+            )
+
+        group_spent = round(group_spent, 2)
+        if mode == "group":
+            group_planned = round(targets.get(("group", 0, gid, 0, ""), 0.0), 2)
+            if group_bucket == "fixed":
+                fixed_categories_planned += group_planned
+                fixed_categories_spent += group_spent
+            else:
+                flex_categories_planned += group_planned
+                flex_categories_spent += group_spent
+        else:
+            group_planned = round(subcat_planned_sum, 2)
+
+        expense_groups.append(
+            {
+                "id": gid,
+                "name": g["name"],
+                "icon": g.get("icon"),
+                "budget_mode": mode,
+                "budget_bucket": group_bucket,
+                "planned_amount": group_planned,
+                "actual_spent": group_spent,
+                "remaining": round(group_planned - group_spent, 2),
+                "subcategories": subcategories_out,
+            }
+        )
+
+    fixed_categories_planned = round(fixed_categories_planned, 2)
+    fixed_categories_spent = round(fixed_categories_spent, 2)
+    flex_categories_planned = round(flex_categories_planned, 2)
+    flex_categories_spent = round(flex_categories_spent + uncategorized_non_bill_spent, 2)
+    uncategorized_non_bill_spent = round(uncategorized_non_bill_spent, 2)
+
+    flex_pool_override = targets.get(("bucket", 0, 0, 0, "flex"))
+    flex_pool_planned = round(
+        flex_pool_override if (flex_pool_override is not None and flex_pool_override > 0) else flex_categories_planned,
+        2,
+    )
+
+    total_category_planned = round(fixed_categories_planned + flex_pool_planned, 2)
+    total_category_spent = round(fixed_categories_spent + flex_categories_spent, 2)
+    total_all_spent = round(actual_bills_paid + total_category_spent, 2)
+    left_to_budget = round(available_after_bills - total_category_planned, 2)
+    net_cash_flow_actual = round(actual_income - total_all_spent, 2)
+
+    return {
+        "month": target_month,
+        "waterfall": {
+            "planned_income": planned_income,
+            "actual_income": actual_income,
+            "income_basis": round(income_basis, 2),
+            "planned_bills_total": planned_bills_total,
+            "actual_bills_paid": actual_bills_paid,
+            "remaining_unpaid_bills": remaining_unpaid_bills,
+            "effective_bills_total": effective_bills_total,
+            "available_after_bills": available_after_bills,
+            "fixed_categories_planned": fixed_categories_planned,
+            "fixed_categories_spent": fixed_categories_spent,
+            "flex_pool_planned": flex_pool_planned,
+            "flex_categories_planned": flex_categories_planned,
+            "flex_categories_spent": flex_categories_spent,
+            "uncategorized_spent": uncategorized_non_bill_spent,
+            "uncategorized_count": uncategorized_count,
+            "total_category_planned": total_category_planned,
+            "total_category_spent": total_category_spent,
+            "total_all_spent": total_all_spent,
+            "left_to_budget": left_to_budget,
+            "net_cash_flow_actual": net_cash_flow_actual,
+        },
+        "bills_section": {
+            "items": bills_checklist,
+            "adhoc_bill_transactions": unlinked_bill_txs,
+            "adhoc_bills_paid": adhoc_bills_paid,
+        },
+        "expense_groups": expense_groups,
+    }
+
+
+def get_reports_view(
+    conn: sqlite3.Connection,
+    start_month: Optional[str] = None,
+    end_month: Optional[str] = None,
+    spending_filter: str = "all",  # 'all' | 'non_bills' | 'bills_only'
+    search: Optional[str] = None,
+    account_id: Optional[int] = None,
+    group_id: Optional[int] = None,
+    category_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Searchable, multi-filter Reports Explorer:
+    - INCLUDES Bills & Subscriptions (such as Netflix under Entertainment) in Category Group & Subcategory totals!
+    - Supports live search across merchants, raw bank descriptions, categories, groups, notes, and tags!
+    - Returns matching drill-down transactions so users can inspect & inline-edit rows directly inside Reports.
+    """
+    cur_m = current_month_str()
+    s_month = start_month or cur_m
+    e_month = end_month or cur_m
+
+    clauses = [
+        "strftime('%Y-%m', t.tx_date) >= ?",
+        "strftime('%Y-%m', t.tx_date) <= ?",
+        "t.is_hidden = 0",
+        "COALESCE(t.exclude_from_reports, 0) = 0",
+        "COALESCE(t.is_split_parent, 0) = 0",
+        "t.is_transfer = 0",
+        "a.is_hidden = 0",
+        "COALESCE(c.budget_bucket, '') NOT IN ('transfer', 'ignored')",
+    ]
+    params: List[Any] = [s_month, e_month]
+
+    if account_id is not None:
+        clauses.append("t.account_id = ?")
+        params.append(account_id)
+    if group_id is not None:
+        clauses.append("c.group_id = ?")
+        params.append(group_id)
+    if category_id is not None:
+        clauses.append("t.category_id = ?")
+        params.append(category_id)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        clauses.append(
+            "(t.merchant_clean LIKE ? OR t.merchant_raw LIKE ? OR t.notes LIKE ? OR COALESCE(t.tags, '') LIKE ? OR c.name LIKE ? OR cg.name LIKE ?)"
+        )
+        params.extend([q, q, q, q, q, q])
+
+    where_sql = " AND ".join(clauses)
+
+    tx_rows = conn.execute(
+        f"""
+        SELECT
+            t.*,
+            a.name AS account_name,
+            c.id AS cat_id,
+            c.name AS category_name,
+            c.icon AS category_icon,
+            c.group_id AS category_group_id,
+            cg.id AS grp_id,
+            COALESCE(cg.name, c.group_name, 'Uncategorized') AS group_name,
+            cg.icon AS group_icon,
+            COALESCE(cg.section, 'expense') AS group_section,
+            COALESCE(c.budget_bucket, 'flex') AS category_bucket,
+            b.name AS bill_name
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN category_groups cg ON cg.id = c.group_id
+        LEFT JOIN bills b ON b.id = t.bill_id
+        WHERE {where_sql}
+        ORDER BY t.tx_date DESC, t.id DESC
+        """,
+        params,
+    ).fetchall()
+
+    groups_acc: Dict[str, Dict[str, Any]] = {}
+    merchants_acc: Dict[str, Dict[str, Any]] = {}
+    matching_transactions: List[Dict[str, Any]] = []
+    total_income = 0.0
+    total_spending = 0.0
+    total_bills_spending = 0.0
+    total_non_bill_spending = 0.0
+    expense_tx_count = 0
+
+    for row in tx_rows:
+        tx = dict(row)
+        tx["category_group_name"] = tx["group_name"]
+        amt = float(tx["amount"])
+        is_bill_tx = bool(tx.get("is_bill")) or (tx.get("bill_id") is not None)
+        cat_bucket = tx.get("category_bucket")
+        grp_section = tx.get("group_section")
+
+        if cat_bucket == "income" or grp_section == "income" or (amt > 0 and tx.get("cat_id") is None and not is_bill_tx):
+            total_income += amt
+            if spending_filter == "all" and (search or account_id or group_id or category_id):
+                matching_transactions.append(tx)
+            continue
+
+        net_spend = -amt
+        if is_bill_tx:
+            total_bills_spending += net_spend
+        else:
+            total_non_bill_spending += net_spend
+
+        if spending_filter == "non_bills" and is_bill_tx:
+            continue
+        if spending_filter == "bills_only" and not is_bill_tx:
+            continue
+
+        total_spending += net_spend
+        expense_tx_count += 1
+        matching_transactions.append(tx)
+
+        gname = tx["group_name"] or "Uncategorized"
+        cname = tx["category_name"] or "Uncategorized"
+        g_entry = groups_acc.setdefault(
+            gname,
+            {
+                "group_id": tx["grp_id"],
+                "group_name": gname,
+                "group_icon": tx.get("group_icon"),
+                "total_spent": 0.0,
+                "bills_spent": 0.0,
+                "non_bill_spent": 0.0,
+                "tx_count": 0,
+                "subcategories": {},
+            },
+        )
+        g_entry["total_spent"] += net_spend
+        g_entry["tx_count"] += 1
+        if is_bill_tx:
+            g_entry["bills_spent"] += net_spend
+        else:
+            g_entry["non_bill_spent"] += net_spend
+
+        sc_entry = g_entry["subcategories"].setdefault(
+            cname,
+            {
+                "category_id": tx["cat_id"],
+                "name": cname,
+                "icon": tx.get("category_icon"),
+                "total_spent": 0.0,
+                "bills_spent": 0.0,
+                "non_bill_spent": 0.0,
+                "tx_count": 0,
+            },
+        )
+        sc_entry["total_spent"] += net_spend
+        sc_entry["tx_count"] += 1
+        if is_bill_tx:
+            sc_entry["bills_spent"] += net_spend
+        else:
+            sc_entry["non_bill_spent"] += net_spend
+
+        m_name = (tx.get("merchant_clean") or tx.get("merchant_raw") or "Unknown").strip()
+        m_entry = merchants_acc.setdefault(
+            m_name,
+            {"merchant": m_name, "total_spent": 0.0, "tx_count": 0, "category_name": cname, "is_bill": is_bill_tx},
+        )
+        m_entry["total_spent"] += net_spend
+        m_entry["tx_count"] += 1
+
+    total_spending = round(max(0.0, total_spending), 2)
+    category_groups_report = []
+    for g in sorted(groups_acc.values(), key=lambda x: x["total_spent"], reverse=True):
+        if round(g["total_spent"], 2) <= 0:
+            continue
+        subcats_sorted = sorted(
+            [
+                {
+                    **sc,
+                    "total_spent": round(sc["total_spent"], 2),
+                    "bills_spent": round(sc["bills_spent"], 2),
+                    "non_bill_spent": round(sc["non_bill_spent"], 2),
+                }
+                for sc in g["subcategories"].values()
+                if round(sc["total_spent"], 2) > 0
+            ],
+            key=lambda x: x["total_spent"],
+            reverse=True,
+        )
+        g_tot = round(g["total_spent"], 2)
+        category_groups_report.append(
+            {
+                "group_id": g["group_id"],
+                "group_name": g["group_name"],
+                "group_icon": g["group_icon"],
+                "total_spent": g_tot,
+                "bills_spent": round(g["bills_spent"], 2),
+                "non_bill_spent": round(g["non_bill_spent"], 2),
+                "tx_count": g["tx_count"],
+                "share_pct": round((g_tot / total_spending) * 100, 1) if total_spending > 0 else 0.0,
+                "subcategories": subcats_sorted,
+            }
+        )
+
+    top_merchants = [
+        {
+            **m,
+            "total_spent": round(m["total_spent"], 2),
+            "avg_spent": round(m["total_spent"] / max(1, m["tx_count"]), 2),
+        }
+        for m in sorted(merchants_acc.values(), key=lambda x: x["total_spent"], reverse=True)
+        if round(m["total_spent"], 2) > 0
+    ][:20]
+
+    # Monthly Cash Flow History (respecting active search / account / category filters!)
+    trend_clauses = [
+        "t.is_hidden = 0",
+        "COALESCE(t.exclude_from_reports, 0) = 0",
+        "COALESCE(t.is_split_parent, 0) = 0",
+        "t.is_transfer = 0",
+        "a.is_hidden = 0",
+        "COALESCE(c.budget_bucket, '') NOT IN ('transfer', 'ignored')",
+    ]
+    trend_params: List[Any] = []
+    if account_id is not None:
+        trend_clauses.append("t.account_id = ?")
+        trend_params.append(account_id)
+    if group_id is not None:
+        trend_clauses.append("c.group_id = ?")
+        trend_params.append(group_id)
+    if category_id is not None:
+        trend_clauses.append("t.category_id = ?")
+        trend_params.append(category_id)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        trend_clauses.append(
+            "(t.merchant_clean LIKE ? OR t.merchant_raw LIKE ? OR t.notes LIKE ? OR COALESCE(t.tags, '') LIKE ? OR c.name LIKE ? OR cg.name LIKE ?)"
+        )
+        trend_params.extend([q, q, q, q, q, q])
+
+    monthly_rows = conn.execute(
+        f"""
+        SELECT
+            strftime('%Y-%m', t.tx_date) AS month,
+            t.amount,
+            t.is_bill,
+            t.bill_id,
+            t.category_id,
+            COALESCE(c.budget_bucket, 'flex') AS category_bucket,
+            COALESCE(cg.section, 'expense') AS group_section
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN category_groups cg ON cg.id = c.group_id
+        WHERE {' AND '.join(trend_clauses)}
+        ORDER BY month ASC
+        """,
+        trend_params,
+    ).fetchall()
+
+    monthly_map: Dict[str, Dict[str, float]] = {}
+    for r in monthly_rows:
+        m = r["month"]
+        if not m:
+            continue
+        bucket = monthly_map.setdefault(
+            m,
+            {"income": 0.0, "bills": 0.0, "fixed_categories": 0.0, "flex_categories": 0.0},
+        )
+        amt = float(r["amount"])
+        is_bill_tx = bool(r["is_bill"]) or (r["bill_id"] is not None)
+        if r["category_bucket"] == "income" or r["group_section"] == "income" or (amt > 0 and r["category_id"] is None and not is_bill_tx):
+            bucket["income"] += amt
+        elif is_bill_tx:
+            if spending_filter != "non_bills":
+                bucket["bills"] += -amt
+        elif r["category_bucket"] == "fixed":
+            if spending_filter != "bills_only":
+                bucket["fixed_categories"] += -amt
+        else:
+            if spending_filter != "bills_only":
+                bucket["flex_categories"] += -amt
+
+    monthly_trend = []
+    for m in sorted(monthly_map.keys())[-12:]:
+        vals = monthly_map[m]
+        inc = round(vals["income"], 2)
+        bills_v = round(max(0.0, vals["bills"]), 2)
+        fixed_v = round(max(0.0, vals["fixed_categories"]), 2)
+        flex_v = round(max(0.0, vals["flex_categories"]), 2)
+        exp = round(bills_v + fixed_v + flex_v, 2)
+        net = round(inc - exp, 2)
+        monthly_trend.append(
+            {
+                "month": m,
+                "income": inc,
+                "bills": bills_v,
+                "fixed_categories": fixed_v,
+                "flex_categories": flex_v,
+                "expenses": exp,
+                "net": net,
+                "savings_rate_pct": round((net / inc) * 100, 1) if inc > 0 else 0.0,
+            }
+        )
+
+    avg_tx = round(total_spending / expense_tx_count, 2) if expense_tx_count > 0 else 0.0
+
+    return {
+        "start_month": s_month,
+        "end_month": e_month,
+        "spending_filter": spending_filter,
+        "summary": {
+            "total_income": round(total_income, 2),
+            "total_spending": total_spending,
+            "total_bills_spending": round(max(0.0, total_bills_spending), 2),
+            "total_non_bill_spending": round(max(0.0, total_non_bill_spending), 2),
+            "net_savings": round(total_income - (max(0.0, total_bills_spending) + max(0.0, total_non_bill_spending)), 2),
+            "tx_count": expense_tx_count,
+            "avg_transaction": avg_tx,
+        },
+        "category_groups": category_groups_report,
+        "top_merchants": top_merchants,
+        "monthly_trend": monthly_trend,
+        "matching_transactions": matching_transactions[:200],
+    }
+
+
+def get_net_worth_history(conn: sqlite3.Connection) -> Dict[str, Any]:
+    accounts = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, name, account_type, is_hidden FROM accounts WHERE is_hidden = 0 ORDER BY id ASC"
+        ).fetchall()
+    ]
+    if not accounts:
+        return {"points": [], "current_assets": 0.0, "current_liabilities": 0.0, "current_net_worth": 0.0}
+
+    acct_ids = {int(a["id"]) for a in accounts}
+    bal_rows = conn.execute(
+        """
+        SELECT account_id, balance_date, current_balance
+        FROM account_balances
+        ORDER BY balance_date ASC, id ASC
+        """
+    ).fetchall()
+
+    dates_sorted = sorted({r["balance_date"] for r in bal_rows if int(r["account_id"]) in acct_ids})
+    if not dates_sorted:
+        return {"points": [], "current_assets": 0.0, "current_liabilities": 0.0, "current_net_worth": 0.0}
+
+    updates_by_date: Dict[str, List[Tuple[int, float]]] = {}
+    for r in bal_rows:
+        aid = int(r["account_id"])
+        if aid in acct_ids:
+            updates_by_date.setdefault(r["balance_date"], []).append((aid, float(r["current_balance"])))
+
+    running_balances: Dict[int, float] = {}
+    points = []
+    for d in dates_sorted:
+        for aid, bal in updates_by_date.get(d, []):
+            running_balances[aid] = bal
+
+        assets = round(sum(v for v in running_balances.values() if v >= 0), 2)
+        liabilities = round(sum(v for v in running_balances.values() if v < 0), 2)
+        net_worth = round(assets + liabilities, 2)
+        points.append(
+            {
+                "date": d,
+                "assets": assets,
+                "liabilities": liabilities,
+                "net_worth": net_worth,
+            }
+        )
+
+    latest = points[-1]
+    return {
+        "points": points,
+        "current_assets": latest["assets"],
+        "current_liabilities": latest["liabilities"],
+        "current_net_worth": latest["net_worth"],
+    }

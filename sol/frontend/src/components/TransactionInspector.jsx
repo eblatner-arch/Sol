@@ -1,0 +1,747 @@
+import { useEffect, useState } from 'react';
+import { api, formatMoney } from '../api';
+
+function escapeRegexLiteral(text) {
+  return (text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
+}
+
+export default function TransactionInspector({
+  tx,
+  initialMode = 'details', // 'details' | 'split' | 'rule'
+  accounts = [],
+  categoriesTree,
+  bills = [],
+  onClose,
+  onSaved,
+  onFilterReportsByMerchant,
+  notify,
+}) {
+  const [mode, setMode] = useState(initialMode);
+  const [merchantSummary, setMerchantSummary] = useState(null);
+  const [transferCandidates, setTransferCandidates] = useState([]);
+
+  const origClean = tx.merchant_clean || tx.merchant_raw || '';
+  const [draft, setDraft] = useState({
+    account_id: tx.account_id,
+    tx_date: tx.tx_date,
+    amount: tx.amount,
+    merchant_clean: origClean,
+    rename_all_matching: false,
+    create_rename_rule: false,
+    category_id: tx.category_id || '',
+    bill_mode: tx.bill_id ? `bill:${tx.bill_id}` : tx.is_bill ? 'adhoc' : 'none',
+    is_reviewed: Boolean(tx.is_reviewed ?? 1),
+    is_transfer: Boolean(tx.is_transfer),
+    exclude_from_budget: Boolean(tx.exclude_from_budget),
+    exclude_from_reports: Boolean(tx.exclude_from_reports),
+    is_hidden: Boolean(tx.is_hidden),
+    tags: tx.tags || '',
+    notes: tx.notes || '',
+  });
+
+  // Split state
+  const half1 = Number((tx.amount / 2).toFixed(2));
+  const half2 = Number((tx.amount - half1).toFixed(2));
+  const [splits, setSplits] = useState([
+    { amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: 'Part 1', is_bill: 0 },
+    { amount: String(half2), category_id: '', merchant_clean: origClean, notes: 'Part 2', is_bill: 0 },
+  ]);
+
+  // Rule draft state
+  const baseToken = (tx.merchant_raw || origClean).split(/\s+#|\s+\d{3,}/)[0].trim();
+  const [ruleDraft, setRuleDraft] = useState({
+    priority: 25,
+    match_merchant_regex: escapeRegexLiteral(baseToken || origClean),
+    set_merchant: origClean,
+    set_category_id: tx.category_id || '',
+    set_bill_id: tx.bill_id || '',
+    set_is_bill: Boolean(tx.is_bill),
+    set_exclude_from_budget: Boolean(tx.exclude_from_budget),
+    set_exclude_from_reports: Boolean(tx.exclude_from_reports),
+    set_is_reviewed: true,
+    apply_now: true,
+  });
+  const [rulePreview, setRulePreview] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      api.getMerchantSummary(tx.id).catch(() => null),
+      api.getTransferCandidates(tx.id).catch(() => ({ candidates: [] })),
+    ]).then(([mSum, tCands]) => {
+      if (!active) return;
+      setMerchantSummary(mSum);
+      setTransferCandidates(tCands?.candidates || []);
+    });
+    return () => {
+      active = false;
+    };
+  }, [tx.id]);
+
+  const groups = categoriesTree?.groups || [];
+  const merchantChanged = draft.merchant_clean.trim() !== origClean;
+
+  async function handleSaveDetails(e) {
+    e.preventDefault();
+    const patch = {
+      account_id: Number(draft.account_id),
+      tx_date: draft.tx_date,
+      amount: Number(draft.amount),
+      merchant_clean: draft.merchant_clean.trim() || origClean,
+      rename_all_matching: draft.rename_all_matching,
+      create_rename_rule: draft.create_rename_rule,
+      is_reviewed: draft.is_reviewed ? 1 : 0,
+      is_transfer: draft.is_transfer ? 1 : 0,
+      exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
+      exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
+      is_hidden: draft.is_hidden ? 1 : 0,
+      tags: draft.tags,
+      notes: draft.notes,
+    };
+    if (draft.category_id === '') patch.clear_category = true;
+    else patch.category_id = Number(draft.category_id);
+
+    if (draft.bill_mode === 'none') patch.clear_bill = true;
+    else if (draft.bill_mode === 'adhoc') patch.is_bill = 1;
+    else if (draft.bill_mode.startsWith('bill:')) {
+      patch.bill_id = Number(draft.bill_mode.slice(5));
+      patch.is_bill = 1;
+    }
+
+    try {
+      const res = await api.updateTransaction(tx.id, patch);
+      notify(
+        res.renamed_count > 1
+          ? `Saved & renamed ${res.renamed_count} matching merchant transactions`
+          : 'Transaction updated'
+      );
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleCreateRecurringBillFromTx() {
+    try {
+      const dueDay = Math.min(28, Math.max(1, Number(tx.tx_date.slice(8, 10)) || 1));
+      const res = await api.createBill({
+        name: draft.merchant_clean.trim() || origClean,
+        expected_amount: Math.abs(Number(draft.amount)),
+        due_day: dueDay,
+        category_id: draft.category_id ? Number(draft.category_id) : null,
+        account_id: Number(draft.account_id),
+        match_merchant_regex: escapeRegexLiteral(baseToken || origClean),
+        is_subscription: 1,
+        apply_retroactive: true,
+      });
+      await api.updateTransaction(tx.id, { bill_id: res.id, is_bill: 1, is_reviewed: 1 });
+      notify(`Created recurring Top Bill "${draft.merchant_clean}" & linked matching rows`);
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleUnlinkTransfer() {
+    try {
+      await api.unlinkTransfer(tx.id);
+      notify('Transfer unlinked (both sides restored as regular transactions & locked from auto-relinking)');
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleLinkTransfer(peerId) {
+    try {
+      await api.linkTransfer(tx.id, peerId);
+      notify('Linked transfer pair across accounts');
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleCommitSplit(e) {
+    e.preventDefault();
+    try {
+      await api.splitTransaction(tx.id, {
+        splits: splits.map((s) => ({
+          amount: Number(s.amount),
+          category_id: s.category_id ? Number(s.category_id) : null,
+          merchant_clean: s.merchant_clean || origClean,
+          is_bill: s.is_bill ? 1 : 0,
+          notes: s.notes || '',
+        })),
+      });
+      notify(`Split into ${splits.length} categorized rows`);
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleUnsplit() {
+    try {
+      await api.unsplitTransaction(tx.id);
+      notify('Restored original unsplit transaction');
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleSaveRule(e) {
+    e.preventDefault();
+    try {
+      const res = await api.createRule({
+        priority: Number(ruleDraft.priority || 50),
+        match_merchant_regex: ruleDraft.match_merchant_regex || null,
+        set_merchant: ruleDraft.set_merchant || null,
+        set_category_id: ruleDraft.set_category_id ? Number(ruleDraft.set_category_id) : null,
+        set_bill_id: ruleDraft.set_bill_id ? Number(ruleDraft.set_bill_id) : null,
+        set_is_bill: ruleDraft.set_is_bill || ruleDraft.set_bill_id ? 1 : null,
+        set_exclude_from_budget: ruleDraft.set_exclude_from_budget ? 1 : null,
+        set_exclude_from_reports: ruleDraft.set_exclude_from_reports ? 1 : null,
+        set_is_reviewed: ruleDraft.set_is_reviewed ? 1 : null,
+        apply_now: Boolean(ruleDraft.apply_now),
+      });
+      notify(`Rule saved · Updated ${res.applied?.updated || 0} transaction(s)`);
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleDelete() {
+    if (!window.confirm(`Delete "${origClean}" (${formatMoney(tx.amount)})?`)) return;
+    try {
+      await api.deleteTransaction(tx.id);
+      notify('Transaction deleted');
+      if (onSaved) await onSaved();
+      onClose();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  const splitSum = splits.reduce((acc, s) => acc + (parseFloat(s.amount) || 0), 0);
+  const splitDiff = Number((tx.amount - splitSum).toFixed(2));
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        {/* Header */}
+        <div className="panel-header">
+          <div>
+            <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+              {tx.tx_date} · {tx.account_name} · Raw: {tx.merchant_raw}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
+              <span className={`num ${tx.amount > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 24, fontWeight: 800 }}>
+                {formatMoney(tx.amount, { signed: tx.amount > 0 })}
+              </span>
+              {tx.transfer_peer_tx_id && (
+                <span className="badge badge-flex">⇄ Linked Transfer</span>
+              )}
+            </div>
+          </div>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+
+        {/* Mode Sub-Tabs */}
+        <div style={{ padding: '10px 20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <div className="segmented">
+            <button type="button" className={mode === 'details' ? 'active' : ''} onClick={() => setMode('details')}>
+              Details &amp; Links
+            </button>
+            <button type="button" className={mode === 'split' ? 'active' : ''} onClick={() => setMode('split')}>
+              ✂️ Split
+            </button>
+            <button
+              type="button"
+              className={mode === 'rule' ? 'active' : ''}
+              onClick={() => {
+                setMode('rule');
+                api.previewRule({ match_merchant_regex: ruleDraft.match_merchant_regex }).then(setRulePreview).catch(() => {});
+              }}
+            >
+              ⚡ Rule
+            </button>
+          </div>
+
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 700, color: 'var(--accent-income)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={draft.is_reviewed}
+              onChange={(e) => setDraft({ ...draft, is_reviewed: e.target.checked })}
+            />
+            ✓ Reviewed
+          </label>
+        </div>
+
+        {/* TAB 1: DETAILS, MERCHANT RENAMING, TRANSFER MATCHING, GRANULAR HIDE */}
+        {mode === 'details' && (
+          <form onSubmit={handleSaveDetails} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            {/* Linked Transfer Banner or Candidates */}
+            {tx.transfer_peer_tx_id ? (
+              <div style={{ padding: '12px 14px', borderRadius: 12, background: 'var(--accent-flex-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ fontSize: 12.5 }}>
+                  <div style={{ fontWeight: 700, color: 'var(--accent-flex)' }}>
+                    ⇄ Linked Transfer Pair
+                  </div>
+                  <div style={{ color: 'var(--ink-secondary)', marginTop: 2 }}>
+                    Paired with <strong>{tx.peer_account_name}</strong> ({formatMoney(tx.peer_amount, { signed: true })} on {tx.peer_tx_date})
+                  </div>
+                </div>
+                <button type="button" className="btn btn-sm" onClick={handleUnlinkTransfer}>
+                  Unlink Pair
+                </button>
+              </div>
+            ) : transferCandidates.length > 0 ? (
+              <div style={{ padding: '11px 14px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', fontSize: 12.5 }}>
+                <div style={{ fontWeight: 700, marginBottom: 6 }}>⇄ Matching Opposite-Sign Transfer Candidate(s):</div>
+                {transferCandidates.slice(0, 2).map((cand) => (
+                  <div key={cand.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0' }}>
+                    <span>
+                      <strong>{cand.account_name}</strong> · {cand.tx_date} · <span className="num">{formatMoney(cand.amount, { signed: true })}</span>
+                    </span>
+                    <button type="button" className="btn btn-sm" onClick={() => handleLinkTransfer(cand.id)}>
+                      Link Transfer
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="form-grid">
+              <div className="field">
+                <label>Merchant Display Name</label>
+                <input
+                  className="input"
+                  value={draft.merchant_clean}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      merchant_clean: e.target.value,
+                      rename_all_matching: true,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="field">
+                <label>Category</label>
+                <select
+                  className="select"
+                  value={draft.category_id}
+                  onChange={(e) => setDraft({ ...draft, category_id: e.target.value })}
+                >
+                  <option value="">— Uncategorized —</option>
+                  {groups.map((g) => (
+                    <optgroup key={g.id} label={g.name}>
+                      {g.subcategories.map((sc) => (
+                        <option key={sc.id} value={sc.id}>{sc.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Monarch-Style Bulk Merchant Rename Checkboxes when Merchant Name Edited */}
+            {merchantChanged && (
+              <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--accent-sol-soft)', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.rename_all_matching}
+                    onChange={(e) => setDraft({ ...draft, rename_all_matching: e.target.checked })}
+                  />
+                  Rename all existing &ldquo;{origClean}&rdquo; transactions to &ldquo;{draft.merchant_clean}&rdquo;
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.create_rename_rule}
+                    onChange={(e) => setDraft({ ...draft, create_rename_rule: e.target.checked })}
+                  />
+                  Also save a Merchant Renaming Rule for future imports &amp; Plaid syncs
+                </label>
+              </div>
+            )}
+
+            <div className="form-grid">
+              <div className="field">
+                <label>Date</label>
+                <input
+                  type="date"
+                  className="input mono"
+                  value={draft.tx_date}
+                  onChange={(e) => setDraft({ ...draft, tx_date: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Signed Amount ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  className="input num"
+                  value={draft.amount}
+                  onChange={(e) => setDraft({ ...draft, amount: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Account</label>
+                <select
+                  className="select"
+                  value={draft.account_id}
+                  onChange={(e) => setDraft({ ...draft, account_id: e.target.value })}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.name}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="form-grid">
+              <div className="field">
+                <label>Top Bill / Subscription Link</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <select
+                    className="select"
+                    style={{ width: '100%' }}
+                    value={draft.bill_mode}
+                    onChange={(e) => setDraft({ ...draft, bill_mode: e.target.value })}
+                  >
+                    <option value="none">Everyday Category Transaction</option>
+                    <option value="adhoc">★ One-off Top Bill / Sub</option>
+                    {bills.length > 0 && (
+                      <optgroup label="Link Recurring Bill / Sub">
+                        {bills.map((b) => (
+                          <option key={b.id} value={`bill:${b.id}`}>★ {b.name}</option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  {tx.amount < 0 && draft.bill_mode === 'none' && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      onClick={handleCreateRecurringBillFromTx}
+                      title="Create a recurring monthly Top Bill from this transaction"
+                    >
+                      + Recurring
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="field">
+                <label>Tags (Comma-separated)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. vacation, reimbursable"
+                  value={draft.tags}
+                  onChange={(e) => setDraft({ ...draft, tags: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="field">
+              <label>Notes</label>
+              <input
+                className="input"
+                placeholder="Household memo…"
+                value={draft.notes}
+                onChange={(e) => setDraft({ ...draft, notes: e.target.value })}
+              />
+            </div>
+
+            {/* Granular Hide & Transfer Controls (Monarch / Simplifi style) */}
+            <div style={{ padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 8, fontSize: 12.5 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={draft.exclude_from_budget}
+                  onChange={(e) => setDraft({ ...draft, exclude_from_budget: e.target.checked })}
+                />
+                Hide from Budget
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={draft.exclude_from_reports}
+                  onChange={(e) => setDraft({ ...draft, exclude_from_reports: e.target.checked })}
+                />
+                Hide from Reports
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={draft.is_transfer}
+                  onChange={(e) => setDraft({ ...draft, is_transfer: e.target.checked })}
+                />
+                ⇄ Mark as Transfer
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={draft.is_hidden}
+                  onChange={(e) => setDraft({ ...draft, is_hidden: e.target.checked })}
+                />
+                Hide Completely
+              </label>
+            </div>
+
+            {/* Monarch Merchant History Card */}
+            {merchantSummary && merchantSummary.tx_count > 0 && (
+              <div style={{ padding: '10px 14px', borderRadius: 12, background: 'var(--bg-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 12.5 }}>
+                <div>
+                  <strong>History with {merchantSummary.merchant}:</strong>{' '}
+                  <span className="num">{merchantSummary.tx_count}</span> tx ·{' '}
+                  <span className="num">{formatMoney(Math.abs(merchantSummary.net_total))}</span> total (avg{' '}
+                  <span className="num">{formatMoney(Math.abs(merchantSummary.avg_amount))}</span>)
+                </div>
+                {onFilterReportsByMerchant && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onFilterReportsByMerchant(merchantSummary.merchant);
+                    }}
+                  >
+                    In Reports →
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 4 }}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={handleDelete}>
+                Delete
+              </button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-subtle" onClick={onClose}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  Save Changes
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* TAB 2: SPLIT TRANSACTION */}
+        {mode === 'split' && (
+          <form onSubmit={handleCommitSplit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {tx.split_parent_id ? (
+              <div style={{ padding: 14, borderRadius: 12, background: 'var(--bg-canvas)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 13 }}>This row is already part of a split transaction.</span>
+                <button type="button" className="btn btn-primary btn-sm" onClick={handleUnsplit}>
+                  Unsplit &amp; Restore Original
+                </button>
+              </div>
+            ) : (
+              <>
+                <p style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                  Divide <strong>{formatMoney(tx.amount)}</strong> across multiple categories (e.g., Groceries + Household Essentials). Original bank ID remains locked so Plaid/CSV never re-imports duplicates.
+                </p>
+
+                {splits.map((sp, idx) => (
+                  <div key={idx} style={{ padding: 12, borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: '110px 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="input num"
+                      value={sp.amount}
+                      onChange={(e) => {
+                        const next = [...splits];
+                        next[idx] = { ...next[idx], amount: e.target.value };
+                        setSplits(next);
+                      }}
+                      required
+                    />
+                    <select
+                      className="select"
+                      value={sp.category_id}
+                      onChange={(e) => {
+                        const next = [...splits];
+                        next[idx] = { ...next[idx], category_id: e.target.value };
+                        setSplits(next);
+                      }}
+                    >
+                      <option value="">Category…</option>
+                      {groups.map((g) => (
+                        <optgroup key={g.id} label={g.name}>
+                          {g.subcategories.map((sc) => (
+                            <option key={sc.id} value={sc.id}>{sc.name}</option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <input
+                      className="input"
+                      placeholder="Memo / item"
+                      value={sp.notes}
+                      onChange={(e) => {
+                        const next = [...splits];
+                        next[idx] = { ...next[idx], notes: e.target.value };
+                        setSplits(next);
+                      }}
+                    />
+                    {splits.length > 2 && (
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm"
+                        onClick={() => setSplits(splits.filter((_, i) => i !== idx))}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                ))}
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    onClick={() =>
+                      setSplits([...splits, { amount: String(splitDiff), category_id: '', merchant_clean: origClean, notes: '', is_bill: 0 }])
+                    }
+                  >
+                    + Add Split Line
+                  </button>
+                  <span className={`num ${Math.abs(splitDiff) <= 0.02 ? 'amt-positive' : 'amt-over'}`} style={{ fontWeight: 700 }}>
+                    {Math.abs(splitDiff) <= 0.02 ? '✓ Balanced ($0.00 left)' : `Remaining: ${formatMoney(splitDiff)}`}
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="btn btn-subtle" onClick={onClose}>Cancel</button>
+                  <button type="submit" className="btn btn-primary" disabled={Math.abs(splitDiff) > 0.02}>
+                    Confirm Split
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        )}
+
+        {/* TAB 3: CREATE AUTOMATION & RENAMING RULE */}
+        {mode === 'rule' && (
+          <form onSubmit={handleSaveRule} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="form-grid">
+              <div className="field">
+                <label>Match Merchant Regex</label>
+                <input
+                  className="input mono"
+                  value={ruleDraft.match_merchant_regex}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, match_merchant_regex: e.target.value })}
+                  onBlur={() => api.previewRule({ match_merchant_regex: ruleDraft.match_merchant_regex }).then(setRulePreview).catch(() => {})}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Rename Merchant To</label>
+                <input
+                  className="input"
+                  value={ruleDraft.set_merchant}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_merchant: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Set Category</label>
+                <select
+                  className="select"
+                  value={ruleDraft.set_category_id}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_category_id: e.target.value })}
+                >
+                  <option value="">Leave unchanged</option>
+                  {groups.map((g) => (
+                    <optgroup key={g.id} label={g.name}>
+                      {g.subcategories.map((sc) => (
+                        <option key={sc.id} value={sc.id}>{sc.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Link Recurring Bill / Sub</label>
+                <select
+                  className="select"
+                  value={ruleDraft.set_bill_id}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_bill_id: e.target.value })}
+                >
+                  <option value="">None</option>
+                  {bills.map((b) => (
+                    <option key={b.id} value={b.id}>{b.name}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12.5 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <input
+                  type="checkbox"
+                  checked={ruleDraft.set_is_reviewed}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_is_reviewed: e.target.checked })}
+                />
+                Auto-mark Reviewed
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <input
+                  type="checkbox"
+                  checked={ruleDraft.set_exclude_from_budget}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_exclude_from_budget: e.target.checked })}
+                />
+                Hide from Budget
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <input
+                  type="checkbox"
+                  checked={ruleDraft.set_exclude_from_reports}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_exclude_from_reports: e.target.checked })}
+                />
+                Hide from Reports
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <input
+                  type="checkbox"
+                  checked={ruleDraft.apply_now}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, apply_now: e.target.checked })}
+                />
+                Apply to existing rows now
+              </label>
+            </div>
+
+            {rulePreview && (
+              <div style={{ padding: '9px 12px', borderRadius: 10, background: 'var(--bg-canvas)', fontSize: 12.5 }}>
+                Matches <strong>{rulePreview.total_matches}</strong> existing transaction(s).
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn btn-subtle" onClick={onClose}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Save Rule</button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

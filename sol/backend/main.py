@@ -1,0 +1,2185 @@
+import asyncio
+import hashlib
+import re
+import sqlite3
+import tempfile
+from contextlib import asynccontextmanager
+from datetime import date
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .budget_service import (
+    current_month_str,
+    get_monthly_budget_view,
+    get_net_worth_history,
+    get_reports_view,
+    upsert_monthly_budget,
+)
+from .config import get_settings
+from .crypto import decrypt_secret, encrypt_secret
+from .csv_service import (
+    CSV_PRESETS,
+    commit_csv_import,
+    export_balances_csv,
+    export_transactions_csv,
+    import_balances_csv,
+    parse_and_stage_csv,
+)
+from .db import connect_db, get_db, init_db
+from .demo_seed import seed_sample_household
+from .providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+from .providers.plaid_provider import (
+    PlaidApiError,
+    PlaidBillingGuardrailError,
+    PlaidProvider,
+)
+from .rules import (
+    apply_rules_to_existing,
+    evaluate_transaction_enrichment,
+    preview_rule,
+    validate_regex,
+)
+from .smart_enrichment import resolve_merchant_brand
+from .sync_service import (
+    get_plaid_trial_slot_status,
+    link_plaid_institution,
+    nightly_sync_scheduler_loop,
+    sync_single_institution,
+    utc_now_iso,
+)
+from .transfer_service import (
+    auto_link_transfers,
+    find_transfer_candidates,
+    link_transfer_pair,
+    unlink_transfer_pair,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    stop_event = asyncio.Event()
+    scheduler_task = asyncio.create_task(nightly_sync_scheduler_loop(stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(
+    title="Sol — Self-Hosted Household Budget",
+    version="1.2.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Request Schemas
+# ---------------------------------------------------------------------------
+class AccountCreatePayload(BaseModel):
+    name: str
+    account_type: str = "checking"
+    tracking_mode: str = "transactions"
+    sync_cadence: str = "manual"
+    sync_day: int = Field(default=1, ge=1, le=28)
+    owner: str = "Joint"
+    mask: Optional[str] = None
+    institution_name: Optional[str] = None
+    initial_balance: Optional[float] = None
+
+
+class AccountUpdatePayload(BaseModel):
+    name: Optional[str] = None
+    mask: Optional[str] = None
+    account_type: Optional[str] = None
+    tracking_mode: Optional[str] = None
+    sync_cadence: Optional[str] = None
+    sync_day: Optional[int] = Field(default=None, ge=1, le=28)
+    owner: Optional[str] = None
+    is_hidden: Optional[int] = None
+
+
+class BalanceCheckinItem(BaseModel):
+    account_id: int
+    current_balance: float
+    available_balance: Optional[float] = None
+    credit_limit: Optional[float] = None
+
+
+class BalanceCheckinPayload(BaseModel):
+    balance_date: Optional[str] = None
+    entries: List[BalanceCheckinItem]
+
+
+class CategoryGroupCreatePayload(BaseModel):
+    name: str
+    icon: Optional[str] = None
+    section: str = "expense"
+    budget_mode: str = "subcategory"
+    budget_bucket: str = "flex"
+    sort_order: int = 50
+
+
+class CategoryGroupUpdatePayload(BaseModel):
+    name: Optional[str] = None
+    icon: Optional[str] = None
+    budget_mode: Optional[str] = None
+    budget_bucket: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class CategoryCreatePayload(BaseModel):
+    group_id: int
+    name: str
+    icon: Optional[str] = None
+    budget_bucket: str = "flex"
+    sort_order: int = 50
+
+
+class CategoryUpdatePayload(BaseModel):
+    group_id: Optional[int] = None
+    name: Optional[str] = None
+    icon: Optional[str] = None
+    budget_bucket: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class BillCreatePayload(BaseModel):
+    name: str
+    expected_amount: float
+    due_day: int = Field(default=1, ge=1, le=31)
+    category_id: Optional[int] = None
+    account_id: Optional[int] = None
+    match_merchant_regex: Optional[str] = None
+    is_autopay: int = 1
+    is_subscription: int = 0
+    is_active: int = 1
+    apply_retroactive: bool = True
+
+
+class BillUpdatePayload(BaseModel):
+    name: Optional[str] = None
+    expected_amount: Optional[float] = None
+    due_day: Optional[int] = Field(default=None, ge=1, le=31)
+    category_id: Optional[int] = None
+    clear_category: bool = False
+    account_id: Optional[int] = None
+    clear_account: bool = False
+    match_merchant_regex: Optional[str] = None
+    is_autopay: Optional[int] = None
+    is_subscription: Optional[int] = None
+    is_active: Optional[int] = None
+
+
+class BudgetTargetPayload(BaseModel):
+    month: str
+    scope_type: str
+    planned_amount: float
+    category_id: Optional[int] = None
+    group_id: Optional[int] = None
+    bill_id: Optional[int] = None
+    bucket_name: Optional[str] = None
+
+
+class TransactionCreatePayload(BaseModel):
+    account_id: int
+    tx_date: str
+    amount: float
+    merchant_raw: str
+    merchant_clean: Optional[str] = None
+    category_id: Optional[int] = None
+    is_bill: int = 0
+    bill_id: Optional[int] = None
+    is_reviewed: int = 1
+    is_transfer: int = 0
+    is_hidden: int = 0
+    exclude_from_budget: int = 0
+    exclude_from_reports: int = 0
+    tags: str = ""
+    notes: str = ""
+
+
+class TransactionUpdatePayload(BaseModel):
+    account_id: Optional[int] = None
+    tx_date: Optional[str] = None
+    amount: Optional[float] = None
+    merchant_clean: Optional[str] = None
+    rename_all_matching: bool = False
+    create_rename_rule: bool = False
+    category_id: Optional[int] = None
+    clear_category: bool = False
+    is_bill: Optional[int] = None
+    bill_id: Optional[int] = None
+    clear_bill: bool = False
+    is_reviewed: Optional[int] = None
+    is_transfer: Optional[int] = None
+    is_hidden: Optional[int] = None
+    exclude_from_budget: Optional[int] = None
+    exclude_from_reports: Optional[int] = None
+    tags: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class SplitItemPayload(BaseModel):
+    amount: float
+    category_id: Optional[int] = None
+    merchant_clean: Optional[str] = None
+    is_bill: int = 0
+    bill_id: Optional[int] = None
+    exclude_from_budget: int = 0
+    exclude_from_reports: int = 0
+    notes: str = ""
+    tags: str = ""
+
+
+class TransactionSplitPayload(BaseModel):
+    splits: List[SplitItemPayload]
+
+
+class TransactionBulkPayload(BaseModel):
+    tx_ids: List[int]
+    action: str
+    category_id: Optional[int] = None
+    merchant_clean: Optional[str] = None
+    bill_id: Optional[int] = None
+    tags: Optional[str] = None
+
+
+class TransferLinkPayload(BaseModel):
+    peer_tx_id: int
+
+
+class MerchantRenamePayload(BaseModel):
+    old_merchant: str
+    new_merchant: str
+    create_rule: bool = True
+    default_category_id: Optional[int] = None
+
+
+class RulePayload(BaseModel):
+    priority: int = 100
+    match_merchant_regex: Optional[str] = None
+    match_account_id: Optional[int] = None
+    min_amount: Optional[float] = None
+    max_amount: Optional[float] = None
+    set_merchant: Optional[str] = None
+    set_category_id: Optional[int] = None
+    set_is_bill: Optional[int] = None
+    set_bill_id: Optional[int] = None
+    set_is_transfer: Optional[int] = None
+    set_is_hidden: Optional[int] = None
+    set_exclude_from_budget: Optional[int] = None
+    set_exclude_from_reports: Optional[int] = None
+    set_is_reviewed: Optional[int] = None
+    set_tags: Optional[str] = None
+    enabled: int = 1
+    apply_now: bool = False
+
+
+class PlaidSettingsPayload(BaseModel):
+    plaid_client_id: Optional[str] = None
+    plaid_secret: Optional[str] = None
+    plaid_env: Optional[str] = None
+    sync_enabled: Optional[bool] = None
+    sync_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    sync_minute: Optional[int] = Field(default=None, ge=0, le=59)
+
+
+class PlaidLinkTokenRequest(BaseModel):
+    product_scope: str = "transactions"
+    institution_id_for_update: Optional[int] = None
+
+
+class PlaidExchangeRequest(BaseModel):
+    public_token: str
+    institution_name: str
+    plaid_institution_id: Optional[str] = None
+    product_scope: str = "transactions"
+    force_duplicate: bool = False
+
+
+class PlaidSimulateRequest(BaseModel):
+    action: str = "link_and_sync"
+    institution_id: Optional[int] = None
+
+
+class SyncRunRequest(BaseModel):
+    institution_id: Optional[int] = None
+    force_write: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Helper Queries & Brand Enrichment
+# ---------------------------------------------------------------------------
+def _attach_tx_brand(tx_dict: Dict[str, Any]) -> Dict[str, Any]:
+    brand = resolve_merchant_brand(tx_dict.get("merchant_clean") or tx_dict.get("merchant_raw") or "")
+    tx_dict["brand_badge"] = brand["badge"]
+    tx_dict["brand_color"] = brand["color"]
+    return tx_dict
+
+
+def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT
+            a.*,
+            i.name AS institution_name,
+            i.provider AS institution_provider,
+            i.status AS institution_status,
+            i.last_error AS institution_error,
+            ab.current_balance AS current_balance,
+            ab.available_balance AS available_balance,
+            ab.credit_limit AS credit_limit,
+            ab.balance_date AS latest_balance_date,
+            ab.source AS latest_balance_source
+        FROM accounts a
+        LEFT JOIN institutions i ON i.id = a.institution_id
+        LEFT JOIN account_balances ab ON ab.id = (
+            SELECT ab2.id
+            FROM account_balances ab2
+            WHERE ab2.account_id = a.id
+            ORDER BY ab2.balance_date DESC, ab2.id DESC
+            LIMIT 1
+        )
+        ORDER BY a.is_hidden ASC, a.account_type ASC, a.name ASC
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
+    insts = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT id, provider, name, external_item_id, plaid_institution_id, product_scope,
+                   status, last_error, last_synced_at, created_at
+            FROM institutions
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    ]
+    unhealthy = [i for i in insts if i["status"] != "ok"]
+    return {
+        "all_ok": len(unhealthy) == 0,
+        "institutions": insts,
+        "unhealthy_institutions": unhealthy,
+    }
+
+
+def _upsert_app_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+        """,
+        (key, value),
+    )
+
+
+TX_JOINED_SELECT = """
+    SELECT
+        t.*,
+        a.name AS account_name,
+        a.mask AS account_mask,
+        c.name AS category_name,
+        c.icon AS category_icon,
+        c.group_id AS category_group_id,
+        c.group_name AS category_group_name,
+        c.budget_bucket AS category_bucket,
+        b.name AS bill_name,
+        peer.tx_date AS peer_tx_date,
+        peer.amount AS peer_amount,
+        peer.merchant_clean AS peer_merchant,
+        pa.name AS peer_account_name,
+        pa.mask AS peer_account_mask
+    FROM transactions t
+    JOIN accounts a ON a.id = t.account_id
+    LEFT JOIN categories c ON c.id = t.category_id
+    LEFT JOIN bills b ON b.id = t.bill_id
+    LEFT JOIN transactions peer ON peer.id = t.transfer_peer_tx_id
+    LEFT JOIN accounts pa ON pa.id = peer.account_id
+"""
+
+
+# ---------------------------------------------------------------------------
+# System, Health & Demo Routes
+# ---------------------------------------------------------------------------
+@app.get("/api/health")
+def api_health():
+    settings = get_settings()
+    plaid = PlaidProvider(settings)
+    with get_db() as conn:
+        sync_health = _get_sync_health(conn)
+        trial_slots = get_plaid_trial_slot_status(conn)
+        tx_count = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM transactions WHERE COALESCE(is_split_parent, 0) = 0"
+        ).fetchone()["cnt"]
+        needs_review_count = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM transactions WHERE COALESCE(is_split_parent, 0) = 0 AND is_hidden = 0 AND COALESCE(is_reviewed, 0) = 0"
+        ).fetchone()["cnt"]
+        acct_count = conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()["cnt"]
+    return {
+        "status": "ok",
+        "current_month": current_month_str(),
+        "database_path": settings.database_path,
+        "plaid_configured": plaid.is_configured,
+        "plaid_env": settings.plaid_env,
+        "sync_schedule": f"{settings.sync_hour:02d}:{settings.sync_minute:02d}",
+        "sync_enabled": settings.sync_enabled,
+        "plaid_trial_slots": trial_slots,
+        "sync_health": sync_health,
+        "counts": {
+            "accounts": acct_count,
+            "transactions": tx_count,
+            "needs_review": needs_review_count,
+        },
+    }
+
+
+@app.post("/api/demo/seed")
+def api_seed_demo():
+    with get_db() as conn:
+        return seed_sample_household(conn)
+
+
+@app.post("/api/demo/reset")
+def api_reset_data():
+    with get_db() as conn:
+        conn.execute("DELETE FROM transactions")
+        conn.execute("DELETE FROM account_balances")
+        conn.execute("DELETE FROM monthly_budgets")
+        conn.execute("DELETE FROM rules")
+        conn.execute("DELETE FROM bills")
+        conn.execute("DELETE FROM accounts")
+        conn.execute("DELETE FROM sync_logs")
+        conn.execute("DELETE FROM institutions WHERE provider = 'manual' OR external_item_id LIKE 'sim_%'")
+        conn.execute("DELETE FROM categories")
+        conn.execute("DELETE FROM category_groups")
+    init_db()
+    return {"reset": True}
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+@app.get("/api/dashboard")
+def api_dashboard(month: Optional[str] = Query(default=None)):
+    with get_db() as conn:
+        sync_health = _get_sync_health(conn)
+        budget = get_monthly_budget_view(conn, month=month)
+        net_worth = get_net_worth_history(conn)
+        accounts = _list_accounts_with_latest_balance(conn)
+        recent_rows = conn.execute(
+            f"""
+            {TX_JOINED_SELECT}
+            WHERE t.is_hidden = 0 AND COALESCE(t.is_split_parent, 0) = 0 AND a.is_hidden = 0
+            ORDER BY t.tx_date DESC, t.id DESC
+            LIMIT 10
+            """
+        ).fetchall()
+        needs_review_rows = conn.execute(
+            f"""
+            {TX_JOINED_SELECT}
+            WHERE t.is_hidden = 0
+              AND COALESCE(t.is_split_parent, 0) = 0
+              AND a.is_hidden = 0
+              AND COALESCE(t.is_reviewed, 0) = 0
+            ORDER BY t.tx_date DESC, t.id DESC
+            LIMIT 8
+            """
+        ).fetchall()
+        needs_review_total = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.is_hidden = 0
+              AND COALESCE(t.is_split_parent, 0) = 0
+              AND a.is_hidden = 0
+              AND COALESCE(t.is_reviewed, 0) = 0
+            """
+        ).fetchone()["cnt"]
+
+    return {
+        "month": budget["month"],
+        "sync_health": sync_health,
+        "budget": budget,
+        "net_worth": net_worth,
+        "accounts": accounts,
+        "recent_transactions": [_attach_tx_brand(dict(r)) for r in recent_rows],
+        "needs_review_transactions": [_attach_tx_brand(dict(r)) for r in needs_review_rows],
+        "needs_review_count": int(needs_review_total),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Institutions, Plaid Config, Link, Sync & Local Simulator
+# ---------------------------------------------------------------------------
+@app.get("/api/institutions")
+def api_list_institutions():
+    settings = get_settings()
+    plaid = PlaidProvider(settings)
+    with get_db() as conn:
+        health = _get_sync_health(conn)
+        slots = get_plaid_trial_slot_status(conn)
+        logs = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT sl.*, i.name AS institution_name
+                FROM sync_logs sl
+                LEFT JOIN institutions i ON i.id = sl.institution_id
+                ORDER BY sl.id DESC
+                LIMIT 25
+                """
+            ).fetchall()
+        ]
+    return {
+        "plaid_configured": plaid.is_configured,
+        "plaid_client_id_masked": (
+            f"{settings.plaid_client_id[:4]}••••{settings.plaid_client_id[-3:]}"
+            if len(settings.plaid_client_id) > 7
+            else ("Configured" if settings.plaid_client_id else "")
+        ),
+        "plaid_env": settings.plaid_env,
+        "sync_enabled": settings.sync_enabled,
+        "sync_hour": settings.sync_hour,
+        "sync_minute": settings.sync_minute,
+        "plaid_trial_slots": slots,
+        "institutions": health["institutions"],
+        "sync_logs": logs,
+    }
+
+
+@app.put("/api/settings/plaid")
+def api_save_plaid_settings(payload: PlaidSettingsPayload):
+    settings = get_settings()
+    with get_db() as conn:
+        if payload.plaid_client_id is not None:
+            _upsert_app_setting(conn, "plaid_client_id", payload.plaid_client_id.strip())
+        if payload.plaid_secret is not None and payload.plaid_secret.strip() != "":
+            enc = encrypt_secret(payload.plaid_secret.strip(), settings.secret_key_path)
+            _upsert_app_setting(conn, "plaid_secret_encrypted", enc or "")
+        if payload.plaid_env is not None and payload.plaid_env in ("production", "sandbox"):
+            _upsert_app_setting(conn, "plaid_env", payload.plaid_env)
+        if payload.sync_enabled is not None:
+            _upsert_app_setting(conn, "sync_enabled", "true" if payload.sync_enabled else "false")
+        if payload.sync_hour is not None:
+            _upsert_app_setting(conn, "sync_hour", str(payload.sync_hour))
+        if payload.sync_minute is not None:
+            _upsert_app_setting(conn, "sync_minute", str(payload.sync_minute))
+    updated = get_settings()
+    return {
+        "saved": True,
+        "plaid_configured": bool(updated.plaid_client_id and updated.plaid_secret),
+        "plaid_env": updated.plaid_env,
+        "sync_schedule": f"{updated.sync_hour:02d}:{updated.sync_minute:02d}",
+    }
+
+
+@app.post("/api/plaid/link-token")
+def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
+    plaid = PlaidProvider()
+    update_token: Optional[str] = None
+    product_scope = payload.product_scope
+
+    with get_db() as conn:
+        if payload.institution_id_for_update is not None:
+            inst = conn.execute(
+                "SELECT * FROM institutions WHERE id = ? AND provider = 'plaid'",
+                (payload.institution_id_for_update,),
+            ).fetchone()
+            if not inst:
+                raise HTTPException(status_code=404, detail="Plaid institution not found")
+            update_token = decrypt_secret(inst["encrypted_credentials"])
+            product_scope = inst["product_scope"] or "transactions"
+        else:
+            slots = get_plaid_trial_slot_status(conn)
+            if slots["used_items"] >= slots["trial_cap"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Plaid Trial 10-Item lifetime cap reached ({slots['used_items']}/{slots['trial_cap']}). "
+                        "Use CSV/Manual check-in or upgrade Plaid plan."
+                    ),
+                )
+
+    try:
+        return plaid.create_link_token(
+            product_scope=product_scope,
+            access_token_for_update=update_token,
+        )
+    except (PlaidBillingGuardrailError, PlaidApiError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/plaid/exchange")
+def api_exchange_plaid_token(payload: PlaidExchangeRequest):
+    with get_db() as conn:
+        try:
+            return link_plaid_institution(
+                conn,
+                public_token=payload.public_token,
+                institution_name=payload.institution_name,
+                plaid_institution_id=payload.plaid_institution_id,
+                product_scope=payload.product_scope,
+                force_duplicate=payload.force_duplicate,
+            )
+        except (PlaidBillingGuardrailError, PlaidApiError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class _LocalSimulatedPlaidProvider(SyncProvider):
+    provider_name = "plaid"
+
+    def __init__(self, step: str = "initial"):
+        self.step = step
+
+    def sync_institution(
+        self,
+        decrypted_credential: str,
+        sync_cursor: Optional[str] = None,
+        product_scope: str = "transactions",
+    ) -> ProviderSyncResult:
+        today_iso = date.today().isoformat()
+        accounts = [
+            NormalizedAccount(
+                external_account_id="sim_capone_chk",
+                name="Capital One 360 Checking (Sim)",
+                official_name="Capital One 360 Checking",
+                mask="4410",
+                account_type="checking",
+                current_balance=6420.80 if self.step == "initial" else 6352.40,
+                available_balance=6420.80,
+            ),
+            NormalizedAccount(
+                external_account_id="sim_capone_venture",
+                name="Venture X Card (Sim)",
+                official_name="Capital One Venture X",
+                mask="8829",
+                account_type="credit",
+                current_balance=-612.50 if self.step == "initial" else -680.90,
+                available_balance=19319.10,
+                credit_limit=20000.0,
+            ),
+        ]
+        if self.step == "initial" or not sync_cursor:
+            return ProviderSyncResult(
+                accounts=accounts,
+                added=[
+                    NormalizedTransaction(
+                        external_tx_id="sim_tx_pending_1",
+                        external_account_id="sim_capone_venture",
+                        tx_date=today_iso,
+                        amount=-24.80,
+                        merchant_raw="SQ *SWEETGREEN 0042",
+                        merchant_clean="SQ *SWEETGREEN 0042",
+                        is_pending=True,
+                    ),
+                    NormalizedTransaction(
+                        external_tx_id="sim_tx_posted_1",
+                        external_account_id="sim_capone_venture",
+                        tx_date=today_iso,
+                        amount=-128.50,
+                        merchant_raw="WHOLEFDS MKT #10208",
+                        merchant_clean="WHOLEFDS MKT #10208",
+                        is_pending=False,
+                    ),
+                ],
+                next_cursor="sim_cursor_v1",
+                status="ok",
+            )
+        return ProviderSyncResult(
+            accounts=accounts,
+            added=[
+                NormalizedTransaction(
+                    external_tx_id=f"sim_tx_posted_{sync_cursor[-2:]}",
+                    pending_external_tx_id="sim_tx_pending_1",
+                    external_account_id="sim_capone_venture",
+                    tx_date=today_iso,
+                    amount=-24.80,
+                    merchant_raw="SQ *SWEETGREEN 0042",
+                    merchant_clean="SQ *SWEETGREEN 0042",
+                    is_pending=False,
+                )
+            ],
+            next_cursor="sim_cursor_v2",
+            status="ok",
+        )
+
+
+@app.post("/api/plaid/simulate")
+def api_simulate_plaid(payload: PlaidSimulateRequest):
+    with get_db() as conn:
+        sim_inst = conn.execute(
+            "SELECT * FROM institutions WHERE external_item_id = 'sim_item_capone'"
+        ).fetchone()
+
+        if payload.action == "link_and_sync":
+            if not sim_inst:
+                enc = encrypt_secret("sim-access-token-capone")
+                cur = conn.execute(
+                    """
+                    INSERT INTO institutions (
+                        provider, external_item_id, plaid_institution_id, product_scope,
+                        name, encrypted_credentials, status
+                    ) VALUES ('plaid', 'sim_item_capone', 'ins_sim_capone', 'transactions', 'Capital One (Simulated OAuth)', ?, 'ok')
+                    """,
+                    (enc,),
+                )
+                inst_id = int(cur.lastrowid)
+                res = sync_single_institution(conn, inst_id, provider=_LocalSimulatedPlaidProvider("initial"), force_write=True)
+                return {"action": "linked", "institution_id": inst_id, "sync": res}
+            inst_id = int(sim_inst["id"])
+            res = sync_single_institution(conn, inst_id, provider=_LocalSimulatedPlaidProvider("followup"), force_write=True)
+            return {"action": "synced_followup", "institution_id": inst_id, "sync": res}
+
+        target_id = payload.institution_id or (int(sim_inst["id"]) if sim_inst else None)
+        if not target_id:
+            raise HTTPException(status_code=400, detail="Link simulated institution first.")
+
+        if payload.action == "trigger_reauth":
+            conn.execute(
+                """
+                UPDATE institutions
+                SET status = 'needs_reauth',
+                    last_error = 'ITEM_LOGIN_REQUIRED: Bank OAuth consent expired — use Update Mode to re-authenticate without using a Trial slot.'
+                WHERE id = ?
+                """,
+                (target_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO sync_logs (institution_id, started_at, finished_at, status, message)
+                VALUES (?, ?, ?, 'needs_reauth', 'ITEM_LOGIN_REQUIRED')
+                """,
+                (target_id, utc_now_iso(), utc_now_iso()),
+            )
+            return {"action": "trigger_reauth", "institution_id": target_id}
+
+        if payload.action == "resolve_reauth":
+            res = sync_single_institution(conn, target_id, provider=_LocalSimulatedPlaidProvider("followup"), force_write=True)
+            return {"action": "resolved_reauth", "institution_id": target_id, "sync": res}
+
+        raise HTTPException(status_code=400, detail=f"Unknown simulation action: {payload.action}")
+
+
+@app.post("/api/institutions/{institution_id}/mark-reauth-complete")
+def api_mark_reauth_complete(institution_id: int):
+    with get_db() as conn:
+        inst = conn.execute("SELECT * FROM institutions WHERE id = ?", (institution_id,)).fetchone()
+        if not inst:
+            raise HTTPException(status_code=404, detail="Institution not found")
+        if str(inst["external_item_id"] or "").startswith("sim_"):
+            return sync_single_institution(conn, institution_id, provider=_LocalSimulatedPlaidProvider("followup"), force_write=True)
+        try:
+            return sync_single_institution(conn, institution_id, force_write=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sync/run")
+def api_run_sync(payload: SyncRunRequest):
+    with get_db() as conn:
+        try:
+            if payload.institution_id is not None:
+                inst = conn.execute("SELECT * FROM institutions WHERE id = ?", (payload.institution_id,)).fetchone()
+                if inst and str(inst["external_item_id"] or "").startswith("sim_"):
+                    res = sync_single_institution(
+                        conn, payload.institution_id, provider=_LocalSimulatedPlaidProvider("followup"), force_write=True
+                    )
+                    return {"results": [res]}
+                res = sync_single_institution(conn, payload.institution_id, force_write=payload.force_write)
+                return {"results": [res]}
+
+            rows = conn.execute("SELECT id, external_item_id FROM institutions WHERE provider != 'manual'").fetchall()
+            results = []
+            for r in rows:
+                if str(r["external_item_id"] or "").startswith("sim_"):
+                    results.append(
+                        sync_single_institution(
+                            conn, int(r["id"]), provider=_LocalSimulatedPlaidProvider("followup"), force_write=payload.force_write
+                        )
+                    )
+                else:
+                    results.append(sync_single_institution(conn, int(r["id"]), force_write=payload.force_write))
+            return {"results": results}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Accounts & Manual Monthly Check-In
+# ---------------------------------------------------------------------------
+@app.get("/api/accounts")
+def api_list_accounts():
+    with get_db() as conn:
+        return {"accounts": _list_accounts_with_latest_balance(conn)}
+
+
+@app.post("/api/accounts")
+def api_create_account(payload: AccountCreatePayload):
+    with get_db() as conn:
+        inst_id: Optional[int] = None
+        if payload.institution_name and payload.institution_name.strip():
+            iname = payload.institution_name.strip()
+            existing_inst = conn.execute(
+                "SELECT id FROM institutions WHERE provider = 'manual' AND lower(name) = lower(?)",
+                (iname,),
+            ).fetchone()
+            if existing_inst:
+                inst_id = int(existing_inst["id"])
+            else:
+                cur_i = conn.execute(
+                    "INSERT INTO institutions (provider, name, status) VALUES ('manual', ?, 'ok')",
+                    (iname,),
+                )
+                inst_id = int(cur_i.lastrowid)
+
+        cur = conn.execute(
+            """
+            INSERT INTO accounts (
+                institution_id, name, mask, account_type,
+                tracking_mode, sync_cadence, sync_day, owner
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                inst_id,
+                payload.name.strip(),
+                payload.mask,
+                payload.account_type,
+                payload.tracking_mode,
+                payload.sync_cadence,
+                payload.sync_day,
+                payload.owner or "Joint",
+            ),
+        )
+        acct_id = int(cur.lastrowid)
+
+        if payload.initial_balance is not None:
+            bal = float(payload.initial_balance)
+            conn.execute(
+                """
+                INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+                VALUES (?, ?, ?, 'manual')
+                """,
+                (acct_id, date.today().strftime("%Y-%m-%d"), round(bal, 2)),
+            )
+
+        return {"id": acct_id}
+
+
+@app.patch("/api/accounts/{account_id}")
+def api_update_account(account_id: int, payload: AccountUpdatePayload):
+    fields = []
+    params: List[Any] = []
+    for key in ("name", "mask", "account_type", "tracking_mode", "sync_cadence", "sync_day", "owner", "is_hidden"):
+        val = getattr(payload, key)
+        if val is not None:
+            fields.append(f"{key} = ?")
+            params.append(val)
+    if not fields:
+        return {"updated": False}
+    params.append(account_id)
+    with get_db() as conn:
+        conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", params)
+    return {"updated": True}
+
+
+@app.delete("/api/accounts/{account_id}")
+def api_delete_account(account_id: int):
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT a.id, i.provider
+            FROM accounts a
+            LEFT JOIN institutions i ON i.id = a.institution_id
+            WHERE a.id = ?
+            """,
+            (account_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Account not found")
+        if row["provider"] == "plaid":
+            conn.execute("UPDATE accounts SET is_hidden = 1 WHERE id = ?", (account_id,))
+            return {"deleted": False, "hidden": True, "note": "Plaid account hidden safely to preserve Trial Item."}
+        conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        return {"deleted": True}
+
+
+@app.post("/api/balances/checkin")
+def api_balance_checkin(payload: BalanceCheckinPayload):
+    snap_date = payload.balance_date or date.today().strftime("%Y-%m-%d")
+    cur_month = snap_date[:7]
+    saved = 0
+    with get_db() as conn:
+        for item in payload.entries:
+            conn.execute(
+                """
+                INSERT INTO account_balances (
+                    account_id, balance_date, current_balance, available_balance, credit_limit, source
+                ) VALUES (?, ?, ?, ?, ?, 'manual')
+                ON CONFLICT(account_id, balance_date) DO UPDATE SET
+                    current_balance = excluded.current_balance,
+                    available_balance = COALESCE(excluded.available_balance, account_balances.available_balance),
+                    credit_limit = COALESCE(excluded.credit_limit, account_balances.credit_limit),
+                    source = 'manual'
+                """,
+                (
+                    item.account_id,
+                    snap_date,
+                    round(float(item.current_balance), 2),
+                    round(float(item.available_balance), 2) if item.available_balance is not None else None,
+                    round(float(item.credit_limit), 2) if item.credit_limit is not None else None,
+                ),
+            )
+            conn.execute(
+                "UPDATE accounts SET last_written_month = ? WHERE id = ?",
+                (cur_month, item.account_id),
+            )
+            saved += 1
+    return {"saved": saved, "balance_date": snap_date}
+
+
+# ---------------------------------------------------------------------------
+# Category Groups, Subcategories, Bills & Budgets
+# ---------------------------------------------------------------------------
+@app.get("/api/categories")
+def api_list_categories():
+    with get_db() as conn:
+        groups = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM category_groups ORDER BY sort_order ASC, id ASC").fetchall()
+        ]
+        cats = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM categories ORDER BY sort_order ASC, id ASC").fetchall()
+        ]
+    by_gid: Dict[int, List[Dict[str, Any]]] = {}
+    for c in cats:
+        if c["group_id"] is not None:
+            by_gid.setdefault(int(c["group_id"]), []).append(c)
+    for g in groups:
+        g["subcategories"] = by_gid.get(int(g["id"]), [])
+    return {"groups": groups, "categories": cats}
+
+
+@app.post("/api/category-groups")
+def api_create_category_group(payload: CategoryGroupCreatePayload):
+    with get_db() as conn:
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO category_groups (name, icon, section, budget_mode, budget_bucket, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.name.strip(),
+                    payload.icon,
+                    payload.section,
+                    payload.budget_mode,
+                    payload.budget_bucket,
+                    payload.sort_order,
+                ),
+            )
+            return {"id": cur.lastrowid}
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=400, detail=f"Category group already exists: {exc}") from exc
+
+
+@app.patch("/api/category-groups/{group_id}")
+def api_update_category_group(group_id: int, payload: CategoryGroupUpdatePayload):
+    with get_db() as conn:
+        existing = conn.execute("SELECT * FROM category_groups WHERE id = ?", (group_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Category group not found")
+
+        new_name = payload.name.strip() if payload.name else existing["name"]
+        new_icon = payload.icon if payload.icon is not None else existing["icon"]
+        new_mode = payload.budget_mode or existing["budget_mode"]
+        new_bucket = payload.budget_bucket or existing["budget_bucket"]
+        new_sort = payload.sort_order if payload.sort_order is not None else existing["sort_order"]
+
+        conn.execute(
+            """
+            UPDATE category_groups
+            SET name = ?, icon = ?, budget_mode = ?, budget_bucket = ?, sort_order = ?
+            WHERE id = ?
+            """,
+            (new_name, new_icon, new_mode, new_bucket, new_sort, group_id),
+        )
+        if new_name != existing["name"]:
+            conn.execute("UPDATE categories SET group_name = ? WHERE group_id = ?", (new_name, group_id))
+        return {"updated": True}
+
+
+@app.delete("/api/category-groups/{group_id}")
+def api_delete_category_group(group_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM category_groups WHERE id = ?", (group_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/categories")
+def api_create_category(payload: CategoryCreatePayload):
+    with get_db() as conn:
+        grp = conn.execute("SELECT * FROM category_groups WHERE id = ?", (payload.group_id,)).fetchone()
+        if not grp:
+            raise HTTPException(status_code=404, detail="Category group not found")
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO categories (group_id, group_name, name, icon, budget_bucket, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (payload.group_id, grp["name"], payload.name.strip(), payload.icon, payload.budget_bucket, payload.sort_order),
+            )
+            return {"id": cur.lastrowid}
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=400, detail=f"Subcategory already exists in group: {exc}") from exc
+
+
+@app.patch("/api/categories/{category_id}")
+def api_update_category(category_id: int, payload: CategoryUpdatePayload):
+    with get_db() as conn:
+        existing = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Category not found")
+
+        gid = payload.group_id if payload.group_id is not None else existing["group_id"]
+        grp = conn.execute("SELECT * FROM category_groups WHERE id = ?", (gid,)).fetchone()
+        gname = grp["name"] if grp else existing["group_name"]
+        new_name = payload.name.strip() if payload.name else existing["name"]
+        new_icon = payload.icon if payload.icon is not None else existing["icon"]
+        new_bucket = payload.budget_bucket or existing["budget_bucket"]
+        new_sort = payload.sort_order if payload.sort_order is not None else existing["sort_order"]
+
+        conn.execute(
+            """
+            UPDATE categories
+            SET group_id = ?, group_name = ?, name = ?, icon = ?, budget_bucket = ?, sort_order = ?
+            WHERE id = ?
+            """,
+            (gid, gname, new_name, new_icon, new_bucket, new_sort, category_id),
+        )
+        return {"updated": True}
+
+
+@app.delete("/api/categories/{category_id}")
+def api_delete_category(category_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+    return {"deleted": True}
+
+
+@app.get("/api/bills")
+def api_list_bills():
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name, a.name AS account_name
+            FROM bills b
+            LEFT JOIN categories c ON c.id = b.category_id
+            LEFT JOIN accounts a ON a.id = b.account_id
+            ORDER BY b.is_active DESC, b.due_day ASC, b.sort_order ASC, b.id ASC
+            """
+        ).fetchall()
+    return {"bills": [dict(r) for r in rows]}
+
+
+@app.post("/api/bills")
+def api_create_bill(payload: BillCreatePayload):
+    try:
+        validate_regex(payload.match_merchant_regex)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO bills (
+                name, expected_amount, due_day, category_id, account_id,
+                match_merchant_regex, is_autopay, is_subscription, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.name.strip(),
+                round(abs(float(payload.expected_amount)), 2),
+                payload.due_day,
+                payload.category_id,
+                payload.account_id,
+                (payload.match_merchant_regex or "").strip() or None,
+                payload.is_autopay,
+                payload.is_subscription,
+                payload.is_active,
+            ),
+        )
+        bill_id = int(cur.lastrowid)
+        matched_updated = 0
+        if payload.apply_retroactive and (payload.match_merchant_regex or "").strip():
+            res = apply_rules_to_existing(conn, only_uncategorized=False)
+            matched_updated = res["updated"]
+        return {"id": bill_id, "retroactive_updated": matched_updated}
+
+
+@app.patch("/api/bills/{bill_id}")
+def api_update_bill(bill_id: int, payload: BillUpdatePayload):
+    if payload.match_merchant_regex is not None:
+        try:
+            validate_regex(payload.match_merchant_regex)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with get_db() as conn:
+        existing = conn.execute("SELECT * FROM bills WHERE id = ?", (bill_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Bill not found")
+
+        name = payload.name.strip() if payload.name else existing["name"]
+        expected_amount = (
+            round(abs(float(payload.expected_amount)), 2)
+            if payload.expected_amount is not None
+            else existing["expected_amount"]
+        )
+        due_day = payload.due_day if payload.due_day is not None else existing["due_day"]
+        category_id = None if payload.clear_category else (
+            payload.category_id if payload.category_id is not None else existing["category_id"]
+        )
+        account_id = None if payload.clear_account else (
+            payload.account_id if payload.account_id is not None else existing["account_id"]
+        )
+        match_regex = (
+            (payload.match_merchant_regex.strip() or None)
+            if payload.match_merchant_regex is not None
+            else existing["match_merchant_regex"]
+        )
+        is_autopay = payload.is_autopay if payload.is_autopay is not None else existing["is_autopay"]
+        is_subscription = payload.is_subscription if payload.is_subscription is not None else existing["is_subscription"]
+        is_active = payload.is_active if payload.is_active is not None else existing["is_active"]
+
+        conn.execute(
+            """
+            UPDATE bills
+            SET name = ?, expected_amount = ?, due_day = ?, category_id = ?, account_id = ?,
+                match_merchant_regex = ?, is_autopay = ?, is_subscription = ?, is_active = ?
+            WHERE id = ?
+            """,
+            (
+                name,
+                expected_amount,
+                due_day,
+                category_id,
+                account_id,
+                match_regex,
+                is_autopay,
+                is_subscription,
+                is_active,
+                bill_id,
+            ),
+        )
+    return {"updated": True}
+
+
+@app.delete("/api/bills/{bill_id}")
+def api_delete_bill(bill_id: int):
+    with get_db() as conn:
+        conn.execute("UPDATE transactions SET is_bill = 0, bill_id = NULL WHERE bill_id = ?", (bill_id,))
+        conn.execute("DELETE FROM bills WHERE id = ?", (bill_id,))
+    return {"deleted": True}
+
+
+@app.get("/api/budget")
+def api_get_budget(month: Optional[str] = Query(default=None)):
+    with get_db() as conn:
+        return get_monthly_budget_view(conn, month=month)
+
+
+@app.put("/api/budget/target")
+def api_put_budget_target(payload: BudgetTargetPayload):
+    with get_db() as conn:
+        return upsert_monthly_budget(
+            conn,
+            month=payload.month,
+            scope_type=payload.scope_type,
+            planned_amount=payload.planned_amount,
+            category_id=payload.category_id,
+            group_id=payload.group_id,
+            bill_id=payload.bill_id,
+            bucket_name=payload.bucket_name,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Transactions Ledger, Review Queue, Splits, Linked Transfers & Bulk Actions
+# ---------------------------------------------------------------------------
+@app.get("/api/transactions")
+def api_list_transactions(
+    month: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    account_id: Optional[int] = Query(default=None),
+    category_id: Optional[int] = Query(default=None),
+    group_id: Optional[int] = Query(default=None),
+    bucket: Optional[str] = Query(default=None),
+    review_status: Optional[str] = Query(default=None),  # 'needs_review' | 'reviewed'
+    include_hidden: bool = Query(default=False),
+    limit: int = Query(default=300, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+):
+    clauses = ["COALESCE(t.is_split_parent, 0) = 0"]
+    params: List[Any] = []
+
+    if month:
+        clauses.append("strftime('%Y-%m', t.tx_date) = ?")
+        params.append(month)
+    if not include_hidden:
+        clauses.append("t.is_hidden = 0")
+    if account_id is not None:
+        clauses.append("t.account_id = ?")
+        params.append(account_id)
+    if category_id is not None:
+        clauses.append("t.category_id = ?")
+        params.append(category_id)
+    if group_id is not None:
+        clauses.append("c.group_id = ?")
+        params.append(group_id)
+    if review_status == "needs_review":
+        clauses.append("COALESCE(t.is_reviewed, 0) = 0")
+    elif review_status == "reviewed":
+        clauses.append("COALESCE(t.is_reviewed, 0) = 1")
+
+    if bucket == "uncategorized":
+        clauses.append("t.category_id IS NULL AND t.is_transfer = 0 AND COALESCE(t.is_bill, 0) = 0")
+    elif bucket == "bills":
+        clauses.append("(t.is_bill = 1 OR t.bill_id IS NOT NULL)")
+    elif bucket == "transfer":
+        clauses.append("(t.is_transfer = 1 OR c.budget_bucket = 'transfer')")
+    elif bucket in ("flex", "fixed", "income"):
+        clauses.append("c.budget_bucket = ? AND COALESCE(t.is_bill, 0) = 0 AND t.bill_id IS NULL")
+        params.append(bucket)
+
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        clauses.append(
+            "(t.merchant_clean LIKE ? OR t.merchant_raw LIKE ? OR t.notes LIKE ? OR COALESCE(t.tags, '') LIKE ? OR c.name LIKE ? OR a.name LIKE ?)"
+        )
+        params.extend([q, q, q, q, q, q])
+
+    where_sql = " AND ".join(clauses)
+    with get_db() as conn:
+        stats = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(t.amount), 0) AS net_sum,
+                SUM(CASE WHEN COALESCE(t.is_reviewed, 0) = 0 THEN 1 ELSE 0 END) AS unreviewed_cnt
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            LEFT JOIN categories c ON c.id = t.category_id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchone()
+
+        rows = conn.execute(
+            f"""
+            {TX_JOINED_SELECT}
+            WHERE {where_sql}
+            ORDER BY t.tx_date DESC, t.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+
+    return {
+        "total_count": int(stats["cnt"]),
+        "needs_review_count": int(stats["unreviewed_cnt"] or 0),
+        "net_sum": round(float(stats["net_sum"]), 2),
+        "transactions": [_attach_tx_brand(dict(r)) for r in rows],
+    }
+
+
+@app.post("/api/transactions")
+def api_create_transaction(payload: TransactionCreatePayload):
+    with get_db() as conn:
+        ext_seed = f"manual|{payload.account_id}|{payload.tx_date}|{payload.amount}|{payload.merchant_raw}|{date.today().isoformat()}"
+        ext_id = "man_" + hashlib.sha256(f"{ext_seed}|{id(payload)}".encode()).hexdigest()[:24]
+
+        candidate = {
+            "account_id": payload.account_id,
+            "tx_date": payload.tx_date,
+            "amount": round(float(payload.amount), 2),
+            "merchant_raw": payload.merchant_raw.strip(),
+            "merchant_clean": (payload.merchant_clean or "").strip(),
+            "category_id": payload.category_id,
+            "is_bill": 1 if (payload.is_bill or payload.bill_id) else 0,
+            "bill_id": payload.bill_id,
+            "is_reviewed": payload.is_reviewed,
+            "is_transfer": payload.is_transfer,
+            "is_hidden": payload.is_hidden,
+            "exclude_from_budget": payload.exclude_from_budget,
+            "exclude_from_reports": payload.exclude_from_reports,
+            "tags": payload.tags.strip(),
+            "notes": payload.notes,
+        }
+        enriched = evaluate_transaction_enrichment(conn, candidate)
+        if not candidate["merchant_clean"]:
+            candidate["merchant_clean"] = enriched["merchant_clean"]
+        if candidate["category_id"] is None:
+            candidate["category_id"] = enriched["category_id"]
+        if not candidate["is_bill"] and enriched["is_bill"]:
+            candidate["is_bill"] = enriched["is_bill"]
+            candidate["bill_id"] = enriched["bill_id"]
+        if not candidate["is_transfer"] and enriched["is_transfer"]:
+            candidate["is_transfer"] = enriched["is_transfer"]
+
+        cur = conn.execute(
+            """
+            INSERT INTO transactions (
+                account_id, external_tx_id, tx_date, amount,
+                merchant_raw, merchant_clean, category_id,
+                is_bill, bill_id, is_pending, is_reviewed, is_transfer,
+                is_hidden, exclude_from_budget, exclude_from_reports, tags, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                candidate["account_id"],
+                ext_id,
+                candidate["tx_date"],
+                candidate["amount"],
+                candidate["merchant_raw"],
+                candidate["merchant_clean"],
+                candidate["category_id"],
+                candidate["is_bill"],
+                candidate["bill_id"],
+                candidate["is_reviewed"],
+                candidate["is_transfer"],
+                candidate["is_hidden"],
+                candidate["exclude_from_budget"],
+                candidate["exclude_from_reports"],
+                candidate["tags"],
+                candidate["notes"],
+            ),
+        )
+        tx_id = int(cur.lastrowid)
+        auto_link_transfers(conn)
+        return {"id": tx_id}
+
+
+@app.patch("/api/transactions/{tx_id}")
+def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
+    with get_db() as conn:
+        existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+
+        old_merchant = existing["merchant_clean"] or existing["merchant_raw"] or ""
+        account_id = payload.account_id if payload.account_id is not None else existing["account_id"]
+        tx_date = payload.tx_date if payload.tx_date is not None else existing["tx_date"]
+        amount = round(float(payload.amount), 2) if payload.amount is not None else existing["amount"]
+        merchant_clean = payload.merchant_clean.strip() if payload.merchant_clean is not None else existing["merchant_clean"]
+        category_id = None if payload.clear_category else (
+            payload.category_id if payload.category_id is not None else existing["category_id"]
+        )
+
+        if payload.clear_bill:
+            bill_id = None
+            is_bill = 0
+        else:
+            bill_id = payload.bill_id if payload.bill_id is not None else existing["bill_id"]
+            if payload.is_bill is not None:
+                is_bill = int(payload.is_bill)
+                if is_bill == 0:
+                    bill_id = None
+            elif payload.bill_id is not None:
+                is_bill = 1
+            else:
+                is_bill = int(existing["is_bill"] or 0)
+
+        if bill_id is not None and category_id is None and not payload.clear_category:
+            bill_row = conn.execute("SELECT category_id FROM bills WHERE id = ?", (bill_id,)).fetchone()
+            if bill_row and bill_row["category_id"] is not None:
+                category_id = bill_row["category_id"]
+
+        is_reviewed = int(payload.is_reviewed) if payload.is_reviewed is not None else int(existing["is_reviewed"] or 0)
+        is_transfer = int(payload.is_transfer) if payload.is_transfer is not None else int(existing["is_transfer"] or 0)
+        is_hidden = int(payload.is_hidden) if payload.is_hidden is not None else int(existing["is_hidden"] or 0)
+        exclude_from_budget = (
+            int(payload.exclude_from_budget)
+            if payload.exclude_from_budget is not None
+            else int(existing["exclude_from_budget"] or 0)
+        )
+        exclude_from_reports = (
+            int(payload.exclude_from_reports)
+            if payload.exclude_from_reports is not None
+            else int(existing["exclude_from_reports"] or 0)
+        )
+        tags = payload.tags.strip() if payload.tags is not None else (existing["tags"] or "")
+        notes = payload.notes if payload.notes is not None else existing["notes"]
+
+        if payload.category_id is not None and payload.is_transfer is None:
+            cat_row = conn.execute("SELECT budget_bucket FROM categories WHERE id = ?", (category_id,)).fetchone()
+            if cat_row and cat_row["budget_bucket"] == "transfer":
+                is_transfer = 1
+
+        conn.execute(
+            """
+            UPDATE transactions
+            SET account_id = ?,
+                tx_date = ?,
+                amount = ?,
+                merchant_clean = ?,
+                category_id = ?,
+                is_bill = ?,
+                bill_id = ?,
+                is_reviewed = ?,
+                is_transfer = ?,
+                is_hidden = ?,
+                exclude_from_budget = ?,
+                exclude_from_reports = ?,
+                tags = ?,
+                notes = ?
+            WHERE id = ?
+            """,
+            (
+                account_id,
+                tx_date,
+                amount,
+                merchant_clean,
+                category_id,
+                is_bill,
+                bill_id,
+                is_reviewed,
+                is_transfer,
+                is_hidden,
+                exclude_from_budget,
+                exclude_from_reports,
+                tags,
+                notes,
+                tx_id,
+            ),
+        )
+
+        renamed_count = 0
+        if payload.rename_all_matching and merchant_clean and old_merchant:
+            cur = conn.execute(
+                """
+                UPDATE transactions
+                SET merchant_clean = ?
+                WHERE lower(COALESCE(merchant_clean, '')) = lower(?)
+                   OR lower(COALESCE(merchant_raw, '')) = lower(?)
+                """,
+                (merchant_clean, old_merchant, existing["merchant_raw"] or old_merchant),
+            )
+            renamed_count = cur.rowcount
+
+        if payload.create_rename_rule and merchant_clean:
+            base_token = (existing["merchant_raw"] or old_merchant).split("#")[0].strip()
+            escaped = re.escape(base_token[:28] if base_token else merchant_clean)
+            conn.execute(
+                """
+                INSERT INTO rules (priority, match_merchant_regex, set_merchant, set_category_id, enabled)
+                VALUES (15, ?, ?, ?, 1)
+                """,
+                (escaped, merchant_clean, category_id),
+            )
+
+        return {"updated": True, "renamed_count": renamed_count}
+
+
+@app.get("/api/transactions/{tx_id}/merchant-summary")
+def api_transaction_merchant_summary(tx_id: int):
+    with get_db() as conn:
+        tx = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if not tx:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        m_name = (tx["merchant_clean"] or tx["merchant_raw"] or "").strip()
+        stats = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(amount), 0) AS net_total,
+                COALESCE(AVG(amount), 0) AS avg_amount,
+                MIN(tx_date) AS first_date,
+                MAX(tx_date) AS last_date
+            FROM transactions
+            WHERE COALESCE(is_split_parent, 0) = 0
+              AND is_hidden = 0
+              AND lower(COALESCE(merchant_clean, merchant_raw, '')) = lower(?)
+            """,
+            (m_name,),
+        ).fetchone()
+    return {
+        "merchant": m_name,
+        "tx_count": int(stats["cnt"] or 0),
+        "net_total": round(float(stats["net_total"] or 0), 2),
+        "avg_amount": round(float(stats["avg_amount"] or 0), 2),
+        "first_date": stats["first_date"],
+        "last_date": stats["last_date"],
+    }
+
+
+@app.get("/api/transactions/{tx_id}/transfer-candidates")
+def api_transfer_candidates(tx_id: int):
+    with get_db() as conn:
+        return {"candidates": find_transfer_candidates(conn, tx_id)}
+
+
+@app.post("/api/transactions/{tx_id}/link-transfer")
+def api_link_transfer(tx_id: int, payload: TransferLinkPayload):
+    with get_db() as conn:
+        try:
+            return link_transfer_pair(conn, tx_id, payload.peer_tx_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/transactions/{tx_id}/unlink-transfer")
+def api_unlink_transfer(tx_id: int):
+    with get_db() as conn:
+        try:
+            return unlink_transfer_pair(conn, tx_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/auto-link")
+def api_auto_link_transfers():
+    with get_db() as conn:
+        return auto_link_transfers(conn)
+
+
+@app.post("/api/transactions/review-all")
+def api_review_all_transactions(month: Optional[str] = Query(default=None)):
+    with get_db() as conn:
+        if month:
+            cur = conn.execute(
+                "UPDATE transactions SET is_reviewed = 1 WHERE strftime('%Y-%m', tx_date) = ? AND COALESCE(is_reviewed, 0) = 0",
+                (month,),
+            )
+        else:
+            cur = conn.execute("UPDATE transactions SET is_reviewed = 1 WHERE COALESCE(is_reviewed, 0) = 0")
+        return {"reviewed": cur.rowcount}
+
+
+@app.post("/api/transactions/{tx_id}/split")
+def api_split_transaction(tx_id: int, payload: TransactionSplitPayload):
+    if len(payload.splits) < 2:
+        raise HTTPException(status_code=400, detail="Provide at least 2 split rows.")
+
+    with get_db() as conn:
+        parent = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if not parent:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        if parent["split_parent_id"] is not None:
+            raise HTTPException(status_code=400, detail="Cannot nested-split a child split row; unsplit first.")
+
+        orig_amt = round(float(parent["amount"]), 2)
+        split_sum = round(sum(float(s.amount) for s in payload.splits), 2)
+        if abs(orig_amt - split_sum) > 0.02:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Split amounts ({split_sum:.2f}) must sum to original transaction ({orig_amt:.2f}).",
+            )
+
+        conn.execute("DELETE FROM transactions WHERE split_parent_id = ?", (tx_id,))
+        conn.execute(
+            "UPDATE transactions SET is_split_parent = 1, is_hidden = 1 WHERE id = ?",
+            (tx_id,),
+        )
+
+        created_ids = []
+        for idx, item in enumerate(payload.splits, start=1):
+            child_ext = f"split_{tx_id}_{idx}_{hashlib.sha256(f'{tx_id}-{idx}-{item.amount}'.encode()).hexdigest()[:10]}"
+            cur = conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount,
+                    merchant_raw, merchant_clean, category_id,
+                    is_bill, bill_id, is_pending, is_reviewed, is_transfer, is_hidden,
+                    exclude_from_budget, exclude_from_reports,
+                    split_parent_id, tags, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    parent["account_id"],
+                    child_ext,
+                    parent["tx_date"],
+                    round(float(item.amount), 2),
+                    parent["merchant_raw"],
+                    (item.merchant_clean or parent["merchant_clean"] or parent["merchant_raw"]).strip(),
+                    item.category_id,
+                    1 if (item.is_bill or item.bill_id) else 0,
+                    item.bill_id,
+                    parent["is_pending"],
+                    item.exclude_from_budget,
+                    item.exclude_from_reports,
+                    tx_id,
+                    item.tags.strip(),
+                    item.notes or f"Split {idx}/{len(payload.splits)}",
+                ),
+            )
+            created_ids.append(int(cur.lastrowid))
+
+    return {"split_parent_id": tx_id, "child_ids": created_ids}
+
+
+@app.post("/api/transactions/{tx_id}/unsplit")
+def api_unsplit_transaction(tx_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        parent_id = int(row["split_parent_id"]) if row["split_parent_id"] is not None else int(row["id"])
+        conn.execute("DELETE FROM transactions WHERE split_parent_id = ?", (parent_id,))
+        conn.execute(
+            "UPDATE transactions SET is_split_parent = 0, is_hidden = 0 WHERE id = ?",
+            (parent_id,),
+        )
+    return {"restored_id": parent_id}
+
+
+@app.post("/api/transactions/bulk")
+def api_bulk_update_transactions(payload: TransactionBulkPayload):
+    if not payload.tx_ids:
+        return {"updated": 0}
+    placeholders = ",".join("?" for _ in payload.tx_ids)
+    ids = [int(x) for x in payload.tx_ids]
+
+    with get_db() as conn:
+        if payload.action == "categorize":
+            cur = conn.execute(
+                f"UPDATE transactions SET category_id = ?, is_reviewed = 1 WHERE id IN ({placeholders})",
+                [payload.category_id, *ids],
+            )
+        elif payload.action == "rename" and payload.merchant_clean:
+            cur = conn.execute(
+                f"UPDATE transactions SET merchant_clean = ? WHERE id IN ({placeholders})",
+                [payload.merchant_clean.strip(), *ids],
+            )
+        elif payload.action == "review":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_reviewed = 1 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "unreview":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_reviewed = 0 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "mark_bill":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_bill = 1, bill_id = COALESCE(?, bill_id) WHERE id IN ({placeholders})",
+                [payload.bill_id, *ids],
+            )
+        elif payload.action == "clear_bill":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_bill = 0, bill_id = NULL WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "mark_transfer":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_transfer = 1 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "clear_transfer":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "hide_budget":
+            cur = conn.execute(
+                f"UPDATE transactions SET exclude_from_budget = 1 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "unhide_budget":
+            cur = conn.execute(
+                f"UPDATE transactions SET exclude_from_budget = 0 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "hide_reports":
+            cur = conn.execute(
+                f"UPDATE transactions SET exclude_from_reports = 1 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "unhide_reports":
+            cur = conn.execute(
+                f"UPDATE transactions SET exclude_from_reports = 0 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "hide":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_hidden = 1 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "unhide":
+            cur = conn.execute(
+                f"UPDATE transactions SET is_hidden = 0, exclude_from_budget = 0, exclude_from_reports = 0 WHERE id IN ({placeholders})",
+                ids,
+            )
+        elif payload.action == "tag":
+            cur = conn.execute(
+                f"UPDATE transactions SET tags = ? WHERE id IN ({placeholders})",
+                [(payload.tags or "").strip(), *ids],
+            )
+        elif payload.action == "delete":
+            cur = conn.execute(
+                f"DELETE FROM transactions WHERE id IN ({placeholders})",
+                ids,
+            )
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported bulk action: {payload.action}")
+
+        return {"updated": cur.rowcount}
+
+
+@app.delete("/api/transactions/{tx_id}")
+def api_delete_transaction(tx_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Merchants Directory & Bulk Merchant Renaming
+# ---------------------------------------------------------------------------
+@app.get("/api/merchants")
+def api_list_merchants():
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                COALESCE(t.merchant_clean, t.merchant_raw, 'Unknown') AS merchant,
+                COUNT(*) AS tx_count,
+                ROUND(SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END), 2) AS total_spent,
+                MAX(t.tx_date) AS last_date,
+                MAX(c.name) AS sample_category
+            FROM transactions t
+            LEFT JOIN categories c ON c.id = t.category_id
+            WHERE COALESCE(t.is_split_parent, 0) = 0 AND t.is_hidden = 0
+            GROUP BY COALESCE(t.merchant_clean, t.merchant_raw, 'Unknown')
+            ORDER BY tx_count DESC, total_spent DESC
+            LIMIT 200
+            """
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        brand = resolve_merchant_brand(d["merchant"])
+        d["brand_badge"] = brand["badge"]
+        d["brand_color"] = brand["color"]
+        out.append(d)
+    return {"merchants": out}
+
+
+@app.post("/api/merchants/rename")
+def api_rename_merchant(payload: MerchantRenamePayload):
+    old_m = payload.old_merchant.strip()
+    new_m = payload.new_merchant.strip()
+    if not old_m or not new_m:
+        raise HTTPException(status_code=400, detail="Both old_merchant and new_merchant are required.")
+
+    with get_db() as conn:
+        if payload.default_category_id is not None:
+            cur = conn.execute(
+                """
+                UPDATE transactions
+                SET merchant_clean = ?, category_id = ?
+                WHERE lower(COALESCE(merchant_clean, '')) = lower(?)
+                   OR lower(COALESCE(merchant_raw, '')) = lower(?)
+                """,
+                (new_m, payload.default_category_id, old_m, old_m),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE transactions
+                SET merchant_clean = ?
+                WHERE lower(COALESCE(merchant_clean, '')) = lower(?)
+                   OR lower(COALESCE(merchant_raw, '')) = lower(?)
+                """,
+                (new_m, old_m, old_m),
+            )
+        updated = cur.rowcount
+
+        rule_id = None
+        if payload.create_rule:
+            c2 = conn.execute(
+                """
+                INSERT INTO rules (priority, match_merchant_regex, set_merchant, set_category_id, enabled)
+                VALUES (15, ?, ?, ?, 1)
+                """,
+                (re.escape(old_m), new_m, payload.default_category_id),
+            )
+            rule_id = c2.lastrowid
+
+    return {"updated_transactions": updated, "created_rule_id": rule_id}
+
+
+# ---------------------------------------------------------------------------
+# Rules Engine
+# ---------------------------------------------------------------------------
+@app.get("/api/rules")
+def api_list_rules():
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                r.*,
+                a.name AS match_account_name,
+                c.name AS set_category_name,
+                c.group_name AS set_category_group_name,
+                b.name AS set_bill_name
+            FROM rules r
+            LEFT JOIN accounts a ON a.id = r.match_account_id
+            LEFT JOIN categories c ON c.id = r.set_category_id
+            LEFT JOIN bills b ON b.id = r.set_bill_id
+            ORDER BY r.priority ASC, r.id ASC
+            """
+        ).fetchall()
+    return {"rules": [dict(r) for r in rows]}
+
+
+@app.post("/api/rules")
+def api_create_rule(payload: RulePayload):
+    try:
+        validate_regex(payload.match_merchant_regex)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO rules (
+                priority, match_merchant_regex, match_account_id, min_amount, max_amount,
+                set_merchant, set_category_id, set_is_bill, set_bill_id,
+                set_is_transfer, set_is_hidden, set_exclude_from_budget,
+                set_exclude_from_reports, set_is_reviewed, set_tags, enabled
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.priority,
+                (payload.match_merchant_regex or "").strip() or None,
+                payload.match_account_id,
+                payload.min_amount,
+                payload.max_amount,
+                (payload.set_merchant or "").strip() or None,
+                payload.set_category_id,
+                payload.set_is_bill,
+                payload.set_bill_id,
+                payload.set_is_transfer,
+                payload.set_is_hidden,
+                payload.set_exclude_from_budget,
+                payload.set_exclude_from_reports,
+                payload.set_is_reviewed,
+                (payload.set_tags or "").strip() or None,
+                payload.enabled,
+            ),
+        )
+        rule_id = int(cur.lastrowid)
+        applied = {"evaluated": 0, "updated": 0}
+        if payload.apply_now:
+            applied = apply_rules_to_existing(conn, only_uncategorized=False)
+        return {"id": rule_id, "applied": applied}
+
+
+@app.patch("/api/rules/{rule_id}")
+def api_update_rule(rule_id: int, payload: RulePayload):
+    try:
+        validate_regex(payload.match_merchant_regex)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE rules
+            SET priority = ?,
+                match_merchant_regex = ?,
+                match_account_id = ?,
+                min_amount = ?,
+                max_amount = ?,
+                set_merchant = ?,
+                set_category_id = ?,
+                set_is_bill = ?,
+                set_bill_id = ?,
+                set_is_transfer = ?,
+                set_is_hidden = ?,
+                set_exclude_from_budget = ?,
+                set_exclude_from_reports = ?,
+                set_is_reviewed = ?,
+                set_tags = ?,
+                enabled = ?
+            WHERE id = ?
+            """,
+            (
+                payload.priority,
+                (payload.match_merchant_regex or "").strip() or None,
+                payload.match_account_id,
+                payload.min_amount,
+                payload.max_amount,
+                (payload.set_merchant or "").strip() or None,
+                payload.set_category_id,
+                payload.set_is_bill,
+                payload.set_bill_id,
+                payload.set_is_transfer,
+                payload.set_is_hidden,
+                payload.set_exclude_from_budget,
+                payload.set_exclude_from_reports,
+                payload.set_is_reviewed,
+                (payload.set_tags or "").strip() or None,
+                payload.enabled,
+                rule_id,
+            ),
+        )
+        applied = {"evaluated": 0, "updated": 0}
+        if payload.apply_now:
+            applied = apply_rules_to_existing(conn, only_uncategorized=False)
+        return {"updated": True, "applied": applied}
+
+
+@app.delete("/api/rules/{rule_id}")
+def api_delete_rule(rule_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/rules/preview")
+def api_preview_rule(payload: RulePayload):
+    with get_db() as conn:
+        try:
+            return preview_rule(conn, payload.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/rules/apply")
+def api_apply_rules(only_uncategorized: bool = Query(default=False)):
+    with get_db() as conn:
+        return apply_rules_to_existing(conn, only_uncategorized=only_uncategorized)
+
+
+# ---------------------------------------------------------------------------
+# Searchable, Drill-Down Reports View
+# ---------------------------------------------------------------------------
+@app.get("/api/reports")
+def api_reports(
+    start_month: Optional[str] = Query(default=None),
+    end_month: Optional[str] = Query(default=None),
+    spending_filter: str = Query(default="all"),
+    search: Optional[str] = Query(default=None),
+    account_id: Optional[int] = Query(default=None),
+    group_id: Optional[int] = Query(default=None),
+    category_id: Optional[int] = Query(default=None),
+):
+    with get_db() as conn:
+        rep = get_reports_view(
+            conn,
+            start_month=start_month,
+            end_month=end_month,
+            spending_filter=spending_filter,
+            search=search,
+            account_id=account_id,
+            group_id=group_id,
+            category_id=category_id,
+        )
+    rep["matching_transactions"] = [_attach_tx_brand(tx) for tx in rep.get("matching_transactions", [])]
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# CSV Import & Full Portable Export
+# ---------------------------------------------------------------------------
+@app.get("/api/csv/presets")
+def api_csv_presets():
+    return {"presets": CSV_PRESETS}
+
+
+@app.post("/api/csv/preview")
+async def api_csv_preview(
+    file: UploadFile = File(...),
+    account_id: int = Form(...),
+    preset: str = Form("auto"),
+    date_col: str = Form(""),
+    merchant_col: str = Form(""),
+    amount_col: str = Form(""),
+    debit_col: str = Form(""),
+    credit_col: str = Form(""),
+    category_col: str = Form(""),
+    notes_col: str = Form(""),
+    sign_convention: str = Form(""),
+):
+    raw_bytes = await file.read()
+    csv_text = raw_bytes.decode("utf-8", errors="replace")
+    custom = {
+        "date_col": date_col,
+        "merchant_col": merchant_col,
+        "amount_col": amount_col,
+        "debit_col": debit_col,
+        "credit_col": credit_col,
+        "category_col": category_col,
+        "notes_col": notes_col,
+        "sign_convention": sign_convention,
+    }
+    with get_db() as conn:
+        try:
+            summary, staged, warnings = parse_and_stage_csv(
+                conn,
+                csv_text=csv_text,
+                account_id=account_id,
+                preset=preset,
+                custom_mapping=custom,
+            )
+            return {
+                "summary": summary,
+                "sample_rows": staged[:60],
+                "warnings": warnings[:25],
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/csv/commit")
+async def api_csv_commit(
+    file: UploadFile = File(...),
+    account_id: int = Form(...),
+    preset: str = Form("auto"),
+    date_col: str = Form(""),
+    merchant_col: str = Form(""),
+    amount_col: str = Form(""),
+    debit_col: str = Form(""),
+    credit_col: str = Form(""),
+    category_col: str = Form(""),
+    notes_col: str = Form(""),
+    sign_convention: str = Form(""),
+):
+    raw_bytes = await file.read()
+    csv_text = raw_bytes.decode("utf-8", errors="replace")
+    custom = {
+        "date_col": date_col,
+        "merchant_col": merchant_col,
+        "amount_col": amount_col,
+        "debit_col": debit_col,
+        "credit_col": credit_col,
+        "category_col": category_col,
+        "notes_col": notes_col,
+        "sign_convention": sign_convention,
+    }
+    with get_db() as conn:
+        try:
+            return commit_csv_import(
+                conn,
+                csv_text=csv_text,
+                account_id=account_id,
+                preset=preset,
+                custom_mapping=custom,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/csv/balances")
+async def api_csv_balances(
+    file: UploadFile = File(...),
+    account_id: Optional[int] = Form(default=None),
+):
+    raw_bytes = await file.read()
+    csv_text = raw_bytes.decode("utf-8", errors="replace")
+    with get_db() as conn:
+        try:
+            return import_balances_csv(conn, csv_text=csv_text, default_account_id=account_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/export/transactions.csv")
+def api_export_transactions_csv():
+    with get_db() as conn:
+        csv_data = export_transactions_csv(conn)
+    filename = f"sol-transactions-{date.today().isoformat()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/balances.csv")
+def api_export_balances_csv():
+    with get_db() as conn:
+        csv_data = export_balances_csv(conn)
+    filename = f"sol-balances-{date.today().isoformat()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/sqlite")
+def api_export_sqlite_backup():
+    src_conn = connect_db()
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_path = Path(tmp.name)
+    tmp.close()
+    try:
+        dst_conn = sqlite3.connect(str(tmp_path))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+        db_bytes = tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    filename = f"sol-budget-backup-{date.today().isoformat()}.db"
+    return Response(
+        content=db_bytes,
+        media_type="application/vnd.sqlite3",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Built React SPA & PWA Static File Serving
+# ---------------------------------------------------------------------------
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
+def serve_spa(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API endpoint not found")
+    if FRONTEND_DIST.is_dir():
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIST.resolve())):
+            return FileResponse(str(candidate))
+        index_file = FRONTEND_DIST / "index.html"
+        if index_file.is_file():
+            return FileResponse(str(index_file))
+    return PlainTextResponse("Sol API is running. Build frontend in sol/frontend to serve UI.", status_code=200)

@@ -1,0 +1,516 @@
+import json
+from datetime import date
+from pathlib import Path
+
+import httpx
+import pytest
+
+from sol.backend.budget_service import (
+    get_monthly_budget_view,
+    get_net_worth_history,
+    get_reports_view,
+    upsert_monthly_budget,
+)
+from sol.backend.config import Settings
+from sol.backend.crypto import decrypt_secret, encrypt_secret
+from sol.backend.csv_service import commit_csv_import
+from sol.backend.db import get_db, init_db
+from sol.backend.providers.plaid_provider import (
+    PlaidBillingGuardrailError,
+    PlaidProvider,
+)
+from sol.backend.rules import apply_rules_to_existing
+from sol.backend.sync_service import (
+    link_plaid_institution,
+    should_write_account_update,
+    sync_single_institution,
+)
+
+
+@pytest.fixture()
+def temp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    db_file = str(tmp_path / "test_budget.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+    return db_file
+
+
+def test_netflix_bill_excluded_from_budget_below_but_included_in_reports(temp_db: str):
+    """
+    Verifies the core household budgeting rule:
+    - Fixed bills & subscriptions sit at the top and subtract from income.
+    - Category groups support either Group budget (Food) or Subcategory budget (Auto & Transport).
+    - A Netflix 'Entertainment' subscription under Bills/Subs does NOT take up space in the
+      'Entertainment' category budget below, YET IS included in Reports under 'Entertainment'!
+    """
+    with get_db(temp_db) as conn:
+        cur = conn.execute(
+            "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('Checking', 'checking', 'transactions', 'daily')"
+        )
+        acct_id = int(cur.lastrowid)
+
+        cats = {
+            (r["group_name"], r["name"]): int(r["id"])
+            for r in conn.execute("SELECT id, group_name, name FROM categories").fetchall()
+        }
+        groups = {
+            r["name"]: int(r["id"])
+            for r in conn.execute("SELECT id, name FROM category_groups").fetchall()
+        }
+
+        # Top Bills: Mortgage ($2,400) + Netflix ($15.99 under Entertainment > Streaming & Subscriptions)
+        c1 = conn.execute(
+            """
+            INSERT INTO bills (name, expected_amount, due_day, category_id, match_merchant_regex, is_subscription)
+            VALUES ('Mortgage', 2400.00, 1, ?, 'MORTGAGE', 0)
+            """,
+            (cats[("Housing", "Mortgage & Rent")],),
+        )
+        mortgage_bill_id = int(c1.lastrowid)
+
+        c2 = conn.execute(
+            """
+            INSERT INTO bills (name, expected_amount, due_day, category_id, match_merchant_regex, is_subscription)
+            VALUES ('Netflix', 15.99, 5, ?, 'NETFLIX', 1)
+            """,
+            (cats[("Entertainment", "Streaming & Subscriptions")],),
+        )
+        netflix_bill_id = int(c2.lastrowid)
+
+        # Configure budgets for 2026-11:
+        # Income = $9,000
+        # Entertainment = Group Budget ($150 Flex)
+        # Food = Group Budget ($900 Flex covering Groceries + Restaurants)
+        # Auto & Transport = Subcategory Budget (Gas $180 Flex)
+        upsert_monthly_budget(conn, "2026-11", "income", 9000.00, bucket_name="income")
+        upsert_monthly_budget(conn, "2026-11", "group", 150.00, group_id=groups["Entertainment"])
+        upsert_monthly_budget(conn, "2026-11", "group", 900.00, group_id=groups["Food"])
+        upsert_monthly_budget(
+            conn, "2026-11", "category", 180.00, category_id=cats[("Auto & Transport", "Gas & EV Charging")]
+        )
+
+        # Insert transactions for 2026-11
+        txs = [
+            ("2026-11-01", 9000.00, "PAYROLL", cats[("Income", "Paycheck & Salary")], 0, None),
+            ("2026-11-01", -2400.00, "MORTGAGE ACH", cats[("Housing", "Mortgage & Rent")], 1, mortgage_bill_id),
+            ("2026-11-05", -15.99, "NETFLIX.COM", cats[("Entertainment", "Streaming & Subscriptions")], 1, netflix_bill_id),
+            ("2026-11-10", -42.00, "CINEMA TICKETS", cats[("Entertainment", "Movies, Concerts & Events")], 0, None),
+            ("2026-11-12", -310.00, "TRADER JOES", cats[("Food", "Groceries")], 0, None),
+            ("2026-11-14", -90.00, "BISTRO DINNER", cats[("Food", "Restaurants")], 0, None),
+            ("2026-11-15", -55.00, "SHELL GAS", cats[("Auto & Transport", "Gas & EV Charging")], 0, None),
+        ]
+        for idx, (dt, amt, merch, cid, is_b, bid) in enumerate(txs):
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_bill, bill_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (acct_id, f"tx_{idx}", dt, amt, merch, merch, cid, is_b, bid),
+            )
+
+        budget = get_monthly_budget_view(conn, "2026-11")
+        wf = budget["waterfall"]
+        assert wf["actual_income"] == 9000.00
+        assert wf["planned_bills_total"] == 2415.99
+        assert wf["actual_bills_paid"] == 2415.99
+        assert wf["available_after_bills"] == 6584.01
+
+        # Entertainment group budget below MUST ONLY reflect the $42.00 Cinema Tickets — NOT the $15.99 Netflix bill!
+        ent_group = next(g for g in budget["expense_groups"] if g["name"] == "Entertainment")
+        assert ent_group["budget_mode"] == "group"
+        assert ent_group["planned_amount"] == 150.00
+        assert ent_group["actual_spent"] == 42.00
+        assert ent_group["remaining"] == 108.00
+
+        # Food group budget rolls up Groceries ($310) + Restaurants ($90) = $400 against $900 group budget
+        food_group = next(g for g in budget["expense_groups"] if g["name"] == "Food")
+        assert food_group["actual_spent"] == 400.00
+        assert food_group["remaining"] == 500.00
+
+        # Auto & Transport subcategory budget tracks Gas ($55 / $180)
+        auto_group = next(g for g in budget["expense_groups"] if g["name"] == "Auto & Transport")
+        assert auto_group["budget_mode"] == "subcategory"
+        gas_sub = next(sc for sc in auto_group["subcategories"] if sc["name"] == "Gas & EV Charging")
+        assert gas_sub["planned_amount"] == 180.00
+        assert gas_sub["actual_spent"] == 55.00
+
+        # Reports view MUST include Netflix ($15.99) + Cinema ($42.00) = $57.99 under Entertainment!
+        report = get_reports_view(conn, start_month="2026-11", end_month="2026-11", spending_filter="all")
+        ent_rep = next(g for g in report["category_groups"] if g["group_name"] == "Entertainment")
+        assert ent_rep["total_spent"] == 57.99
+        assert ent_rep["bills_spent"] == 15.99
+        assert ent_rep["non_bill_spent"] == 42.00
+
+
+def test_csv_import_deduplication_and_amex_sign_flip(temp_db: str):
+    """
+    Verifies deterministic hash deduplication:
+    - Two identical same-day coffee purchases in one CSV are BOTH imported (occurrence_index 0 and 1).
+    - Re-importing the exact same CSV (or an overlapping export) inserts 0 duplicates!
+    - Amex preset flips positive charge amounts to negative outflows.
+    """
+    with get_db(temp_db) as conn:
+        cur = conn.execute(
+            "INSERT INTO accounts (name, account_type) VALUES ('Amex Gold', 'credit')"
+        )
+        acct_id = int(cur.lastrowid)
+
+        amex_csv = "\n".join(
+            [
+                "Date,Description,Amount",
+                "11/04/2026,BLUE BOTTLE COFFEE,6.50",
+                "11/04/2026,BLUE BOTTLE COFFEE,6.50",
+                "11/05/2026,TRADER JOES #114,84.20",
+                "11/06/2026,AMEX AUTOPAY,-250.00",
+            ]
+        )
+
+        first = commit_csv_import(conn, csv_text=amex_csv, account_id=acct_id, preset="amex")
+        assert first["inserted"] == 4
+        assert first["skipped_duplicates"] == 0
+
+        rows = conn.execute("SELECT amount FROM transactions WHERE account_id = ? ORDER BY id ASC", (acct_id,)).fetchall()
+        assert [r["amount"] for r in rows] == [-6.50, -6.50, -84.20, 250.00]
+
+        # Re-importing overlapping CSV with 1 new row
+        overlapping_csv = amex_csv + "\n11/07/2026,CHIPOTLE,14.25\n"
+        second = commit_csv_import(conn, csv_text=overlapping_csv, account_id=acct_id, preset="amex")
+        assert second["inserted"] == 1
+        assert second["skipped_duplicates"] == 4
+
+
+def test_rules_priority_and_net_worth_forward_fill(temp_db: str):
+    with get_db(temp_db) as conn:
+        c1 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking', 'checking')")
+        checking_id = int(c1.lastrowid)
+        c2 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('401k', 'investment')")
+        ret_id = int(c2.lastrowid)
+        c3 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Credit Card', 'credit')")
+        card_id = int(c3.lastrowid)
+
+        cats = {
+            r["name"]: int(r["id"])
+            for r in conn.execute("SELECT id, name FROM categories").fetchall()
+        }
+
+        # Higher priority rule (priority=10) should win over broad rule (priority=100)
+        conn.execute(
+            "INSERT INTO rules (priority, match_merchant_regex, set_merchant, set_category_id, enabled) VALUES (100, 'AMAZON', 'Amazon General', ?, 1)",
+            (cats["Household Essentials"],),
+        )
+        conn.execute(
+            "INSERT INTO rules (priority, match_merchant_regex, min_amount, max_amount, set_merchant, set_category_id, enabled) VALUES (10, 'AMAZON', 100, 500, 'Amazon Electronics', ?, 1)",
+            (cats["Electronics & Home Goods"],),
+        )
+
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, 't1', '2026-11-10', -249.99, 'AMAZON MKTPLACE', 'AMAZON MKTPLACE')",
+            (card_id,),
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, 't2', '2026-11-11', -18.50, 'AMAZON MKTPLACE', 'AMAZON MKTPLACE')",
+            (card_id,),
+        )
+
+        res = apply_rules_to_existing(conn)
+        assert res["updated"] == 2
+
+        t1 = conn.execute("SELECT merchant_clean, category_id FROM transactions WHERE external_tx_id = 't1'").fetchone()
+        t2 = conn.execute("SELECT merchant_clean, category_id FROM transactions WHERE external_tx_id = 't2'").fetchone()
+        assert t1["merchant_clean"] == "Amazon Electronics"
+        assert t1["category_id"] == cats["Electronics & Home Goods"]
+        assert t2["merchant_clean"] == "Amazon General"
+        assert t2["category_id"] == cats["Household Essentials"]
+
+        # Net Worth forward-fill across staggered daily & monthly snapshots
+        conn.execute("INSERT INTO account_balances (account_id, balance_date, current_balance) VALUES (?, '2026-10-01', 5000)", (checking_id,))
+        conn.execute("INSERT INTO account_balances (account_id, balance_date, current_balance) VALUES (?, '2026-10-01', 100000)", (ret_id,))
+        conn.execute("INSERT INTO account_balances (account_id, balance_date, current_balance) VALUES (?, '2026-10-15', 6000)", (checking_id,))
+        conn.execute("INSERT INTO account_balances (account_id, balance_date, current_balance) VALUES (?, '2026-10-15', -500)", (card_id,))
+
+        nw = get_net_worth_history(conn)
+        assert len(nw["points"]) == 2
+        assert nw["points"][0]["net_worth"] == 105000.00
+        # On 2026-10-15, 401k carries forward $100,000 + Checking $6,000 - Card $500 = $105,500!
+        assert nw["points"][1]["net_worth"] == 105500.00
+
+
+def test_plaid_strict_billing_guardrails_and_sync_lifecycle(temp_db: str):
+    """
+    Verifies:
+    1. Forbidden paid endpoints (/accounts/balance/get, /transactions/refresh, /investments/refresh, /item/remove)
+       and forbidden products (auth, identity, liabilities, recurring_transactions) raise PlaidBillingGuardrailError.
+    2. Credential encryption round-trip works cleanly.
+    3. Duplicate institution guard prevents burning a second Plaid Trial Item slot.
+    4. Plaid /transactions/sync flips signs, preserves pending-to-posted overrides, and flips credit card balances.
+    5. Monthly sync_cadence catch-up logic catches up on day >= sync_day when last_written_month != YYYY-MM.
+    """
+    settings = Settings(
+        database_path=temp_db,
+        secret_key_path=str(Path(temp_db).parent / ".secret_key"),
+        plaid_client_id="test_id",
+        plaid_secret="test_secret",
+        plaid_env="sandbox",
+        sync_enabled=True,
+        sync_hour=3,
+        sync_minute=17,
+    )
+
+    # Encryption round-trip
+    enc = encrypt_secret("access-sandbox-xyz", settings.secret_key_path)
+    assert enc != "access-sandbox-xyz"
+    assert decrypt_secret(enc, settings.secret_key_path) == "access-sandbox-xyz"
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8"))
+        if path == "/link/token/create":
+            return httpx.Response(200, json={"link_token": "link-sandbox-123", "expiration": "2026-11-29T00:00:00Z"})
+        if path == "/item/public_token/exchange":
+            return httpx.Response(200, json={"access_token": "access-sandbox-chase", "item_id": "item_chase_1"})
+        if path == "/accounts/get":
+            return httpx.Response(
+                200,
+                json={
+                    "accounts": [
+                        {
+                            "account_id": "plaid_chk_1",
+                            "name": "Chase Checking",
+                            "mask": "1111",
+                            "type": "depository",
+                            "subtype": "checking",
+                            "balances": {"current": 4200.50, "available": 4100.00, "limit": None},
+                        },
+                        {
+                            "account_id": "plaid_crd_1",
+                            "name": "Chase Sapphire",
+                            "mask": "2222",
+                            "type": "credit",
+                            "subtype": "credit card",
+                            "balances": {"current": 850.25, "available": 9149.75, "limit": 10000.0},
+                        },
+                    ]
+                },
+            )
+        if path == "/transactions/sync":
+            cursor = body.get("cursor")
+            if not cursor:
+                return httpx.Response(
+                    200,
+                    json={
+                        "added": [
+                            {
+                                "transaction_id": "pending_tx_1",
+                                "account_id": "plaid_crd_1",
+                                "date": "2026-11-10",
+                                "amount": 45.00,  # Plaid positive outflow -> Sol -45.00!
+                                "name": "WHOLE FOODS PENDING",
+                                "merchant_name": "Whole Foods",
+                                "pending": True,
+                            }
+                        ],
+                        "modified": [],
+                        "removed": [],
+                        "next_cursor": "cursor_v1",
+                        "has_more": False,
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "added": [
+                        {
+                            "transaction_id": "posted_tx_1",
+                            "pending_transaction_id": "pending_tx_1",
+                            "account_id": "plaid_crd_1",
+                            "date": "2026-11-11",
+                            "amount": 45.00,
+                            "name": "WHOLE FOODS MARKET #12",
+                            "merchant_name": "Whole Foods",
+                            "pending": False,
+                        }
+                    ],
+                    "modified": [],
+                    "removed": [],
+                    "next_cursor": "cursor_v2",
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(404, json={"error_message": "Unexpected path"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    plaid = PlaidProvider(settings=settings, http_client=mock_client)
+
+    # 1. Verify hard billing guardrails block forbidden endpoints & products
+    for bad_ep in ("/accounts/balance/get", "/transactions/refresh", "/investments/refresh", "/item/remove", "/auth/get"):
+        with pytest.raises(PlaidBillingGuardrailError):
+            plaid._post(bad_ep, {})
+
+    for bad_prod in ("auth", "identity", "liabilities", "recurring_transactions"):
+        with pytest.raises(PlaidBillingGuardrailError):
+            plaid.create_link_token(product_scope=bad_prod)
+
+    # Valid Link tokens (New single-product & Update Mode)
+    lt_new = plaid.create_link_token(product_scope="transactions")
+    assert lt_new["mode"] == "create"
+    lt_upd = plaid.create_link_token(access_token_for_update="access-sandbox-chase")
+    assert lt_upd["mode"] == "update"
+
+    with get_db(temp_db) as conn:
+        # 2. Link Chase institution & run initial sync (cursor -> cursor_v1)
+        linked = link_plaid_institution(
+            conn,
+            public_token="public-sandbox-token",
+            institution_name="Chase",
+            plaid_institution_id="ins_3",
+            product_scope="transactions",
+            provider=plaid,
+        )
+        inst_id = linked["institution_id"]
+
+        # 3. Duplicate institution link MUST be blocked to protect 10-Item Trial cap!
+        with pytest.raises(ValueError, match="already linked"):
+            link_plaid_institution(
+                conn,
+                public_token="public-sandbox-token-2",
+                institution_name="Chase",
+                plaid_institution_id="ins_3",
+                product_scope="transactions",
+                provider=plaid,
+            )
+
+        # Verify balances normalized (Checking +4200.50, Credit Card -850.25!)
+        bals = {
+            r["name"]: r["current_balance"]
+            for r in conn.execute(
+                """
+                SELECT a.name, ab.current_balance
+                FROM accounts a JOIN account_balances ab ON ab.account_id = a.id
+                """
+            ).fetchall()
+        }
+        assert bals["Chase Checking"] == 4200.50
+        assert bals["Chase Sapphire"] == -850.25
+
+        # User adds a custom note on the pending transaction
+        pending_row = conn.execute("SELECT id, amount FROM transactions WHERE external_tx_id = 'pending_tx_1'").fetchone()
+        assert pending_row["amount"] == -45.00
+        conn.execute("UPDATE transactions SET notes = 'Thanksgiving groceries' WHERE id = ?", (pending_row["id"],))
+
+        # Second sync posts the transaction (cursor_v1 -> cursor_v2) and preserves user note without duplicating!
+        sync2 = sync_single_institution(conn, inst_id, provider=plaid, force_write=True)
+        assert sync2["status"] == "ok"
+        all_txs = conn.execute("SELECT external_tx_id, amount, is_pending, notes FROM transactions").fetchall()
+        assert len(all_txs) == 1
+        assert all_txs[0]["external_tx_id"] == "posted_tx_1"
+        assert all_txs[0]["is_pending"] == 0
+        assert all_txs[0]["notes"] == "Thanksgiving groceries"
+
+    # 5. Monthly catch-up logic unit checks
+    monthly_acct = {"sync_cadence": "monthly", "sync_day": 5, "last_written_month": "2026-10"}
+    assert should_write_account_update(monthly_acct, today=date(2026, 11, 4)) is False
+    assert should_write_account_update(monthly_acct, today=date(2026, 11, 5)) is True
+    # Suppose Nov 5 failed (last_written_month still '2026-10') -> Nov 6 automatically catches up!
+    assert should_write_account_update(monthly_acct, today=date(2026, 11, 6)) is True
+    # Once written for 2026-11, Nov 7 skips until December!
+    monthly_acct["last_written_month"] = "2026-11"
+    assert should_write_account_update(monthly_acct, today=date(2026, 11, 7)) is False
+
+def test_smart_enrichment_transfers_hide_flags_and_splits(temp_db: str):
+    """
+    Verifies Monarch/Simplifi parity features:
+    1. Smart fallback merchant cleaner & auto-categorizer when NO user rule exists.
+    2. Cross-account transfer auto-linking (-$1,350 checking <-> +$1,350 card) AND persistent manual unlink.
+    3. Granular exclude_from_budget vs exclude_from_reports flags.
+    4. Searchable Reports Explorer query filtering.
+    """
+    from sol.backend.transfer_service import auto_link_transfers, unlink_transfer_pair
+
+    with get_db(temp_db) as conn:
+        c1 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Joint Checking', 'checking')")
+        chk_id = int(c1.lastrowid)
+        c2 = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Sapphire Card', 'credit')")
+        crd_id = int(c2.lastrowid)
+
+        cats = {
+            r["name"]: int(r["id"])
+            for r in conn.execute("SELECT id, name FROM categories").fetchall()
+        }
+
+        # 1. Import raw noisy CSV with ZERO user rules in DB -> Smart cleaner + auto-categorizer kicks in!
+        raw_csv = "\n".join(
+            [
+                "Date,Description,Amount",
+                "2026-11-03,SQ *VERVE COFFEE 0029,-6.75",
+                "2026-11-04,WHOLEFDS MKT #10248,-112.40",
+                "2026-11-10,CHASE CREDIT CRD AUTOPAY,-1350.00",
+            ]
+        )
+        commit_csv_import(conn, csv_text=raw_csv, account_id=chk_id, preset="generic")
+
+        card_csv = "\n".join(
+            [
+                "Date,Description,Amount",
+                "2026-11-11,AUTOMATIC PAYMENT - THANK YOU,1350.00",
+            ]
+        )
+        commit_csv_import(conn, csv_text=card_csv, account_id=crd_id, preset="generic")
+
+        coffee_tx = conn.execute(
+            "SELECT merchant_clean, category_id FROM transactions WHERE merchant_raw LIKE '%VERVE%'"
+        ).fetchone()
+        assert coffee_tx["merchant_clean"] == "Verve Coffee"
+        assert coffee_tx["category_id"] == cats["Coffee & Cafes"]
+
+        wf_tx = conn.execute(
+            "SELECT merchant_clean, category_id FROM transactions WHERE merchant_raw LIKE '%WHOLEFDS%'"
+        ).fetchone()
+        assert wf_tx["merchant_clean"] == "Whole Foods Market"
+        assert wf_tx["category_id"] == cats["Groceries"]
+
+        # 2. Verify opposite-sign transfer pair auto-linked across Checking & Sapphire
+        out_xfer = conn.execute(
+            "SELECT id, is_transfer, transfer_peer_tx_id FROM transactions WHERE account_id = ? AND amount = -1350.00",
+            (chk_id,),
+        ).fetchone()
+        in_xfer = conn.execute(
+            "SELECT id, is_transfer, transfer_peer_tx_id FROM transactions WHERE account_id = ? AND amount = 1350.00",
+            (crd_id,),
+        ).fetchone()
+        assert out_xfer["is_transfer"] == 1
+        assert out_xfer["transfer_peer_tx_id"] == in_xfer["id"]
+        assert in_xfer["transfer_peer_tx_id"] == out_xfer["id"]
+
+        # Manually unlinking sets transfer_unlinked=1 so re-running auto_link_transfers NEVER re-links!
+        unlink_transfer_pair(conn, int(out_xfer["id"]))
+        recheck = auto_link_transfers(conn)
+        assert recheck["linked_pairs"] == 0
+        after_unlink = conn.execute("SELECT is_transfer, transfer_peer_tx_id FROM transactions WHERE id = ?", (out_xfer["id"],)).fetchone()
+        assert after_unlink["is_transfer"] == 0
+        assert after_unlink["transfer_peer_tx_id"] is None
+        # Hide unlinked test payment so we can cleanly test granular budget vs report flags below
+        conn.execute("UPDATE transactions SET is_hidden = 1 WHERE id IN (?, ?)", (out_xfer["id"], in_xfer["id"]))
+
+        # 3. Granular Hide from Budget vs Hide from Reports
+        # Hide Whole Foods (-$112.40) from Budget ONLY -> Budget Food = $6.75 (Verve), Reports Food = $119.15!
+        conn.execute("UPDATE transactions SET exclude_from_budget = 1 WHERE merchant_clean = 'Whole Foods Market'")
+        b_view = get_monthly_budget_view(conn, "2026-11")
+        food_b = next(g for g in b_view["expense_groups"] if g["name"] == "Food")
+        assert food_b["actual_spent"] == 6.75
+
+        r_view = get_reports_view(conn, start_month="2026-11", end_month="2026-11")
+        food_r = next(g for g in r_view["category_groups"] if g["group_name"] == "Food")
+        assert food_r["total_spent"] == 119.15
+
+        # Searchable Reports: search='verve' filters down to $6.75!
+        r_search = get_reports_view(conn, start_month="2026-11", end_month="2026-11", search="verve")
+        assert r_search["summary"]["total_spending"] == 6.75
+        assert len(r_search["matching_transactions"]) == 1
+
+        # Hide Whole Foods from Reports too -> Reports Food drops to $6.75!
+        conn.execute("UPDATE transactions SET exclude_from_reports = 1 WHERE merchant_clean = 'Whole Foods Market'")
+        r_view2 = get_reports_view(conn, start_month="2026-11", end_month="2026-11")
+        food_r2 = next(g for g in r_view2["category_groups"] if g["group_name"] == "Food")
+        assert food_r2["total_spent"] == 6.75

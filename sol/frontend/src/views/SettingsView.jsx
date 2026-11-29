@@ -1,0 +1,1144 @@
+import { useEffect, useState } from 'react';
+import { api, formatMoney } from '../api';
+import { openPlaidLinkModal } from '../plaidLink';
+
+export default function SettingsView({
+  accounts = [],
+  categoriesTree,
+  bills = [],
+  onDataChanged,
+  notify,
+}) {
+  const [subTab, setSubTab] = useState('plaid'); // 'plaid' | 'rules' | 'merchants' | 'backups'
+  const [instInfo, setInstInfo] = useState(null);
+  const [rules, setRules] = useState([]);
+  const [merchants, setMerchants] = useState([]);
+  const [syncing, setSyncing] = useState(false);
+
+  // Plaid Credentials Form (UI-editable, stored Fernet-encrypted in SQLite!)
+  const [showPlaidKeys, setShowPlaidKeys] = useState(false);
+  const [plaidForm, setPlaidForm] = useState({
+    plaid_client_id: '',
+    plaid_secret: '',
+    plaid_env: 'production',
+    sync_hour: 3,
+    sync_minute: 17,
+  });
+
+  // Manual Account Form
+  const [newAcct, setNewAcct] = useState({
+    name: '',
+    institution_name: '',
+    mask: '',
+    account_type: 'checking',
+    tracking_mode: 'transactions',
+    sync_cadence: 'manual',
+    sync_day: 1,
+    owner: 'Joint',
+    initial_balance: '',
+  });
+
+  // Rule Create / Edit Form
+  const [editingRuleId, setEditingRuleId] = useState(null);
+  const [ruleForm, setRuleForm] = useState({
+    priority: 50,
+    match_merchant_regex: '',
+    match_account_id: '',
+    min_amount: '',
+    max_amount: '',
+    set_merchant: '',
+    set_category_id: '',
+    set_bill_id: '',
+    set_is_bill: false,
+    set_is_transfer: false,
+    set_exclude_from_budget: false,
+    set_exclude_from_reports: false,
+    set_is_reviewed: false,
+  });
+  const [ruleTestResult, setRuleTestResult] = useState(null);
+
+  // Merchant Rename Modal
+  const [renamingMerchant, setRenamingMerchant] = useState(null);
+
+  function loadSettingsData() {
+    return Promise.all([api.getInstitutions(), api.getRules(), api.getMerchants()])
+      .then(([instRes, rulesRes, merchRes]) => {
+        setInstInfo(instRes);
+        setRules(rulesRes.rules || []);
+        setMerchants(merchRes.merchants || []);
+        setPlaidForm((prev) => ({
+          ...prev,
+          plaid_env: instRes.plaid_env || 'production',
+          sync_hour: instRes.sync_hour ?? 3,
+          sync_minute: instRes.sync_minute ?? 17,
+        }));
+      })
+      .catch((err) => notify(err.message));
+  }
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([api.getInstitutions(), api.getRules(), api.getMerchants()])
+      .then(([instRes, rulesRes, merchRes]) => {
+        if (!active) return;
+        setInstInfo(instRes);
+        setRules(rulesRes.rules || []);
+        setMerchants(merchRes.merchants || []);
+        setPlaidForm((prev) => ({
+          ...prev,
+          plaid_env: instRes.plaid_env || 'production',
+          sync_hour: instRes.sync_hour ?? 3,
+          sync_minute: instRes.sync_minute ?? 17,
+        }));
+      })
+      .catch((err) => {
+        if (active) notify(err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [notify]);
+
+  async function handleSavePlaidConfig(e) {
+    e.preventDefault();
+    try {
+      await api.savePlaidSettings({
+        plaid_client_id: plaidForm.plaid_client_id || undefined,
+        plaid_secret: plaidForm.plaid_secret || undefined,
+        plaid_env: plaidForm.plaid_env,
+        sync_hour: Number(plaidForm.sync_hour),
+        sync_minute: Number(plaidForm.sync_minute),
+      });
+      setPlaidForm({ ...plaidForm, plaid_secret: '' });
+      setShowPlaidKeys(false);
+      notify('Saved encrypted Plaid settings');
+      await loadSettingsData();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleConnectPlaid(productScope = 'transactions', updateInstitutionId = null) {
+    try {
+      const tokenRes = await api.createPlaidLinkToken({
+        product_scope: productScope,
+        institution_id_for_update: updateInstitutionId,
+      });
+
+      await openPlaidLinkModal({
+        linkToken: tokenRes.link_token,
+        onSuccess: async (publicToken, metadata) => {
+          try {
+            if (updateInstitutionId) {
+              await api.completeReauthSync(updateInstitutionId);
+              notify('Re-authenticated via Update Mode (0 Trial slots used) & synced!');
+            } else {
+              const instName = metadata?.institution?.name || 'Plaid Institution';
+              const plaidInstId = metadata?.institution?.institution_id || null;
+              await api.exchangePlaidToken({
+                public_token: publicToken,
+                institution_name: instName,
+                plaid_institution_id: plaidInstId,
+                product_scope: productScope,
+              });
+              notify(`Connected "${instName}" (${productScope}) & ran initial sync!`);
+            }
+            await loadSettingsData();
+            if (onDataChanged) onDataChanged();
+          } catch (err) {
+            notify(err.message);
+          }
+        },
+      });
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleSimulatePlaid(action, institutionId = null) {
+    setSyncing(true);
+    try {
+      const res = await api.simulatePlaid({ action, institution_id: institutionId });
+      if (res.action === 'linked') {
+        notify('Simulated OAuth link: added Capital One accounts + pending & posted transactions (auto-cleaned & categorized!)');
+      } else if (res.action === 'synced_followup') {
+        notify('Simulated incremental cursor sync: converted pending Sweetgreen tx to posted!');
+      } else if (res.action === 'trigger_reauth') {
+        notify('Simulated ITEM_LOGIN_REQUIRED — check the Sync Health Banner at the top!');
+      } else if (res.action === 'resolved_reauth') {
+        notify('Resolved via Update Mode (0 Trial slots consumed) & synced!');
+      }
+      await loadSettingsData();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleRunSync(institutionId = null) {
+    setSyncing(true);
+    try {
+      await api.runSync({ institution_id: institutionId, force_write: true });
+      notify('Sync completed cleanly');
+      await loadSettingsData();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleCreateAccount(e) {
+    e.preventDefault();
+    if (!newAcct.name.trim()) return;
+    try {
+      await api.createAccount({
+        ...newAcct,
+        sync_day: Number(newAcct.sync_day || 1),
+        initial_balance: newAcct.initial_balance !== '' ? parseFloat(newAcct.initial_balance) : null,
+      });
+      setNewAcct({
+        name: '',
+        institution_name: '',
+        mask: '',
+        account_type: 'checking',
+        tracking_mode: 'transactions',
+        sync_cadence: 'manual',
+        sync_day: 1,
+        owner: 'Joint',
+        initial_balance: '',
+      });
+      notify('Added account');
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function patchAccount(id, patch) {
+    try {
+      await api.updateAccount(id, patch);
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleDeleteAccount(acct) {
+    if (!window.confirm(`Remove/hide account "${acct.name}"?`)) return;
+    try {
+      const res = await api.deleteAccount(acct.id);
+      notify(res.hidden ? 'Plaid account hidden safely (preserving Trial slot)' : 'Manual account deleted');
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleSubmitRule(e) {
+    e.preventDefault();
+    const payload = {
+      priority: Number(ruleForm.priority || 100),
+      match_merchant_regex: ruleForm.match_merchant_regex || null,
+      match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
+      min_amount: ruleForm.min_amount !== '' ? Number(ruleForm.min_amount) : null,
+      max_amount: ruleForm.max_amount !== '' ? Number(ruleForm.max_amount) : null,
+      set_merchant: ruleForm.set_merchant || null,
+      set_category_id: ruleForm.set_category_id ? Number(ruleForm.set_category_id) : null,
+      set_bill_id: ruleForm.set_bill_id ? Number(ruleForm.set_bill_id) : null,
+      set_is_bill: ruleForm.set_is_bill || ruleForm.set_bill_id ? 1 : null,
+      set_is_transfer: ruleForm.set_is_transfer ? 1 : null,
+      set_exclude_from_budget: ruleForm.set_exclude_from_budget ? 1 : null,
+      set_exclude_from_reports: ruleForm.set_exclude_from_reports ? 1 : null,
+      set_is_reviewed: ruleForm.set_is_reviewed ? 1 : null,
+      apply_now: true,
+    };
+
+    try {
+      if (editingRuleId) {
+        await api.updateRule(editingRuleId, payload);
+        notify('Updated rule & applied to matching transactions');
+      } else {
+        const res = await api.createRule(payload);
+        notify(`Rule added · Updated ${res.applied?.updated || 0} transaction(s)`);
+      }
+      setEditingRuleId(null);
+      setRuleForm({
+        priority: 50,
+        match_merchant_regex: '',
+        match_account_id: '',
+        min_amount: '',
+        max_amount: '',
+        set_merchant: '',
+        set_category_id: '',
+        set_bill_id: '',
+        set_is_bill: false,
+        set_is_transfer: false,
+        set_exclude_from_budget: false,
+        set_exclude_from_reports: false,
+        set_is_reviewed: false,
+      });
+      setRuleTestResult(null);
+      await loadSettingsData();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  function startEditRule(r) {
+    setEditingRuleId(r.id);
+    setRuleForm({
+      priority: r.priority ?? 50,
+      match_merchant_regex: r.match_merchant_regex || '',
+      match_account_id: r.match_account_id || '',
+      min_amount: r.min_amount ?? '',
+      max_amount: r.max_amount ?? '',
+      set_merchant: r.set_merchant || '',
+      set_category_id: r.set_category_id || '',
+      set_bill_id: r.set_bill_id || '',
+      set_is_bill: Boolean(r.set_is_bill),
+      set_is_transfer: Boolean(r.set_is_transfer),
+      set_exclude_from_budget: Boolean(r.set_exclude_from_budget),
+      set_exclude_from_reports: Boolean(r.set_exclude_from_reports),
+      set_is_reviewed: Boolean(r.set_is_reviewed),
+    });
+  }
+
+  async function handleSaveMerchantRename(e) {
+    e.preventDefault();
+    if (!renamingMerchant) return;
+    try {
+      const res = await api.renameMerchant({
+        old_merchant: renamingMerchant.old_merchant,
+        new_merchant: renamingMerchant.new_merchant,
+        create_rule: renamingMerchant.create_rule,
+        default_category_id: renamingMerchant.default_category_id ? Number(renamingMerchant.default_category_id) : null,
+      });
+      setRenamingMerchant(null);
+      notify(`Renamed ${res.updated_transactions} transaction(s)${res.created_rule_id ? ' & created renaming rule' : ''}`);
+      await loadSettingsData();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleResetAll() {
+    if (!window.confirm('Reset all accounts, transactions, bills, rules, and budgets to a blank slate?')) return;
+    try {
+      await api.resetData();
+      notify('Database reset to fresh default categories');
+      await loadSettingsData();
+      if (onDataChanged) onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  const groups = categoriesTree?.groups || [];
+  const slots = instInfo?.plaid_trial_slots || { used_items: 0, trial_cap: 10, remaining_slots: 10 };
+  const plaidInstitutions = (instInfo?.institutions || []).filter((i) => i.provider === 'plaid');
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      {/* Settings Sub-Navigation */}
+      <div className="segmented" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
+        <button type="button" className={subTab === 'plaid' ? 'active' : ''} onClick={() => setSubTab('plaid')}>
+          🏦 Plaid &amp; Accounts
+        </button>
+        <button type="button" className={subTab === 'rules' ? 'active' : ''} onClick={() => setSubTab('rules')}>
+          ⚡ Rules &amp; Auto-Categorize ({rules.length})
+        </button>
+        <button type="button" className={subTab === 'merchants' ? 'active' : ''} onClick={() => setSubTab('merchants')}>
+          🏷️ Merchants ({merchants.length})
+        </button>
+        <button type="button" className={subTab === 'backups' ? 'active' : ''} onClick={() => setSubTab('backups')}>
+          💾 Exports &amp; Backups
+        </button>
+      </div>
+
+      {/* SUBTAB 1: PLAID SYNC HUB & ACCOUNTS */}
+      {subTab === 'plaid' && (
+        <>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Plaid Bank Sync &amp; 10-Item Lifetime Trial Guardrails</h2>
+                <p className="panel-subtitle">
+                  Strictly calls <span className="mono">/transactions/sync</span>, <span className="mono">/investments/holdings/get</span>, and free <span className="mono">/accounts/get</span> ($0 cached balances). Paid refresh/balance calls are hard-blocked.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowPlaidKeys((v) => !v)}>
+                  {showPlaidKeys ? 'Close Keys' : '⚙️ Configure Plaid Keys'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!instInfo?.plaid_configured}
+                  onClick={() => handleConnectPlaid('transactions')}
+                >
+                  + Link Bank / Card
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!instInfo?.plaid_configured}
+                  onClick={() => handleConnectPlaid('investments')}
+                >
+                  + Link Brokerage
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={syncing || plaidInstitutions.length === 0}
+                  onClick={() => handleRunSync(null)}
+                >
+                  {syncing ? 'Syncing…' : 'Sync All Now'}
+                </button>
+              </div>
+            </div>
+
+            {showPlaidKeys && (
+              <form onSubmit={handleSavePlaidConfig} style={{ padding: 18, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)' }}>
+                <div className="form-grid">
+                  <div className="field">
+                    <label>Plaid Client ID</label>
+                    <input
+                      className="input mono"
+                      placeholder={instInfo?.plaid_client_id_masked || 'Enter client_id'}
+                      value={plaidForm.plaid_client_id}
+                      onChange={(e) => setPlaidForm({ ...plaidForm, plaid_client_id: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Plaid Secret (Encrypted via Fernet in /data)</label>
+                    <input
+                      type="password"
+                      className="input mono"
+                      placeholder="Enter secret"
+                      value={plaidForm.plaid_secret}
+                      onChange={(e) => setPlaidForm({ ...plaidForm, plaid_secret: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Environment</label>
+                    <select
+                      className="select"
+                      value={plaidForm.plaid_env}
+                      onChange={(e) => setPlaidForm({ ...plaidForm, plaid_env: e.target.value })}
+                    >
+                      <option value="production">production (Trial / Pay-As-You-Go)</option>
+                      <option value="sandbox">sandbox</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>Nightly Sync Time (HH:MM)</label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        type="number"
+                        min="0"
+                        max="23"
+                        className="input num"
+                        value={plaidForm.sync_hour}
+                        onChange={(e) => setPlaidForm({ ...plaidForm, sync_hour: e.target.value })}
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        max="59"
+                        className="input num"
+                        value={plaidForm.sync_minute}
+                        onChange={(e) => setPlaidForm({ ...plaidForm, sync_minute: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+                  <button type="submit" className="btn btn-primary btn-sm">Save Plaid Settings</button>
+                </div>
+              </form>
+            )}
+
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* 10-Item Lifetime Trial Meter + Local Simulator */}
+              <div style={{ padding: 14, borderRadius: 14, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 700 }}>
+                    Plaid Trial Lifetime Slots: <span className="num">{slots.used_items} / {slots.trial_cap}</span> used ({slots.remaining_slots} remaining)
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                    Env: <strong className="mono">{instInfo?.plaid_env || 'production'}</strong> · Keys: <strong>{instInfo?.plaid_configured ? 'Configured ✓' : 'Not set'}</strong> · Nightly schedule: <strong className="mono">{String(instInfo?.sync_hour ?? 3).padStart(2, '0')}:{String(instInfo?.sync_minute ?? 17).padStart(2, '0')}</strong>
+                  </div>
+                </div>
+
+                {/* Local Test Simulator Controls */}
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={syncing}
+                    onClick={() => handleSimulatePlaid('link_and_sync')}
+                    title="Test cursor sync, POS noise cleaning, and pending -> posted updates locally with $0 API calls"
+                  >
+                    🧪 Simulate OAuth Link / Sync
+                  </button>
+                  {plaidInstitutions.some((i) => String(i.external_item_id || '').startsWith('sim_')) && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      onClick={() => handleSimulatePlaid('trigger_reauth')}
+                    >
+                      Simulate Expired Consent
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {plaidInstitutions.length > 0 && (
+                <div className="table-wrap">
+                  <table className="ledger-table">
+                    <thead>
+                      <tr>
+                        <th>Institution</th>
+                        <th>Scope</th>
+                        <th>Status</th>
+                        <th>Last Synced</th>
+                        <th className="right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {plaidInstitutions.map((inst) => {
+                        const isSim = String(inst.external_item_id || '').startsWith('sim_');
+                        return (
+                          <tr key={inst.id}>
+                            <td style={{ fontWeight: 700 }}>{inst.name}</td>
+                            <td><span className="badge badge-neutral">{inst.product_scope}</span></td>
+                            <td>
+                              {inst.status === 'ok' ? (
+                                <span className="badge badge-income">Healthy</span>
+                              ) : (
+                                <span className="badge badge-danger">{inst.status}</span>
+                              )}
+                            </td>
+                            <td className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                              {inst.last_synced_at || 'Never'}
+                            </td>
+                            <td className="right" style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() =>
+                                  isSim
+                                    ? handleSimulatePlaid('resolve_reauth', inst.id)
+                                    : handleConnectPlaid(inst.product_scope, inst.id)
+                                }
+                              >
+                                Update Mode Re-Auth
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-subtle btn-sm"
+                                onClick={() => handleRunSync(inst.id)}
+                              >
+                                Sync
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Accounts Table & Cadence Config */}
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Household Accounts &amp; Sync Cadence</h2>
+                <p className="panel-subtitle">
+                  Configure <span className="mono">transactions</span> vs <span className="mono">balance_only</span> and <span className="mono">daily</span> / <span className="mono">monthly</span> (with catch-up) / <span className="mono">manual</span>.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleCreateAccount} style={{ padding: 18, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)' }}>
+              <div className="form-grid">
+                <div className="field">
+                  <label>Account Name</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. Vanguard 401k, Joint Checking"
+                    value={newAcct.name}
+                    onChange={(e) => setNewAcct({ ...newAcct, name: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label>Institution Label</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. Vanguard"
+                    value={newAcct.institution_name}
+                    onChange={(e) => setNewAcct({ ...newAcct, institution_name: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Last 4 Digits</label>
+                  <input
+                    className="input mono"
+                    maxLength={4}
+                    placeholder="4821"
+                    value={newAcct.mask}
+                    onChange={(e) => setNewAcct({ ...newAcct, mask: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Type</label>
+                  <select
+                    className="select"
+                    value={newAcct.account_type}
+                    onChange={(e) => setNewAcct({ ...newAcct, account_type: e.target.value })}
+                  >
+                    <option value="checking">Checking</option>
+                    <option value="savings">Savings</option>
+                    <option value="credit">Credit Card</option>
+                    <option value="investment">Investment</option>
+                    <option value="loan">Loan / Mortgage</option>
+                    <option value="asset">Asset / Home</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Tracking Mode</label>
+                  <select
+                    className="select"
+                    value={newAcct.tracking_mode}
+                    onChange={(e) => setNewAcct({ ...newAcct, tracking_mode: e.target.value })}
+                  >
+                    <option value="transactions">Transactions + Balance</option>
+                    <option value="balance_only">Balance Only (Net Worth)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Initial Balance ($)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    className="input num"
+                    placeholder="-850 for card, 5000 for cash"
+                    value={newAcct.initial_balance}
+                    onChange={(e) => setNewAcct({ ...newAcct, initial_balance: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="submit" className="btn btn-primary btn-sm">+ Add Manual Account</button>
+              </div>
+            </form>
+
+            <div className="table-wrap">
+              <table className="ledger-table">
+                <thead>
+                  <tr>
+                    <th>Account</th>
+                    <th>Tracking Mode</th>
+                    <th>Sync Cadence</th>
+                    <th>Sync Day</th>
+                    <th className="right">Balance</th>
+                    <th className="right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {accounts.map((a) => (
+                    <tr key={a.id} style={{ opacity: a.is_hidden ? 0.55 : 1 }}>
+                      <td>
+                        <input
+                          key={`an-${a.id}-${a.name}`}
+                          className="inline-input"
+                          style={{ fontWeight: 700 }}
+                          defaultValue={a.name}
+                          onBlur={(e) => {
+                            if (e.target.value.trim() && e.target.value !== a.name) {
+                              patchAccount(a.id, { name: e.target.value.trim() });
+                            }
+                          }}
+                        />
+                        <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', paddingLeft: 7 }}>
+                          {a.account_type} · {a.institution_name || 'Manual'} {a.mask ? `··${a.mask}` : ''}
+                        </div>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          style={{ padding: '4px 7px', fontSize: 12.5 }}
+                          value={a.tracking_mode}
+                          onChange={(e) => patchAccount(a.id, { tracking_mode: e.target.value })}
+                        >
+                          <option value="transactions">transactions</option>
+                          <option value="balance_only">balance_only</option>
+                        </select>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          style={{ padding: '4px 7px', fontSize: 12.5 }}
+                          value={a.sync_cadence}
+                          onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
+                        >
+                          <option value="daily">daily</option>
+                          <option value="monthly">monthly (catch-up)</option>
+                          <option value="manual">manual check-in</option>
+                        </select>
+                      </td>
+                      <td>
+                        {a.sync_cadence === 'monthly' ? (
+                          <input
+                            type="number"
+                            min="1"
+                            max="28"
+                            className="input num"
+                            style={{ width: 68, padding: '4px 7px' }}
+                            defaultValue={a.sync_day || 1}
+                            onBlur={(e) => patchAccount(a.id, { sync_day: Number(e.target.value || 1) })}
+                          />
+                        ) : (
+                          <span style={{ color: 'var(--ink-muted)', fontSize: 12 }}>—</span>
+                        )}
+                      </td>
+                      <td className="right num" style={{ fontWeight: 700 }}>
+                        {a.current_balance !== null && a.current_balance !== undefined ? formatMoney(a.current_balance) : '—'}
+                      </td>
+                      <td className="right">
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-subtle btn-sm"
+                            onClick={() => patchAccount(a.id, { is_hidden: a.is_hidden ? 0 : 1 })}
+                          >
+                            {a.is_hidden ? 'Unhide' : 'Hide'}
+                          </button>
+                          <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleDeleteAccount(a)}>
+                            ✕
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* SUBTAB 2: ORDERED RULES & SMART AUTO-CATEGORIZER */}
+      {subTab === 'rules' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Renaming &amp; Categorization Rules + Smart Fallback</h2>
+              <p className="panel-subtitle">
+                User rules run first in priority order. When no rule matches, Sol&apos;s built-in POS cleaner &amp; 70+ brand recognizer auto-cleans and categorizes!
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={async () => {
+                  const res = await api.applyRules(true);
+                  notify(`Smart-categorized ${res.updated} uncategorized row(s)`);
+                  if (onDataChanged) onDataChanged();
+                }}
+              >
+                Auto-Categorize Uncategorized
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={async () => {
+                  const res = await api.applyRules(false);
+                  notify(`Re-applied rules & transfer matching (${res.updated} updated, ${res.linked_transfers} linked)`);
+                  if (onDataChanged) onDataChanged();
+                }}
+              >
+                Run All Rules &amp; Match Transfers
+              </button>
+            </div>
+          </div>
+
+          <form onSubmit={handleSubmitRule} style={{ padding: 18, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)' }}>
+            <div className="form-grid">
+              <div className="field">
+                <label>Priority</label>
+                <input
+                  type="number"
+                  className="input num"
+                  value={ruleForm.priority}
+                  onChange={(e) => setRuleForm({ ...ruleForm, priority: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Match Merchant Regex</label>
+                <input
+                  className="input mono"
+                  placeholder="e.g. AMZN|AMAZON"
+                  value={ruleForm.match_merchant_regex}
+                  onChange={(e) => setRuleForm({ ...ruleForm, match_merchant_regex: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Rename Merchant To</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Amazon"
+                  value={ruleForm.set_merchant}
+                  onChange={(e) => setRuleForm({ ...ruleForm, set_merchant: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Assign Category</label>
+                <select
+                  className="select"
+                  value={ruleForm.set_category_id}
+                  onChange={(e) => setRuleForm({ ...ruleForm, set_category_id: e.target.value })}
+                >
+                  <option value="">— Optional —</option>
+                  {groups.map((g) => (
+                    <optgroup key={g.id} label={g.name}>
+                      {g.subcategories.map((sc) => (
+                        <option key={sc.id} value={sc.id}>{sc.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Link Recurring Bill</label>
+                <select
+                  className="select"
+                  value={ruleForm.set_bill_id}
+                  onChange={(e) => setRuleForm({ ...ruleForm, set_bill_id: e.target.value })}
+                >
+                  <option value="">— None —</option>
+                  {bills.map((b) => (
+                    <option key={b.id} value={b.id}>{b.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Amount Range (Optional)</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type="number"
+                    step="0.01"
+                    className="input num"
+                    style={{ width: '100%' }}
+                    placeholder="Min"
+                    value={ruleForm.min_amount}
+                    onChange={(e) => setRuleForm({ ...ruleForm, min_amount: e.target.value })}
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    className="input num"
+                    style={{ width: '100%' }}
+                    placeholder="Max"
+                    value={ruleForm.max_amount}
+                    onChange={(e) => setRuleForm({ ...ruleForm, max_amount: e.target.value })}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12.5 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={ruleForm.set_is_reviewed}
+                    onChange={(e) => setRuleForm({ ...ruleForm, set_is_reviewed: e.target.checked })}
+                  />
+                  Auto-mark Reviewed
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={ruleForm.set_exclude_from_budget}
+                    onChange={(e) => setRuleForm({ ...ruleForm, set_exclude_from_budget: e.target.checked })}
+                  />
+                  Hide from Budget
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={ruleForm.set_exclude_from_reports}
+                    onChange={(e) => setRuleForm({ ...ruleForm, set_exclude_from_reports: e.target.checked })}
+                  />
+                  Hide from Reports
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={ruleForm.set_is_transfer}
+                    onChange={(e) => setRuleForm({ ...ruleForm, set_is_transfer: e.target.checked })}
+                  />
+                  ⇄ Mark Transfer
+                </label>
+                {ruleTestResult && (
+                  <span style={{ color: 'var(--accent-income)', fontWeight: 700 }}>
+                    Matches {ruleTestResult.total_matches} row(s)
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                {editingRuleId && (
+                  <button type="button" className="btn btn-subtle btn-sm" onClick={() => setEditingRuleId(null)}>
+                    Cancel Edit
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    api
+                      .previewRule({
+                        match_merchant_regex: ruleForm.match_merchant_regex || null,
+                        min_amount: ruleForm.min_amount !== '' ? Number(ruleForm.min_amount) : null,
+                        max_amount: ruleForm.max_amount !== '' ? Number(ruleForm.max_amount) : null,
+                      })
+                      .then(setRuleTestResult)
+                      .catch((err) => notify(err.message))
+                  }
+                >
+                  Test Preview
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm">
+                  {editingRuleId ? 'Update Rule' : '+ Add Rule'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <div className="table-wrap">
+            <table className="ledger-table">
+              <thead>
+                <tr>
+                  <th>Priority</th>
+                  <th>Match Regex</th>
+                  <th>Rename Merchant</th>
+                  <th>Actions Applied</th>
+                  <th className="right">Edit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rules.map((r) => (
+                  <tr key={r.id}>
+                    <td className="num" style={{ fontWeight: 700 }}>#{r.priority}</td>
+                    <td>
+                      <span className="mono">{r.match_merchant_regex || '*'}</span>
+                      {(r.min_amount !== null || r.max_amount !== null) && (
+                        <span className="badge badge-neutral" style={{ marginLeft: 6 }}>
+                          {r.min_amount ?? '0'}..{r.max_amount ?? '∞'}
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ fontWeight: 600 }}>{r.set_merchant || '—'}</td>
+                    <td>
+                      {r.set_category_name && <span className="badge badge-flex">{r.set_category_group_name} › {r.set_category_name}</span>}{' '}
+                      {r.set_bill_name && <span className="badge badge-fixed">★ {r.set_bill_name}</span>}{' '}
+                      {r.set_exclude_from_budget ? <span className="badge badge-neutral">No Budget</span> : null}{' '}
+                      {r.set_exclude_from_reports ? <span className="badge badge-neutral">No Reports</span> : null}{' '}
+                      {r.set_is_reviewed ? <span className="badge badge-income">✓ Auto-Review</span> : null}
+                    </td>
+                    <td className="right">
+                      <div style={{ display: 'inline-flex', gap: 6 }}>
+                        <button type="button" className="btn btn-subtle btn-sm" onClick={() => startEditRule(r)}>
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          onClick={async () => {
+                            await api.deleteRule(r.id);
+                            await loadSettingsData();
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* SUBTAB 3: MERCHANTS DIRECTORY & BULK RENAMING */}
+      {subTab === 'merchants' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Merchants Directory &amp; Bulk Renaming</h2>
+              <p className="panel-subtitle">
+                Clean or merge merchant names across your entire history and create persistent renaming rules in one click.
+              </p>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table className="ledger-table">
+              <thead>
+                <tr>
+                  <th>Merchant</th>
+                  <th>Default Category</th>
+                  <th className="right">Transactions</th>
+                  <th className="right">Total Spent</th>
+                  <th className="right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {merchants.map((m) => (
+                  <tr key={m.merchant}>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span
+                          style={{
+                            width: 32,
+                            height: 32,
+                            borderRadius: 10,
+                            background: m.brand_color,
+                            color: '#fff',
+                            fontWeight: 800,
+                            fontSize: 11.5,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          {m.brand_badge}
+                        </span>
+                        <span style={{ fontWeight: 700 }}>{m.merchant}</span>
+                      </div>
+                    </td>
+                    <td style={{ color: 'var(--ink-secondary)' }}>{m.sample_category || '—'}</td>
+                    <td className="right num">{m.tx_count}</td>
+                    <td className="right num" style={{ fontWeight: 700 }}>{formatMoney(m.total_spent)}</td>
+                    <td className="right">
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm"
+                        onClick={() =>
+                          setRenamingMerchant({
+                            old_merchant: m.merchant,
+                            new_merchant: m.merchant,
+                            create_rule: true,
+                            default_category_id: '',
+                          })
+                        }
+                      >
+                        Rename / Merge
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* SUBTAB 4: ZERO LOCK-IN EXPORTS & BACKUPS */}
+      {subTab === 'backups' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Portable CSV Exports &amp; SQLite Backup</h2>
+              <p className="panel-subtitle">
+                Your entire household ledger lives in <span className="mono">/data/budget.db</span> (automatically included in Home Assistant OS backups).
+              </p>
+            </div>
+          </div>
+          <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              <a className="btn" href="./api/export/transactions.csv" download>
+                ↓ Export Transactions (.csv)
+              </a>
+              <a className="btn" href="./api/export/balances.csv" download>
+                ↓ Export Balance History (.csv)
+              </a>
+              <a className="btn btn-primary" href="./api/export/sqlite" download>
+                ↓ Download Full SQLite Backup (.db)
+              </a>
+            </div>
+
+            <button type="button" className="btn btn-danger btn-sm" onClick={handleResetAll}>
+              Reset All Ledger Data…
+            </button>
+          </div>
+        </section>
+      )}
+
+      {renamingMerchant && (
+        <div className="modal-backdrop" onClick={() => setRenamingMerchant(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <h2 className="panel-title">Rename / Merge Merchant</h2>
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setRenamingMerchant(null)}>✕</button>
+            </div>
+            <form onSubmit={handleSaveMerchantRename} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="field">
+                <label>New Clean Merchant Name</label>
+                <input
+                  className="input"
+                  value={renamingMerchant.new_merchant}
+                  onChange={(e) => setRenamingMerchant({ ...renamingMerchant, new_merchant: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Set Category on All Matching Transactions (Optional)</label>
+                <select
+                  className="select"
+                  value={renamingMerchant.default_category_id}
+                  onChange={(e) => setRenamingMerchant({ ...renamingMerchant, default_category_id: e.target.value })}
+                >
+                  <option value="">Keep existing categories</option>
+                  {groups.map((g) => (
+                    <optgroup key={g.id} label={g.name}>
+                      {g.subcategories.map((sc) => (
+                        <option key={sc.id} value={sc.id}>{sc.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={renamingMerchant.create_rule}
+                  onChange={(e) => setRenamingMerchant({ ...renamingMerchant, create_rule: e.target.checked })}
+                />
+                Create persistent Merchant Renaming Rule for future syncs
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-subtle" onClick={() => setRenamingMerchant(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary">Rename Across Ledger</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
