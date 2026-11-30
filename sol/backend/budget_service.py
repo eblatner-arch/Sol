@@ -373,6 +373,14 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         """
     ).fetchall()
 
+    try:
+        skipped_bill_ids = {
+            int(r["bill_id"])
+            for r in conn.execute("SELECT bill_id FROM bill_skips WHERE month = ?", (target_month,)).fetchall()
+        }
+    except sqlite3.OperationalError:
+        skipped_bill_ids = set()
+
     bills_checklist: List[Dict[str, Any]] = []
     all_recurring: List[Dict[str, Any]] = []
     planned_bills_total = 0.0
@@ -383,6 +391,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     for b_row in bill_rows:
         b = enrich_bill_metadata(dict(b_row))
         bid = int(b["id"])
+        is_skipped = bid in skipped_bill_ids
         occurrences = get_bill_occurrences_in_month(b, target_month)
         occurs_this_month = len(occurrences) > 0
         override_amt = targets.get(("bill", 0, 0, bid, ""))
@@ -423,6 +432,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "planned_amount": planned_amt,
             "actual_paid": paid_amt,
             "is_paid": is_paid,
+            "is_skipped": is_skipped,
             "paid_date": matched[0]["tx_date"] if matched else None,
             "due_day": b["due_day"],
             "frequency": b["frequency"],
@@ -456,11 +466,17 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         all_recurring.append(item)
 
         if (occurs_this_month or len(matched) > 0) and counts_in_budget:
-            planned_bills_total += planned_amt
-            actual_bills_paid += paid_amt
-            if not is_paid and planned_amt > paid_amt:
-                remaining_unpaid_bills += round(planned_amt - paid_amt, 2)
-            bills_checklist.append(item)
+            if is_skipped:
+                if paid_amt > 0:
+                    planned_bills_total += paid_amt
+                    actual_bills_paid += paid_amt
+                    bills_checklist.append(item)
+            else:
+                planned_bills_total += planned_amt
+                actual_bills_paid += paid_amt
+                if not is_paid and planned_amt > paid_amt:
+                    remaining_unpaid_bills += round(planned_amt - paid_amt, 2)
+                bills_checklist.append(item)
 
     adhoc_bills_paid = round(max(0.0, sum(-float(t["amount"]) for t in unlinked_bill_txs)), 2)
     if adhoc_bills_paid > 0:

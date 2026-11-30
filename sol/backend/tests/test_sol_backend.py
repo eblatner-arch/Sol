@@ -3391,6 +3391,101 @@ def test_category_suggestions_and_unreviewed_transfer_counterpart(tmp_path, monk
         assert "2×" in s_tj[0]["reason"]
 
 
+def test_mcp_backup_exclude_restore_preserve_and_recurring_skip(tmp_path, monkeypatch):
+    """
+    Verifies v1.27.0 backend features:
+    1. `build_full_backup_archive` strips `mcp_%` settings so they are never written to backups.
+    2. `restore_from_backup_bytes` preserves the live DB's `mcp_%` settings across a restore.
+    3. `POST /api/bills/{id}/skip` skips a recurring bill for a single month (removing it from
+       that month's planned/remaining totals) without affecting other months, and unskipping restores it.
+    """
+    import io
+    import sqlite3
+    import zipfile
+    from fastapi.testclient import TestClient
+    from sol.backend.gdrive_service import build_full_backup_archive, restore_from_backup_bytes
+    from sol.backend.main import app
+
+    db_file = tmp_path / "sol_v127.db"
+    key_file = tmp_path / ".secret_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(key_file))
+    init_db()
+
+    with TestClient(app) as client:
+        # Save live MCP + Cloudflare settings
+        r_mcp = client.put(
+            "/api/mcp/settings",
+            json={
+                "enabled": True,
+                "public_url": "https://sol.example.com",
+                "cf_access_enabled": True,
+                "cf_team_domain": "https://myteam.cloudflareaccess.com",
+                "cf_aud": "aud-tag-12345",
+            },
+        )
+        assert r_mcp.status_code == 200
+
+        # 1. Build backup -> verify mcp_% keys are NOT inside budget.db in the archive
+        archive_bytes, _manifest = build_full_backup_archive(
+            db_path=str(db_file), secret_key_path=str(key_file)
+        )
+        with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+            bak_db_bytes = zf.read("budget.db")
+        bak_tmp = tmp_path / "inspect_bak.db"
+        bak_tmp.write_bytes(bak_db_bytes)
+        bak_conn = sqlite3.connect(str(bak_tmp))
+        try:
+            mcp_in_bak = bak_conn.execute(
+                "SELECT key FROM app_settings WHERE key LIKE 'mcp_%'"
+            ).fetchall()
+            assert mcp_in_bak == []
+        finally:
+            bak_conn.close()
+
+        # 2. Restore that backup onto live DB -> live MCP / Cloudflare settings MUST be preserved!
+        restore_from_backup_bytes(
+            archive_bytes, db_path=str(db_file), secret_key_path=str(key_file)
+        )
+        st = client.get("/api/mcp/status").json()
+        assert st["public_url"] == "https://sol.example.com"
+        assert st["cf_access_enabled"] is True
+        assert st["cf_team_domain"] == "https://myteam.cloudflareaccess.com"
+        assert st["cf_aud"] == "aud-tag-12345"
+
+        # 3. Skip recurring bill for 2026-11 only -> excluded from 2026-11 totals, active in 2026-12
+        bill_id = client.post(
+            "/api/bills",
+            json={"name": "Gym Membership", "expected_amount": 80.0, "due_day": 10},
+        ).json()["id"]
+
+        b_before = client.get("/api/budget?month=2026-11").json()
+        assert b_before["waterfall"]["planned_bills_total"] == 80.0
+        assert b_before["waterfall"]["remaining_unpaid_bills"] == 80.0
+
+        r_skip = client.post(f"/api/bills/{bill_id}/skip", json={"month": "2026-11", "skip": True})
+        assert r_skip.status_code == 200
+        assert r_skip.json()["skipped"] is True
+
+        b_skipped = client.get("/api/budget?month=2026-11").json()
+        assert b_skipped["waterfall"]["planned_bills_total"] == 0.0
+        assert b_skipped["waterfall"]["remaining_unpaid_bills"] == 0.0
+        rec_nov = next(r for r in b_skipped["bills_section"]["all_recurring"] if r["id"] == bill_id)
+        assert rec_nov["is_skipped"] is True
+
+        # Next month (2026-12) is unaffected
+        b_dec = client.get("/api/budget?month=2026-12").json()
+        assert b_dec["waterfall"]["planned_bills_total"] == 80.0
+        rec_dec = next(r for r in b_dec["bills_section"]["all_recurring"] if r["id"] == bill_id)
+        assert rec_dec["is_skipped"] is False
+
+        # Unskip restores 2026-11
+        r_unskip = client.post(f"/api/bills/{bill_id}/skip", json={"month": "2026-11", "skip": False})
+        assert r_unskip.status_code == 200
+        b_restored = client.get("/api/budget?month=2026-11").json()
+        assert b_restored["waterfall"]["planned_bills_total"] == 80.0
+
+
 
 
 

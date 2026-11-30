@@ -87,6 +87,12 @@ def _hot_sqlite_backup_bytes(db_path: str) -> Tuple[bytes, Dict[str, int]]:
         dst_conn = sqlite3.connect(str(tmp_path))
         try:
             src_conn.backup(dst_conn)
+            # Never back up live MCP / Cloudflare Access / OAuth session settings into backup archives
+            try:
+                dst_conn.execute("DELETE FROM app_settings WHERE key LIKE 'mcp_%'")
+                dst_conn.commit()
+            except sqlite3.OperationalError:
+                pass
             counts: Dict[str, int] = {}
             for tbl in ("accounts", "transactions", "bills", "categories", "rules", "account_balances"):
                 try:
@@ -230,6 +236,23 @@ def restore_from_backup_bytes(
         finally:
             check_conn.close()
 
+        # Preserve live MCP / Cloudflare Tunnel / Cloudflare Access settings across restore
+        preserved_mcp_settings: List[Tuple[str, str]] = []
+        if resolved_db.is_file():
+            try:
+                live_conn = connect_db(str(resolved_db))
+                try:
+                    preserved_mcp_settings = [
+                        (str(r[0]), str(r[1]))
+                        for r in live_conn.execute(
+                            "SELECT key, value FROM app_settings WHERE key LIKE 'mcp_%'"
+                        ).fetchall()
+                    ]
+                finally:
+                    live_conn.close()
+            except Exception:
+                preserved_mcp_settings = []
+
         # Save local pre-restore safety copies
         resolved_db.parent.mkdir(parents=True, exist_ok=True)
         if resolved_db.is_file():
@@ -258,6 +281,19 @@ def restore_from_backup_bytes(
 
         # Ensure schema is cleanly up-to-date after restore
         init_db(str(resolved_db))
+
+        # Re-apply preserved live MCP / Cloudflare settings (and clear any stale ones from older backups)
+        if preserved_mcp_settings:
+            post_conn = connect_db(str(resolved_db))
+            try:
+                post_conn.execute("DELETE FROM app_settings WHERE key LIKE 'mcp_%'")
+                post_conn.executemany(
+                    "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+                    preserved_mcp_settings,
+                )
+                post_conn.commit()
+            finally:
+                post_conn.close()
     finally:
         tmp_path.unlink(missing_ok=True)
 

@@ -91,6 +91,8 @@ export const api = {
     request(`/bills/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteBill: (id) =>
     request(`/bills/${id}`, { method: 'DELETE' }),
+  skipBillMonth: (id, payload) =>
+    request(`/bills/${id}/skip`, { method: 'POST', body: JSON.stringify(payload) }),
 
   getTransactions: (params = {}) => {
     const qs = new URLSearchParams();

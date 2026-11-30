@@ -1796,3 +1796,122 @@ input[type='month'].input {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Horizontal Recurring Strip at top of Transactions */
+.recurring-rail {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.recurring-rail::-webkit-scrollbar {
+  display: none;
+}
+.recurring-rail-card {
+  flex: 0 0 auto;
+  min-width: 168px;
+  max-width: 210px;
+  scroll-snap-align: start;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+.recurring-rail-card:active {
+  transform: scale(0.98);
+}
+.recurring-rail-card.is-paid {
+  border-color: color-mix(in srgb, var(--accent-income) 35%, var(--border-hairline));
+}
+.recurring-rail-card.is-skipped {
+  opacity: 0.6;
+}
+
+/* Recurring Monthly Calendar Grid */
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 10px 4px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px 10px 12px;
+}
+.cal-cell {
+  min-height: 62px;
+  padding: 6px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.cal-cell.is-empty {
+  background: transparent;
+  border-color: transparent;
+  cursor: default;
+}
+.cal-cell.is-today {
+  border-color: var(--accent-sol);
+  background: color-mix(in srgb, var(--accent-sol) 8%, var(--bg-canvas));
+}
+.cal-cell.is-selected {
+  border-color: var(--accent-sol);
+  box-shadow: 0 0 0 1px var(--accent-sol);
+}
+.cal-day-num {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  line-height: 1.1;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.cal-cell.is-today .cal-day-num {
+  color: var(--accent-sol);
+}
+.cal-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 2px;
+}
+.cal-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+.cal-amt {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-top: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+

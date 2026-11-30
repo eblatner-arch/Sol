@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.27.0
+- **Recurring Calendar View, Skip-This-Month, Horizontal Recurring Strip in Transactions, & Backup-Safe MCP Settings:**
+  - **MCP & Cloudflare Settings Excluded from Backups & Preserved on Restore:** `build_full_backup_archive` now strips `mcp_%` keys from backup snapshots so Cloudflare Access AUD, team domain, public URL, and OAuth tokens are never stored in backups, while `restore_from_backup_bytes` snapshots and re-applies live `mcp_%` settings across restores so restoring an older backup never disconnects MCP / Cloudflare Access.
+  - **Skip a Recurring Bill for This Month (`POST /api/bills/{id}/skip`):** Added 1-tap **Skip / Unskip** controls on Recurring rows, Calendar day cards, the Edit Recurring sheet, and the Transactions recurring rail. Skipped bills are removed from that month’s planned & remaining totals while staying intact for future months.
+  - **Recurring Calendar View:** Added a **List | Calendar** toggle on the **Recurring** tab displaying a monthly 7-column schedule with color-coded status dots (Paid / Due / Skipped / Transfer), daily totals, and an interactive selected-day breakdown panel.
+  - **Horizontal Recurring Strip in Transactions:** Added a sideways-scrolling **Recurring** card rail at the top of the **Transactions** tab that automatically filters down to the selected account (matching either `account_id` or `transfer_account_id`) when viewing a specific account.
+
 ## 1.26.1
 - **iOS Keyboard-Aware Bottom Sheets:** `SheetModal` now tracks `window.visualViewport` (`resize` and `scroll`) to dynamically position bottom sheets above the iOS software keyboard, and `CategoryPicker` keeps the search input & filter pills sticky so matching categories stay visible while typing instead of hiding behind the keyboard.
 

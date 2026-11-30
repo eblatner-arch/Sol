@@ -30,6 +30,7 @@ function formatShortRange(start, end) {
 
 export default function TransactionsView({
   month,
+  budget,
   accounts = [],
   categoriesTree,
   bills = [],
@@ -677,6 +678,154 @@ export default function TransactionsView({
           </div>
         </div>
       )}
+
+      {/* Horizontal Scrolling Recurring Strip (filtered by selected account) */}
+      {(() => {
+        const allRec = budget?.bills_section?.all_recurring || [];
+        const railItems = allRec
+          .filter((item) => item.occurs_this_month || item.matched_tx_count > 0)
+          .filter((item) => {
+            if (!accountId) return true;
+            return (
+              String(item.account_id || '') === String(accountId) ||
+              String(item.transfer_account_id || '') === String(accountId)
+            );
+          })
+          .sort((a, b) => {
+            const rank = (x) => (x.is_skipped ? 2 : x.is_paid ? 1 : 0);
+            if (rank(a) !== rank(b)) return rank(a) - rank(b);
+            const da = (a.occurrences_in_month || [])[0] || '9999-99-99';
+            const db = (b.occurrences_in_month || [])[0] || '9999-99-99';
+            return da.localeCompare(db);
+          });
+
+        if (railItems.length === 0) return null;
+
+        const fmtShort = (iso) => {
+          if (!iso) return '';
+          const dt = new Date(`${iso.slice(0, 10)}T12:00:00`);
+          return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        };
+
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 2px' }}>
+              <span style={{ fontSize: 11.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--ink-muted)' }}>
+                Recurring ({railItems.length})
+              </span>
+              {onNavigate && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  style={{ padding: '2px 8px', fontSize: 11.5 }}
+                  onClick={() => onNavigate('recurring')}
+                >
+                  Calendar →
+                </button>
+              )}
+            </div>
+            <div className="recurring-rail" data-no-drawer-swipe="true">
+              {railItems.map((item) => {
+                const firstDate = (item.occurrences_in_month || [])[0];
+                return (
+                  <div
+                    key={`rail-${item.id}`}
+                    role="button"
+                    tabIndex={0}
+                    className={`recurring-rail-card ${item.is_paid && !item.is_skipped ? 'is-paid' : ''} ${item.is_skipped ? 'is-skipped' : ''}`}
+                    onClick={() => {
+                      if (onNavigate) onNavigate('recurring');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        if (onNavigate) onNavigate('recurring');
+                      }
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 700,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          textDecoration: item.is_skipped ? 'line-through' : 'none',
+                        }}
+                      >
+                        {item.name}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          flexShrink: 0,
+                          color: item.is_skipped
+                            ? 'var(--ink-muted)'
+                            : item.is_paid
+                              ? 'var(--accent-income)'
+                              : 'var(--accent-sol)',
+                        }}
+                      >
+                        {item.is_skipped ? 'Skipped' : item.is_paid ? '✓ Paid' : firstDate ? fmtShort(firstDate) : 'Due'}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
+                      <span
+                        className="num"
+                        style={{
+                          fontSize: 14,
+                          fontWeight: 750,
+                          textDecoration: item.is_skipped ? 'line-through' : 'none',
+                        }}
+                      >
+                        {formatMoney(item.planned_amount || item.expected_amount)}
+                      </span>
+                      {!item.is_paid && (
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          style={{ padding: '2px 7px', fontSize: 10.5 }}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                              await api.skipBillMonth(item.id, { month, skip: !item.is_skipped });
+                              notify(item.is_skipped ? `Restored "${item.name}"` : `Skipped "${item.name}" for ${month}`);
+                              if (onDataChanged) await onDataChanged();
+                            } catch (err) {
+                              notify(err?.message || 'Could not skip recurring');
+                            }
+                          }}
+                        >
+                          {item.is_skipped ? 'Unskip' : 'Skip'}
+                        </button>
+                      )}
+                    </div>
+
+                    {!accountId && (item.account_name || item.transfer_account_name) && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--ink-muted)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {item.transfer_account_name
+                          ? `⇄ ${item.transfer_account_name}`
+                          : item.account_name}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Clean Date-Grouped Feed */}
       <section className="panel">

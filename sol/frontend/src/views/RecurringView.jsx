@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon } from '../categoryMeta';
 import CategoryPicker from '../components/CategoryPicker';
@@ -35,6 +35,7 @@ function emptyDraft() {
     transfer_account_id: '',
     match_merchant_regex: '',
     is_transfer: false,
+    is_skipped: false,
     exclude_from_budget: false,
     exclude_from_reports: false,
     include_transfer_in_budget: false,
@@ -52,7 +53,9 @@ export default function RecurringView({
   notify,
 }) {
   const confirm = useConfirm();
+  const [viewMode, setViewMode] = useState('list'); // 'list' | 'calendar'
   const [filter, setFilter] = useState('all'); // 'all' | 'this_month' | 'bills' | 'subs'
+  const [selectedDay, setSelectedDay] = useState('');
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
 
@@ -69,6 +72,56 @@ export default function RecurringView({
   });
 
   const paidCount = thisMonthItems.filter((b) => b.is_paid).length;
+
+  // Build calendar cells for active YYYY-MM
+  const calendarData = useMemo(() => {
+    const [yStr, mStr] = String(month || new Date().toISOString().slice(0, 7)).split('-');
+    const year = Number(yStr) || new Date().getFullYear();
+    const monIdx = (Number(mStr) || 1) - 1;
+    const firstDow = new Date(year, monIdx, 1).getDay();
+    const daysInMonth = new Date(year, monIdx + 1, 0).getDate();
+    const byDate = {};
+    for (const item of visibleItems) {
+      const occs = item.occurrences_in_month || [];
+      for (const dt of occs) {
+        const key = String(dt).slice(0, 10);
+        if (!byDate[key]) byDate[key] = [];
+        byDate[key].push(item);
+      }
+    }
+    const cells = [];
+    for (let i = 0; i < firstDow; i += 1) cells.push(null);
+    for (let d = 1; d <= daysInMonth; d += 1) {
+      const iso = `${year}-${String(monIdx + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      cells.push({ day: d, iso, items: byDate[iso] || [] });
+    }
+    return { cells, byDate };
+  }, [month, visibleItems]);
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const activeDayIso = useMemo(() => {
+    if (selectedDay && selectedDay.startsWith(month)) return selectedDay;
+    if (todayIso.startsWith(month)) return todayIso;
+    const firstWithItems = calendarData.cells.find((c) => c && c.items.length > 0);
+    return firstWithItems ? firstWithItems.iso : `${month}-01`;
+  }, [selectedDay, month, todayIso, calendarData.cells]);
+
+  const selectedDayItems = calendarData.byDate[activeDayIso] || [];
+
+  async function handleToggleSkip(item, e) {
+    if (e) e.stopPropagation();
+    const nextSkip = !item.is_skipped;
+    try {
+      await api.skipBillMonth(item.id, { month, skip: nextSkip });
+      notify(nextSkip ? `Skipped "${item.name}" for ${month}` : `Restored "${item.name}" for ${month}`);
+      if (draft && draft.id === item.id) {
+        setDraft({ ...draft, is_skipped: nextSkip });
+      }
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      notify(err.message || 'Could not update skip status');
+    }
+  }
 
   function openEdit(item) {
     const today = new Date().toISOString().slice(0, 10);
@@ -88,6 +141,7 @@ export default function RecurringView({
       transfer_account_id: item.transfer_account_id ? String(item.transfer_account_id) : '',
       match_merchant_regex: item.match_merchant_regex || '',
       is_transfer: Boolean(item.transfer_account_id || item.is_transfer_bill || item.include_transfer_in_budget || item.include_transfer_in_reports),
+      is_skipped: Boolean(item.is_skipped),
       exclude_from_budget: Boolean(item.exclude_from_budget),
       exclude_from_reports: Boolean(item.exclude_from_reports),
       include_transfer_in_budget: Boolean(item.include_transfer_in_budget),
@@ -211,8 +265,8 @@ export default function RecurringView({
         </div>
       </div>
 
-      {/* Filter Pill Rail + Add Button */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+      {/* Filter Pill Rail + View Mode Toggle + Add Button */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
         <div className="pill-rail">
           {[
             ['all', `All (${allRecurring.length})`],
@@ -231,98 +285,339 @@ export default function RecurringView({
           ))}
         </div>
 
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          style={{ borderRadius: 999, flexShrink: 0 }}
-          onClick={() => setDraft(emptyDraft())}
-        >
-          + Add
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <div
+            style={{
+              display: 'inline-flex',
+              padding: 3,
+              borderRadius: 999,
+              border: '1px solid var(--border-hairline)',
+              background: 'var(--bg-subtle)',
+              gap: 2,
+            }}
+          >
+            {[
+              ['list', 'List'],
+              ['calendar', 'Calendar'],
+            ].map(([mode, lbl]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setViewMode(mode)}
+                style={{
+                  border: 'none',
+                  borderRadius: 999,
+                  padding: '4px 10px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: viewMode === mode ? 'var(--bg-paper)' : 'transparent',
+                  color: viewMode === mode ? 'var(--ink-primary)' : 'var(--ink-muted)',
+                  boxShadow: viewMode === mode ? '0 1px 2px rgba(0,0,0,0.18)' : 'none',
+                }}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            style={{ borderRadius: 999, flexShrink: 0 }}
+            onClick={() => setDraft(emptyDraft())}
+          >
+            + Add
+          </button>
+        </div>
       </div>
 
-      {/* Recurring Items List */}
-      <section className="panel">
-        {visibleItems.length === 0 ? (
-          <div className="panel-body" style={{ textAlign: 'center', padding: 36 }}>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>No recurring items here yet</div>
-            <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: '6px auto 14px', maxWidth: 360 }}>
-              Track bills and subscriptions on any schedule — weekly, every few weeks, monthly, quarterly, yearly, or specific dates.
-            </p>
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => setDraft(emptyDraft())}>
-              + Add Recurring
-            </button>
-          </div>
-        ) : (
-          visibleItems.map((item) => {
-            const occs = item.occurrences_in_month || [];
-            const icon = getCategoryIcon(item.category_name || item.name, item.category_group_name || '', item.category_icon);
-            return (
-              <div
-                key={item.id}
-                className="tx-feed-row"
-                style={{ padding: '12px 16px' }}
-                onClick={() => openEdit(item)}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: 1 }}>
-                  <span
-                    className="squircle-sm"
-                    style={{
-                      background: item.is_paid
-                        ? 'var(--accent-income-soft)'
-                        : item.occurs_this_month
-                          ? 'var(--accent-sol-soft)'
-                          : 'var(--bg-subtle)',
-                      color: item.is_paid ? 'var(--accent-income)' : undefined,
-                      fontWeight: 800,
-                    }}
+      {/* Calendar View */}
+      {viewMode === 'calendar' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <section className="panel">
+            <div className="cal-weekdays">
+              {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
+                <div key={d}>{d}</div>
+              ))}
+            </div>
+            <div className="cal-grid">
+              {calendarData.cells.map((cell, idx) => {
+                if (!cell) return <div key={`empty-${idx}`} className="cal-cell is-empty" />;
+                const isToday = cell.iso === todayIso;
+                const isSelected = cell.iso === activeDayIso;
+                const activeDayTotal = cell.items
+                  .filter((it) => !it.is_skipped)
+                  .reduce((sum, it) => sum + Number(it.expected_amount || 0), 0);
+                return (
+                  <button
+                    key={cell.iso}
+                    type="button"
+                    className={`cal-cell ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''}`}
+                    onClick={() => setSelectedDay(cell.iso)}
                   >
-                    {item.is_paid ? '✓' : icon}
-                  </span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontWeight: 700, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {item.name}
-                      </span>
-                      <span className="badge badge-neutral" style={{ fontSize: 10.5, padding: '1.5px 7px' }}>
-                        {item.occurrence_label || 'Monthly'}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 1 }}>
-                      {occs.length > 0 ? (
-                        <>
-                          Due {occs.map(formatDateMonthDay).join(', ')}
-                          {item.is_paid ? ' · Paid' : ''}
-                        </>
-                      ) : item.next_due_date ? (
-                        <>Next: {formatDateShort(item.next_due_date)}</>
-                      ) : (
-                        <>No upcoming dates</>
+                    <div className="cal-day-num">
+                      <span>{cell.day}</span>
+                      {cell.items.length > 0 && (
+                        <span style={{ fontSize: 9.5, fontWeight: 700, color: 'var(--ink-muted)' }}>
+                          {cell.items.length}
+                        </span>
                       )}
-                      {item.category_name ? ` · ${item.category_name}` : ''}
+                    </div>
+                    {cell.items.length > 0 && (
+                      <div className="cal-dots">
+                        {cell.items.slice(0, 5).map((it) => (
+                          <span
+                            key={`${cell.iso}-${it.id}`}
+                            className="cal-dot"
+                            style={{
+                              background: it.is_skipped
+                                ? 'var(--ink-muted)'
+                                : it.is_paid
+                                  ? 'var(--accent-income)'
+                                  : it.is_transfer_bill
+                                    ? 'var(--accent-flex)'
+                                    : 'var(--accent-sol)',
+                              opacity: it.is_skipped ? 0.45 : 1,
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    {activeDayTotal > 0 && (
+                      <div className="cal-amt num">
+                        {formatMoney(activeDayTotal, { decimals: 0 })}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Selected Day Breakdown */}
+          <section className="panel">
+            <div className="panel-header" style={{ padding: '12px 16px' }}>
+              <div>
+                <h3 className="panel-title" style={{ fontSize: 14 }}>
+                  {formatDateShort(activeDayIso)}
+                </h3>
+                <p className="panel-subtitle">
+                  {selectedDayItems.length === 0
+                    ? 'No recurring bills scheduled'
+                    : `${selectedDayItems.length} scheduled item${selectedDayItems.length === 1 ? '' : 's'}`}
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: 10, fontSize: 11, color: 'var(--ink-muted)', alignItems: 'center' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="cal-dot" style={{ background: 'var(--accent-income)' }} /> Paid
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="cal-dot" style={{ background: 'var(--accent-sol)' }} /> Due
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="cal-dot" style={{ background: 'var(--ink-muted)', opacity: 0.45 }} /> Skipped
+                </span>
+              </div>
+            </div>
+            {selectedDayItems.length > 0 && (
+              <div>
+                {selectedDayItems.map((item) => {
+                  const icon = getCategoryIcon(item.category_name || item.name, item.category_group_name || '', item.category_icon);
+                  return (
+                    <div
+                      key={`day-${item.id}`}
+                      className="tx-feed-row"
+                      style={{ padding: '11px 16px', opacity: item.is_skipped ? 0.6 : 1 }}
+                      onClick={() => openEdit(item)}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                        <span
+                          className="squircle-sm"
+                          style={{
+                            background: item.is_skipped
+                              ? 'var(--bg-subtle)'
+                              : item.is_paid
+                                ? 'var(--accent-income-soft)'
+                                : 'var(--accent-sol-soft)',
+                            color: item.is_paid && !item.is_skipped ? 'var(--accent-income)' : undefined,
+                            fontWeight: 800,
+                          }}
+                        >
+                          {item.is_skipped ? '⏭' : item.is_paid ? '✓' : icon}
+                        </span>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 700, fontSize: 14, textDecoration: item.is_skipped ? 'line-through' : 'none' }}>
+                              {item.name}
+                            </span>
+                            {item.is_skipped && (
+                              <span className="badge badge-neutral" style={{ fontSize: 10.5 }}>Skipped</span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                            {item.transfer_account_name
+                              ? `⇄ Transfer - ${item.transfer_account_name}`
+                              : item.category_name || 'Uncategorized'}
+                            {item.account_name ? ` · ${item.account_name}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                        {(!item.is_paid || item.is_skipped) && (
+                          <button
+                            type="button"
+                            className="btn btn-subtle btn-sm"
+                            style={{ padding: '4px 9px', fontSize: 11.5 }}
+                            onClick={(e) => handleToggleSkip(item, e)}
+                          >
+                            {item.is_skipped ? 'Unskip' : 'Skip'}
+                          </button>
+                        )}
+                        <div style={{ textAlign: 'right' }}>
+                          <div
+                            className={`num ${item.is_paid && !item.is_skipped ? 'amt-positive' : ''}`}
+                            style={{ fontWeight: 750, fontSize: 14, textDecoration: item.is_skipped ? 'line-through' : 'none' }}
+                          >
+                            {formatMoney(item.expected_amount)}
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                            {item.is_skipped ? 'Skipped' : item.is_paid ? 'Paid' : 'Due'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      ) : (
+        /* Recurring Items List */
+        <section className="panel">
+          {visibleItems.length === 0 ? (
+            <div className="panel-body" style={{ textAlign: 'center', padding: 36 }}>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>No recurring items here yet</div>
+              <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: '6px auto 14px', maxWidth: 360 }}>
+                Track bills and subscriptions on any schedule — weekly, every few weeks, monthly, quarterly, yearly, or specific dates.
+              </p>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setDraft(emptyDraft())}>
+                + Add Recurring
+              </button>
+            </div>
+          ) : (
+            visibleItems.map((item) => {
+              const occs = item.occurrences_in_month || [];
+              const icon = getCategoryIcon(item.category_name || item.name, item.category_group_name || '', item.category_icon);
+              return (
+                <div
+                  key={item.id}
+                  className="tx-feed-row"
+                  style={{ padding: '12px 16px', opacity: item.is_skipped ? 0.62 : 1 }}
+                  onClick={() => openEdit(item)}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: 1 }}>
+                    <span
+                      className="squircle-sm"
+                      style={{
+                        background: item.is_skipped
+                          ? 'var(--bg-subtle)'
+                          : item.is_paid
+                            ? 'var(--accent-income-soft)'
+                            : item.occurs_this_month
+                              ? 'var(--accent-sol-soft)'
+                              : 'var(--bg-subtle)',
+                        color: item.is_paid && !item.is_skipped ? 'var(--accent-income)' : undefined,
+                        fontWeight: 800,
+                      }}
+                    >
+                      {item.is_skipped ? '⏭' : item.is_paid ? '✓' : icon}
+                    </span>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            fontWeight: 700,
+                            fontSize: 14,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            textDecoration: item.is_skipped ? 'line-through' : 'none',
+                          }}
+                        >
+                          {item.name}
+                        </span>
+                        <span className="badge badge-neutral" style={{ fontSize: 10.5, padding: '1.5px 7px' }}>
+                          {item.occurrence_label || 'Monthly'}
+                        </span>
+                        {item.is_skipped && (
+                          <span className="badge badge-neutral" style={{ fontSize: 10.5, padding: '1.5px 7px' }}>
+                            Skipped ({month.slice(5)})
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 1 }}>
+                        {occs.length > 0 ? (
+                          <>
+                            Due {occs.map(formatDateMonthDay).join(', ')}
+                            {item.is_skipped ? ' · Skipped' : item.is_paid ? ' · Paid' : ''}
+                          </>
+                        ) : item.next_due_date ? (
+                          <>Next: {formatDateShort(item.next_due_date)}</>
+                        ) : (
+                          <>No upcoming dates</>
+                        )}
+                        {item.transfer_account_name
+                          ? ` · ⇄ Transfer - ${item.transfer_account_name}`
+                          : item.category_name
+                            ? ` · ${item.category_name}`
+                            : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                    {item.occurs_this_month && (!item.is_paid || item.is_skipped) && (
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm"
+                        style={{ padding: '4px 9px', fontSize: 11.5 }}
+                        onClick={(e) => handleToggleSkip(item, e)}
+                      >
+                        {item.is_skipped ? 'Unskip' : 'Skip'}
+                      </button>
+                    )}
+                    <div style={{ textAlign: 'right' }}>
+                      <div
+                        className={`num ${item.is_paid && !item.is_skipped ? 'amt-positive' : ''}`}
+                        style={{
+                          fontWeight: 750,
+                          fontSize: 14.5,
+                          textDecoration: item.is_skipped ? 'line-through' : 'none',
+                        }}
+                      >
+                        {formatMoney(occs.length > 1 ? item.planned_amount : item.expected_amount)}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                        {item.is_skipped
+                          ? 'Skipped'
+                          : occs.length > 1
+                            ? `${occs.length}× ${formatMoney(item.expected_amount, { decimals: 0 })}`
+                            : item.occurs_this_month
+                              ? item.is_paid
+                                ? 'Paid'
+                                : 'Due'
+                              : `${formatMoney(item.monthly_equivalent, { decimals: 0 })}/mo avg`}
+                      </div>
                     </div>
                   </div>
                 </div>
-
-                <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                  <div className={`num ${item.is_paid ? 'amt-positive' : ''}`} style={{ fontWeight: 750, fontSize: 14.5 }}>
-                    {formatMoney(occs.length > 1 ? item.planned_amount : item.expected_amount)}
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                    {occs.length > 1
-                      ? `${occs.length}× ${formatMoney(item.expected_amount, { decimals: 0 })}`
-                      : item.occurs_this_month
-                        ? item.is_paid
-                          ? 'Paid'
-                          : 'Due'
-                        : `${formatMoney(item.monthly_equivalent, { decimals: 0 })}/mo avg`}
-                  </div>
-                </div>
-              </div>
-            );
-          })
-        )}
-      </section>
+              );
+            })
+          )}
+        </section>
+      )}
 
       {onNavigate && (
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -601,12 +896,21 @@ export default function RecurringView({
               )}
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>
-              <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 6 }}>
+              <div style={{ display: 'flex', gap: 8 }}>
                 {draft.id && (
-                  <button type="button" className="btn btn-danger btn-sm" onClick={handleDelete}>
-                    Delete
-                  </button>
+                  <>
+                    <button type="button" className="btn btn-danger btn-sm" onClick={handleDelete}>
+                      Delete
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      onClick={() => handleToggleSkip(draft)}
+                    >
+                      {draft.is_skipped ? `Unskip ${month}` : `Skip ${month}`}
+                    </button>
+                  </>
                 )}
               </div>
               <div style={{ display: 'flex', gap: 8 }}>

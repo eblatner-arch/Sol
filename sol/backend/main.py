@@ -189,7 +189,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.26.1",
+    version="1.27.0",
     lifespan=lifespan,
 )
 
@@ -2852,6 +2852,33 @@ def api_delete_bill(bill_id: int):
         conn.execute("UPDATE transactions SET is_bill = 0, bill_id = NULL WHERE bill_id = ?", (bill_id,))
         conn.execute("DELETE FROM bills WHERE id = ?", (bill_id,))
     return {"deleted": True}
+
+
+class BillSkipPayload(BaseModel):
+    month: str
+    skip: bool = True
+
+
+@app.post("/api/bills/{bill_id}/skip")
+def api_skip_bill_month(bill_id: int, payload: BillSkipPayload):
+    month_str = (payload.month or "").strip()[:7]
+    if len(month_str) != 7 or month_str[4] != "-":
+        raise HTTPException(status_code=400, detail="month must be in YYYY-MM format")
+    with get_db() as conn:
+        exists = conn.execute("SELECT id FROM bills WHERE id = ?", (bill_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Recurring bill not found")
+        if payload.skip:
+            conn.execute(
+                "INSERT OR IGNORE INTO bill_skips (bill_id, month) VALUES (?, ?)",
+                (bill_id, month_str),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM bill_skips WHERE bill_id = ? AND month = ?",
+                (bill_id, month_str),
+            )
+    return {"bill_id": bill_id, "month": month_str, "skipped": bool(payload.skip)}
 
 
 @app.get("/api/budget")

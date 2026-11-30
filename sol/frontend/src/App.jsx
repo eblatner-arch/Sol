@@ -733,6 +733,7 @@ export default function App() {
               <TransactionsView
                 key={`tx-${navCounter}`}
                 month={month}
+                budget={budget}
                 accounts={accounts}
                 categoriesTree={categoriesTree}
                 bills={billsList}
