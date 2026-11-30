@@ -32,6 +32,7 @@ function emptyDraft() {
     category_id: '',
     account_id: '',
     match_merchant_regex: '',
+    is_transfer: false,
     exclude_from_budget: false,
     exclude_from_reports: false,
     include_transfer_in_budget: false,
@@ -87,6 +88,7 @@ export default function RecurringView({
       category_id: item.category_id ? String(item.category_id) : '',
       account_id: item.account_id ? String(item.account_id) : '',
       match_merchant_regex: item.match_merchant_regex || '',
+      is_transfer: Boolean(item.is_transfer_bill || item.include_transfer_in_budget || item.include_transfer_in_reports),
       exclude_from_budget: Boolean(item.exclude_from_budget),
       exclude_from_reports: Boolean(item.exclude_from_reports),
       include_transfer_in_budget: Boolean(item.include_transfer_in_budget),
@@ -348,7 +350,6 @@ export default function RecurringView({
                   value={draft.name}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   required
-                  autoFocus
                 />
               </div>
               <div className="field">
@@ -526,45 +527,60 @@ export default function RecurringView({
               </div>
             </div>
 
-            {/* Budget & Reports Visibility (including recurring transfer opt-in) */}
+            {/* Budget & Reports Visibility (unified with Transaction Inspector: always Hide; transfers default to checked) */}
             <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 12px' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                   <input
                     type="checkbox"
-                    checked={Boolean(draft.include_transfer_in_budget)}
-                    onChange={(e) => setDraft({ ...draft, include_transfer_in_budget: e.target.checked })}
-                  />
-                  Show Transfer in Budget
-                </label>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.include_transfer_in_reports)}
-                    onChange={(e) => setDraft({ ...draft, include_transfer_in_reports: e.target.checked })}
-                  />
-                  Show Transfer in Reports
-                </label>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.exclude_from_budget)}
-                    onChange={(e) => setDraft({ ...draft, exclude_from_budget: e.target.checked })}
+                    checked={draft.is_transfer ? !draft.include_transfer_in_budget : Boolean(draft.exclude_from_budget)}
+                    onChange={(e) => {
+                      const hidden = e.target.checked;
+                      if (draft.is_transfer) {
+                        setDraft({ ...draft, include_transfer_in_budget: !hidden, exclude_from_budget: false });
+                      } else {
+                        setDraft({ ...draft, exclude_from_budget: hidden });
+                      }
+                    }}
                   />
                   Hide from Budget
                 </label>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                   <input
                     type="checkbox"
-                    checked={Boolean(draft.exclude_from_reports)}
-                    onChange={(e) => setDraft({ ...draft, exclude_from_reports: e.target.checked })}
+                    checked={draft.is_transfer ? !draft.include_transfer_in_reports : Boolean(draft.exclude_from_reports)}
+                    onChange={(e) => {
+                      const hidden = e.target.checked;
+                      if (draft.is_transfer) {
+                        setDraft({ ...draft, include_transfer_in_reports: !hidden, exclude_from_reports: false });
+                      } else {
+                        setDraft({ ...draft, exclude_from_reports: hidden });
+                      }
+                    }}
                   />
                   Hide from Reports
                 </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.is_transfer)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setDraft({
+                        ...draft,
+                        is_transfer: checked,
+                        ...(checked ? { include_transfer_in_budget: false, include_transfer_in_reports: false, exclude_from_budget: false, exclude_from_reports: false } : {}),
+                      });
+                    }}
+                  />
+                  ⇄ Mark as Transfer
+                </label>
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                Recurring transfers are marked Paid automatically, and hidden from Budget &amp; Reports unless checked above.
-              </div>
+              {draft.is_transfer && (
+                <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  Transfers default to hidden — uncheck above to include in Budget or Reports.
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6 }}>

@@ -479,48 +479,39 @@ export default function TransactionInspector({
               </div>
             </div>
 
-            {/* Granular Hide & Transfer Controls (Monarch / Simplifi style) */}
+            {/* Granular Hide & Transfer Controls (always Hide; transfers default to checked) */}
             <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 12px' }}>
-                {isTransferTx ? (
-                  <>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={draft.include_transfer_in_budget}
-                        onChange={(e) => setDraft({ ...draft, include_transfer_in_budget: e.target.checked })}
-                      />
-                      Show in Budget
-                    </label>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={draft.include_transfer_in_reports}
-                        onChange={(e) => setDraft({ ...draft, include_transfer_in_reports: e.target.checked })}
-                      />
-                      Show in Reports
-                    </label>
-                  </>
-                ) : (
-                  <>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={draft.exclude_from_budget}
-                        onChange={(e) => setDraft({ ...draft, exclude_from_budget: e.target.checked })}
-                      />
-                      Hide from Budget
-                    </label>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={draft.exclude_from_reports}
-                        onChange={(e) => setDraft({ ...draft, exclude_from_reports: e.target.checked })}
-                      />
-                      Hide from Reports
-                    </label>
-                  </>
-                )}
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={isTransferTx ? !draft.include_transfer_in_budget : draft.exclude_from_budget}
+                    onChange={(e) => {
+                      const hidden = e.target.checked;
+                      if (isTransferTx) {
+                        setDraft({ ...draft, include_transfer_in_budget: !hidden, exclude_from_budget: false });
+                      } else {
+                        setDraft({ ...draft, exclude_from_budget: hidden });
+                      }
+                    }}
+                  />
+                  Hide from Budget
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={isTransferTx ? !draft.include_transfer_in_reports : draft.exclude_from_reports}
+                    onChange={(e) => {
+                      const hidden = e.target.checked;
+                      if (isTransferTx) {
+                        setDraft({ ...draft, include_transfer_in_reports: !hidden, exclude_from_reports: false });
+                      } else {
+                        setDraft({ ...draft, exclude_from_reports: hidden });
+                      }
+                    }}
+                  />
+                  Hide from Reports
+                </label>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                   <input
                     type="checkbox"
@@ -539,7 +530,12 @@ export default function TransactionInspector({
                           if (defaultXfer) nextCatId = String(defaultXfer.id);
                         }
                       }
-                      setDraft({ ...draft, is_transfer: checked, category_id: nextCatId });
+                      setDraft({
+                        ...draft,
+                        is_transfer: checked,
+                        category_id: nextCatId,
+                        ...(checked ? { include_transfer_in_budget: false, include_transfer_in_reports: false } : {}),
+                      });
                     }}
                   />
                   ⇄ Mark as Transfer
@@ -555,7 +551,7 @@ export default function TransactionInspector({
               </div>
               {isTransferTx && (
                 <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                  Transfers are hidden from Budget &amp; Reports by default. Check above to count this transfer.
+                  Transfers default to hidden — uncheck above to include in Budget or Reports.
                 </div>
               )}
             </div>

@@ -26,13 +26,18 @@ export default function SheetModal({
   const [dragY, setDragY] = useState(0);
   const [dragX, setDragX] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.style.overflow = 'hidden';
 
-    // Move focus inside dialog if focus isn't already on an autofocused child
+    // Move focus inside dialog on initial mount only
     const cardEl = cardRef.current;
     if (cardEl && !cardEl.contains(document.activeElement)) {
       const autoEl = cardEl.querySelector('[autofocus]');
@@ -45,7 +50,7 @@ export default function SheetModal({
 
     function onKey(e) {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current?.();
         return;
       }
       if (e.key === 'Tab' && cardRef.current) {
@@ -78,7 +83,7 @@ export default function SheetModal({
         prevFocused.focus();
       }
     };
-  }, [onClose]);
+  }, []);
 
   function handleTouchStart(e) {
     if (e.touches.length !== 1) return;

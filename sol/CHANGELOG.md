@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.24.1
+- **Homogenized Hide Checkboxes, Fixed Edit Recurring Cursor Jump, & Prevented iOS Input Zoom:**
+  - **Unified Checkboxes (Transactions & Recurring):** Both **Transaction Inspector** and **Edit Recurring** now use the exact same **Hide from Budget**, **Hide from Reports**, and **⇄ Mark as Transfer** checkboxes — transfers show **Hide from Budget** and **Hide from Reports** checked by default, and unchecking either opts that transfer in. Removed redundant Show/Hide duplicate checkboxes on Recurring.
+  - **Fixed Cursor Jumping to Name Field in Edit Recurring:** Fixed `SheetModal`’s focus-trap effect re-running on every keystroke when `onClose` was recreated inline (and removed mobile `autoFocus` on `Name`), so editing any field in any modal keeps the cursor right where you’re typing.
+  - **Prevented iOS PWA Auto-Zoom on Text Boxes:** Set `font-size: 16px` on form inputs, selects, and textareas on touch/mobile viewports so tapping a text field never zooms the PWA in.
+
 ## 1.24.0
 - **Live Push Streaming (SSE) & Instant iOS PWA Wake-Up Sync (No More Force-Closing):**
   - Added a real-time Server-Sent Events stream at `/api/events` that immediately pushes `data_changed` events to every open Sol PWA whenever Gemini MCP, another device, or a sync modifies transactions, budgets, categories, recurring bills, rules, or accounts.

@@ -933,6 +933,25 @@ input[type='month'].input {
   box-shadow: 0 0 0 3px var(--accent-sol-soft);
 }
 
+/* Prevent iOS Safari / PWA auto-zoom when focusing any form field */
+@media (max-width: 768px), (pointer: coarse) {
+  .input,
+  .select,
+  .inline-input,
+  input[type='text'],
+  input[type='number'],
+  input[type='search'],
+  input[type='password'],
+  input[type='email'],
+  input[type='url'],
+  input[type='date'],
+  input[type='month'],
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
 .inline-input {
   padding: 5px 8px;
   border: 1px solid transparent;
