@@ -149,7 +149,7 @@ export default function DashboardView({
                     ✓ Review All
                   </button>
                   <button type="button" className="btn btn-sm" onClick={() => onNavigate('transactions', { review_status: 'needs_review' })}>
-                    Open Queue →
+                    Open Queue
                   </button>
                 </div>
               </div>
@@ -181,7 +181,7 @@ export default function DashboardView({
                 </p>
               </div>
               <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('budget')}>
-                Spending Plan →
+                Spending Plan
               </button>
             </div>
             <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -282,8 +282,8 @@ export default function DashboardView({
             <section className="panel">
               <div className="panel-header">
                 <h2 className="panel-title">Accounts</h2>
-                <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('settings')}>
-                  Manage / Plaid
+                <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('settings', { subTab: 'plaid' })}>
+                  Manage
                 </button>
               </div>
               <div>
@@ -298,11 +298,19 @@ export default function DashboardView({
                       {list.map((acct) => (
                         <div
                           key={acct.id}
+                          role="button"
+                          tabIndex={0}
                           className="tx-feed-row"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onNavigate('transactions', { account_id: acct.id });
+                            }
+                          }}
                           onClick={() => onNavigate('transactions', { account_id: acct.id })}
                         >
-                          <div>
-                            <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 700, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                               {acct.name}
                               {acct.mask && <span className="mono" style={{ color: 'var(--ink-muted)', fontSize: 12 }}> ··{acct.mask}</span>}
                             </div>
@@ -310,7 +318,7 @@ export default function DashboardView({
                               {acct.institution_name || 'Manual'} · {acct.sync_cadence}
                             </div>
                           </div>
-                          <span className={`num ${Number(acct.current_balance || 0) >= 0 ? 'amt-positive' : ''}`} style={{ fontWeight: 700 }}>
+                          <span className={`num ${Number(acct.current_balance || 0) >= 0 ? 'amt-positive' : ''}`} style={{ fontWeight: 700, flexShrink: 0 }}>
                             {acct.current_balance !== null && acct.current_balance !== undefined
                               ? formatMoney(acct.current_balance, { decimals: 0 })
                               : '—'}
@@ -328,7 +336,7 @@ export default function DashboardView({
             <div className="panel-header">
               <h2 className="panel-title">Recent Activity</h2>
               <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('transactions')}>
-                See All →
+                See All
               </button>
             </div>
             {recentTxs.length === 0 ? (

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.17.0
+- **Mobile Account Cards & Dark-Mode Polish:**
+  - **Zero Crushed Account Names on Mobile:** Rebuilt Account Cards in **Settings → Accounts & Sync** so Row 1 shows only the compact reorder controls, the full account name, and the right-aligned balance (no buttons competing on the title line), Row 2 displays a clean single-line metadata strip (`Plaid` / `Zillow` / `Manual` badge + bank/mask + account type + sync cadence), and Row 3 holds clean `Edit` / `Close` / `Hide` (or `Reopen`) actions.
+  - **Calm Collapsible Account Editor:** Tapping **Edit** on any account card expands a clean inset editor with full-width Account Name input, aligned 2-column controls, `N blocked · Reset`, and an explicit Hide/Delete button in the footer — letting 5+ accounts fit comfortably on an iPhone screen without accidental taps while scrolling.
+  - **Responsive Connected Banks Cards:** Replaced the 5-column horizontal-scroll Plaid institutions table with clean stacked bank cards that fit mobile screens cleanly.
+  - **Native iOS Dark Mode Form Controls & Crisp Monochrome Icons:** Added `color-scheme: light` / `color-scheme: dark` so iOS Safari date pickers (`Ignore Plaid Before`), select dropdowns, and scrollbars render properly in dark mode, aligned input/select heights (`38px`), and replaced the chunky yellow sun/moon emoji in the header with crisp monochrome SVG icons matching the menu, back arrow, and notification bell.
+
 ## 1.16.0
 - **UI Polish, Motion Performance, Accessibility & React Hardening (8-Skill Pass):**
   - **Design System & Typography (`DESIGN.md` + `improve-ui` + `baseline-ui` + `frontend-design`):**

@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   /* Warm, Calm Consumer Fintech Palette (Monarch / Copilot Caliber) */
   --bg-canvas: hsl(36, 18%, 96.5%);
   --bg-paper: #ffffff;
@@ -54,6 +55,7 @@
 
 /* Deep Layered Charcoal Dark Theme (Zero purple!) */
 [data-theme='dark'] {
+  color-scheme: dark;
   --bg-canvas: #0b0e14;
   --bg-paper: #131720;
   --bg-subtle: #1b212d;
@@ -887,7 +889,10 @@ textarea {
 /* Inputs */
 .input,
 .select {
-  padding: 9px 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 12px;
   border: 1px solid var(--border-hairline);
   border-radius: 11px;
   background: var(--bg-canvas);
@@ -935,6 +940,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .field label {
@@ -1021,36 +1027,169 @@ textarea {
   background: var(--bg-subtle);
 }
 
-/* Account Settings Cards (Clean, Never Clipped on Phone) */
+/* Connected Bank / Institution Rows (Clean on Mobile & Desktop) */
+.institution-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.institution-row {
+  padding: 13px 15px;
+  border-radius: 14px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Account Settings Cards (Spacious, Never Crushed on Mobile) */
 .account-card-list {
   display: flex;
   flex-direction: column;
 }
 
 .account-card-row {
-  padding: 16px 20px;
+  padding: 14px 18px;
   border-bottom: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .account-card-row:last-child {
   border-bottom: none;
 }
 
-.account-card-top {
+.account-card-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.account-reorder-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.account-reorder-btn {
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.account-reorder-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.account-reorder-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.account-card-identity {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.account-card-title-row {
+  display: flex;
+  align-items: baseline;
   justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.account-card-name {
+  font-weight: 700;
+  font-size: 15px;
+  color: var(--ink-primary);
+  line-height: 1.25;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-card-balance {
+  font-weight: 800;
+  font-size: 15px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.account-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+.account-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-left: 35px;
+}
+
+.account-card-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.account-card-editor {
+  margin-left: 35px;
+  padding: 13px 14px;
+  border-radius: 13px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
   gap: 12px;
 }
 
 .account-card-controls {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px;
-  padding-top: 2px;
+}
+
+.account-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
 }
 
 /* Budget Cards */
@@ -1413,6 +1552,18 @@ textarea {
   }
   .panel-body {
     padding: 15px;
+  }
+  .account-card-row {
+    padding: 13px 14px;
+  }
+  .account-card-actions {
+    padding-left: 0;
+  }
+  .account-card-editor {
+    margin-left: 0;
+  }
+  .account-card-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .kpi-strip {
     grid-template-columns: 1fr 1fr;
