@@ -586,6 +586,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     planned_recurring_income = round(planned_recurring_income, 2)
     actual_recurring_income = round(actual_recurring_income, 2)
     remaining_recurring_income = round(remaining_recurring_income, 2)
+    effective_recurring_income = round(actual_recurring_income + remaining_recurring_income, 2)
     actual_income = round(actual_income + actual_recurring_income, 2)
     if planned_income > 0:
         income_basis = round(max(planned_income, actual_income), 2)
@@ -743,7 +744,8 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     flex_pool_planned = flex_categories_planned
     total_category_planned = round(fixed_categories_planned + flex_categories_planned, 2)
     total_category_spent = round(fixed_categories_spent + flex_categories_spent, 2)
-    total_all_spent = round(actual_bills_paid + total_category_spent + other_unplanned_spent, 2)
+    total_non_recurring_spent = round(total_category_spent + other_unplanned_spent, 2)
+    total_all_spent = round(actual_bills_paid + total_non_recurring_spent, 2)
     left_to_budget = round(available_after_bills - total_category_planned, 2)
     net_cash_flow_actual = round(actual_income - total_all_spent, 2)
 
@@ -755,6 +757,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "planned_recurring_income": planned_recurring_income,
             "actual_recurring_income": actual_recurring_income,
             "remaining_recurring_income": remaining_recurring_income,
+            "effective_recurring_income": effective_recurring_income,
             "income_basis": round(income_basis, 2),
             "planned_bills_total": planned_bills_total,
             "actual_bills_paid": actual_bills_paid,
@@ -771,6 +774,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "uncategorized_count": uncategorized_count,
             "total_category_planned": total_category_planned,
             "total_category_spent": total_category_spent,
+            "total_non_recurring_spent": total_non_recurring_spent,
             "total_all_spent": total_all_spent,
             "left_to_budget": left_to_budget,
             "net_cash_flow_actual": net_cash_flow_actual,
@@ -782,6 +786,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "planned_total": planned_recurring_income,
             "actual_received": actual_recurring_income,
             "remaining_expected": remaining_recurring_income,
+            "effective_total": effective_recurring_income,
         },
         "bills_section": {
             "items": _split_tiles(bills_checklist),
@@ -1363,4 +1368,3 @@ def get_balance_history(
         "snapshots": snapshots[:400],
         "summary": summary,
     }
-
