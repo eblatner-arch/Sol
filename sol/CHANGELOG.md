@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.18.0
+- **Clean Account Organization (Home vs. Settings) & Mobile Header Fix:**
+  - **Settings Grouped Alphabetically by Institution:** **Settings → Accounts & Sync** now groups connected accounts (Plaid & Zillow) alphabetically by institution (`Ally Bank`, `Bank of America`, `Chase`, `Zillow`, …) with accounts sorted A–Z inside each bank, followed by **Manual Accounts** and **Closed Accounts** cleanly separated at the bottom. Removed the conflicting flat `↑/↓` reorder arrows from Settings.
+  - **Consistent Home Account Group Order:** Home’s **Accounts** panel always displays groups in canonical financial order (**Cash & Banking** → **Credit Cards** → **Investments & Retirement** → **Real Estate & Loans**), so properties never jump above credit cards.
+  - **Fixed Mobile Topbar Title Truncation (`Ove…`):** Compacted the mobile month stepper (`Nov 2026` on phones, full `November 2026` on desktop) and tightened header spacing so `Overview` never truncates on iPhone.
+
 ## 1.17.0
 - **Mobile Account Cards & Dark-Mode Polish:**
   - **Zero Crushed Account Names on Mobile:** Rebuilt Account Cards in **Settings → Accounts & Sync** so Row 1 shows only the compact reorder controls, the full account name, and the right-aligned balance (no buttons competing on the title line), Row 2 displays a clean single-line metadata strip (`Plaid` / `Zillow` / `Manual` badge + bank/mask + account type + sync cadence), and Row 3 holds clean `Edit` / `Close` / `Hide` (or `Reopen`) actions.

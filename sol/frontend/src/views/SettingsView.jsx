@@ -251,20 +251,6 @@ export default function SettingsView({
     }
   }
 
-  async function handleMoveAccount(index, delta) {
-    const target = index + delta;
-    if (target < 0 || target >= accounts.length) return;
-    const reordered = [...accounts];
-    const [moved] = reordered.splice(index, 1);
-    reordered.splice(target, 0, moved);
-    try {
-      await api.reorderAccounts(reordered.map((a) => a.id));
-      if (onDataChanged) await onDataChanged();
-    } catch (err) {
-      notify(err.message);
-    }
-  }
-
   function openAttachModal({ manualAccount = null, plaidAccount = null }) {
     const availableManual = accounts.filter(
       (a) => !a.is_closed && a.institution_provider !== 'plaid' && !a.external_account_id && !a.zillow_zpid
@@ -803,7 +789,7 @@ export default function SettingsView({
               <div>
                 <h2 className="panel-title">Accounts</h2>
                 <p className="panel-subtitle">
-                  Reorder accounts, change types, or attach a Plaid connection to a manual account so Plaid takes over while keeping your imported history and cutoff date.
+                  Connected accounts are grouped alphabetically by institution, with manual accounts below.
                 </p>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -926,14 +912,58 @@ export default function SettingsView({
                   No accounts yet. Link a bank via Plaid above, add a Zillow property, or create a manual account.
                 </div>
               ) : (
-                accounts.map((a, idx) => {
-                  const isClosed = Boolean(a.is_closed);
-                  const isZillow = Boolean(a.zillow_zpid);
-                  const isPlaid = a.institution_provider === 'plaid' && !isZillow;
-                  const isManual = !isPlaid && !isZillow;
-                  const isEditing = editingAccountId === a.id;
-                  const showCutoffField =
-                    !isZillow && (a.tracking_mode !== 'balance_only' || Boolean(a.sync_start_date));
+                (() => {
+                  const openConnected = [];
+                  const openManual = [];
+                  const closedAll = [];
+
+                  accounts.forEach((a) => {
+                    if (a.is_closed) {
+                      closedAll.push(a);
+                    } else if (a.zillow_zpid || a.institution_provider === 'plaid') {
+                      openConnected.push(a);
+                    } else {
+                      openManual.push(a);
+                    }
+                  });
+
+                  const byInst = new Map();
+                  openConnected.forEach((a) => {
+                    const instLabel = a.zillow_zpid
+                      ? 'Zillow'
+                      : (a.institution_name || 'Connected Bank').trim();
+                    if (!byInst.has(instLabel)) byInst.set(instLabel, []);
+                    byInst.get(instLabel).push(a);
+                  });
+
+                  const sections = [];
+                  Array.from(byInst.keys())
+                    .sort((x, y) => x.localeCompare(y, undefined, { sensitivity: 'base' }))
+                    .forEach((instLabel) => {
+                      const list = byInst.get(instLabel).sort((x, y) =>
+                        (x.name || '').localeCompare(y.name || '', undefined, { sensitivity: 'base' })
+                      );
+                      sections.push({ key: `inst-${instLabel}`, title: instLabel, items: list });
+                    });
+
+                  if (openManual.length > 0) {
+                    openManual.sort((x, y) => {
+                      const ix = (x.institution_name || 'zzz').trim();
+                      const iy = (y.institution_name || 'zzz').trim();
+                      const cmp = ix.localeCompare(iy, undefined, { sensitivity: 'base' });
+                      return cmp !== 0
+                        ? cmp
+                        : (x.name || '').localeCompare(y.name || '', undefined, { sensitivity: 'base' });
+                    });
+                    sections.push({ key: 'manual-accounts', title: 'Manual Accounts', items: openManual });
+                  }
+
+                  if (closedAll.length > 0) {
+                    closedAll.sort((x, y) =>
+                      (x.name || '').localeCompare(y.name || '', undefined, { sensitivity: 'base' })
+                    );
+                    sections.push({ key: 'closed-accounts', title: 'Closed Accounts', items: closedAll });
+                  }
 
                   const typeLabelMap = {
                     checking: 'Checking',
@@ -943,349 +973,349 @@ export default function SettingsView({
                     loan: 'Loan / Mortgage',
                     asset: 'Real Estate / Asset',
                   };
-                  const typeLabel = typeLabelMap[a.account_type] || a.account_type || 'Account';
-                  const cadenceLabel = isZillow
-                    ? a.sync_cadence === 'manual'
-                      ? 'Manual'
-                      : `Monthly (Day ${a.sync_day || 1})`
-                    : isPlaid
-                      ? a.sync_cadence === 'daily'
-                        ? 'Daily sync'
-                        : a.sync_cadence === 'monthly'
-                          ? `Monthly (Day ${a.sync_day || 1})`
-                          : 'Sync paused'
-                      : 'Manual';
-                  const metaParts = [
-                    isZillow
-                      ? `ZPID ${a.zillow_zpid}`
-                      : `${a.institution_name || 'No bank set'}${a.mask ? ` ··${a.mask}` : ''}`,
-                    typeLabel,
-                    !isClosed ? cadenceLabel : null,
-                  ].filter(Boolean);
 
-                  return (
-                    <div
-                      key={a.id}
-                      className="account-card-row"
-                      style={{ opacity: isClosed ? 0.65 : a.is_hidden ? 0.55 : 1 }}
-                    >
-                      <div className="account-card-header">
-                        <div className="account-reorder-stack">
-                          <button
-                            type="button"
-                            className="account-reorder-btn"
-                            disabled={idx === 0}
-                            onClick={() => handleMoveAccount(idx, -1)}
-                            aria-label={`Move ${a.name} up`}
-                            title="Move up"
-                          >
-                            ↑
-                          </button>
-                          <button
-                            type="button"
-                            className="account-reorder-btn"
-                            disabled={idx === accounts.length - 1}
-                            onClick={() => handleMoveAccount(idx, 1)}
-                            aria-label={`Move ${a.name} down`}
-                            title="Move down"
-                          >
-                            ↓
-                          </button>
-                        </div>
-
-                        <div className="account-card-identity">
-                          <div className="account-card-title-row">
-                            <span className="account-card-name" title={a.name}>
-                              {a.name}
-                            </span>
-                            <span className="num account-card-balance">
-                              {a.current_balance !== null && a.current_balance !== undefined
-                                ? formatMoney(a.current_balance)
-                                : '—'}
-                            </span>
-                          </div>
-
-                          <div className="account-card-meta">
-                            <span
-                              className={`badge ${isClosed ? 'badge-neutral' : isPlaid ? 'badge-income' : 'badge-neutral'}`}
-                              style={{ fontSize: 10.5, padding: '1px 7px', lineHeight: 1.4 }}
-                            >
-                              {isPlaid ? 'Plaid' : isZillow ? 'Zillow' : 'Manual'}
-                            </span>
-                            {isClosed && (
-                              <span
-                                className="badge badge-danger"
-                                style={{ fontSize: 10.5, padding: '1px 7px', lineHeight: 1.4 }}
-                              >
-                                Closed{a.closed_at ? ` · ${a.closed_at}` : ''}
-                              </span>
-                            )}
-                            {Boolean(a.is_hidden) && !isClosed && (
-                              <span
-                                className="badge badge-neutral"
-                                style={{ fontSize: 10.5, padding: '1px 7px', lineHeight: 1.4 }}
-                              >
-                                Hidden
-                              </span>
-                            )}
-                            <span>{metaParts.join(' · ')}</span>
-                          </div>
-                        </div>
+                  return sections.map((sec) => (
+                    <div key={sec.key}>
+                      <div className="date-group-header">
+                        <span>{sec.title}</span>
+                        <span className="num">{sec.items.length}</span>
                       </div>
+                      {sec.items.map((a) => {
+                        const isClosed = Boolean(a.is_closed);
+                        const isZillow = Boolean(a.zillow_zpid);
+                        const isPlaid = a.institution_provider === 'plaid' && !isZillow;
+                        const isManual = !isPlaid && !isZillow;
+                        const isEditing = editingAccountId === a.id;
+                        const showCutoffField =
+                          !isZillow && (a.tracking_mode !== 'balance_only' || Boolean(a.sync_start_date));
 
-                      {isClosed ? (
-                        <>
-                          <div style={{ fontSize: 12, color: 'var(--ink-muted)', paddingLeft: 35 }}>
-                            Closed{a.closed_at ? ` on ${a.closed_at}` : ''}. Balance zeroed, syncs paused, and omitted from your Emergency Guide; past transactions stay in Reports &amp; Spending Plan.
-                          </div>
-                          <div className="account-card-actions">
-                            <div className="account-card-actions-group">
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-sm"
-                                title="Reopen this account, restore prior balance & sync schedule, and include it in your Emergency Guide again"
-                                onClick={() => handleReopenAccount(a)}
-                              >
-                                Reopen
-                              </button>
-                            </div>
-                            <div className="account-card-actions-group">
-                              <button
-                                type="button"
-                                className="btn btn-subtle btn-sm"
-                                onClick={() => handleDeleteAccount(a)}
-                              >
-                                {isPlaid ? 'Hide' : 'Delete'}
-                              </button>
-                            </div>
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <div className="account-card-actions">
-                            <div className="account-card-actions-group">
-                              <button
-                                type="button"
-                                className={`btn btn-sm ${isEditing ? 'btn-primary' : 'btn-subtle'}`}
-                                aria-expanded={isEditing}
-                                onClick={() => setEditingAccountId(isEditing ? null : a.id)}
-                              >
-                                {isEditing ? 'Done' : 'Edit'}
-                              </button>
-                              {isManual && plaidAccounts.length > 0 && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  title="Attach a connected Plaid account to take over this manual account while preserving your imports and cutoff date"
-                                  onClick={() => openAttachModal({ manualAccount: a })}
-                                >
-                                  Attach Plaid…
-                                </button>
-                              )}
-                              {isPlaid && manualAccounts.length > 0 && (
-                                <button
-                                  type="button"
-                                  className="btn btn-subtle btn-sm"
-                                  title="Move this Plaid connection onto an existing manual account"
-                                  onClick={() => openAttachModal({ plaidAccount: a })}
-                                >
-                                  Take Over Manual…
-                                </button>
-                              )}
-                            </div>
+                        const typeLabel = typeLabelMap[a.account_type] || a.account_type || 'Account';
+                        const cadenceLabel = isZillow
+                          ? a.sync_cadence === 'manual'
+                            ? 'Manual'
+                            : `Monthly (Day ${a.sync_day || 1})`
+                          : isPlaid
+                            ? a.sync_cadence === 'daily'
+                              ? 'Daily sync'
+                              : a.sync_cadence === 'monthly'
+                                ? `Monthly (Day ${a.sync_day || 1})`
+                                : 'Sync paused'
+                            : 'Manual';
+                        const metaParts = [
+                          isZillow
+                            ? `ZPID ${a.zillow_zpid}`
+                            : isManual
+                              ? `${a.institution_name || 'No bank set'}${a.mask ? ` ··${a.mask}` : ''}`
+                              : a.mask
+                                ? `··${a.mask}`
+                                : null,
+                          typeLabel,
+                          !isClosed ? cadenceLabel : null,
+                        ].filter(Boolean);
 
-                            <div className="account-card-actions-group">
-                              <button
-                                type="button"
-                                className="btn btn-subtle btn-sm"
-                                title="Zero balance, pause all syncs, remove from Emergency Guide, and keep past transactions in Reports & Spending Plan"
-                                onClick={() => handleCloseAccount(a)}
-                              >
-                                Close
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-subtle btn-sm"
-                                title="Hide from Home, Spending Plan, and Reports"
-                                onClick={() => patchAccount(a.id, { is_hidden: a.is_hidden ? 0 : 1 })}
-                              >
-                                {a.is_hidden ? 'Unhide' : 'Hide'}
-                              </button>
-                            </div>
-                          </div>
+                        return (
+                          <div
+                            key={a.id}
+                            className="account-card-row"
+                            style={{ opacity: isClosed ? 0.65 : a.is_hidden ? 0.55 : 1 }}
+                          >
+                            <div className="account-card-header">
+                              <div className="account-card-identity">
+                                <div className="account-card-title-row">
+                                  <span className="account-card-name" title={a.name}>
+                                    {a.name}
+                                  </span>
+                                  <span className="num account-card-balance">
+                                    {a.current_balance !== null && a.current_balance !== undefined
+                                      ? formatMoney(a.current_balance)
+                                      : '—'}
+                                  </span>
+                                </div>
 
-                          {isEditing && (
-                            <div className="account-card-editor">
-                              <div className="field">
-                                <label>Account Name</label>
-                                <input
-                                  key={`an-${a.id}-${a.name}`}
-                                  className="input"
-                                  defaultValue={a.name}
-                                  onBlur={(e) => {
-                                    if (e.target.value.trim() && e.target.value !== a.name) {
-                                      patchAccount(a.id, { name: e.target.value.trim() });
-                                    }
-                                  }}
-                                />
-                              </div>
-
-                              <div className="account-card-controls">
-                                <div className="field">
-                                  <label>Account Type</label>
-                                  <select
-                                    className="select"
-                                    value={a.account_type || 'checking'}
-                                    onChange={(e) => patchAccount(a.id, { account_type: e.target.value })}
+                                <div className="account-card-meta">
+                                  <span
+                                    className={`badge ${isClosed ? 'badge-neutral' : isPlaid ? 'badge-income' : 'badge-neutral'}`}
+                                    style={{ fontSize: 10.5, padding: '1px 7px', lineHeight: 1.4 }}
                                   >
-                                    <option value="checking">Checking</option>
-                                    <option value="savings">Savings</option>
-                                    <option value="credit">Credit Card</option>
-                                    <option value="investment">Investment / Retirement</option>
-                                    <option value="loan">Loan / Mortgage</option>
-                                    <option value="asset">Real Estate / Asset</option>
-                                  </select>
+                                    {isPlaid ? 'Plaid' : isZillow ? 'Zillow' : 'Manual'}
+                                  </span>
+                                  {isClosed && (
+                                    <span
+                                      className="badge badge-danger"
+                                      style={{ fontSize: 10.5, padding: '1px 7px', lineHeight: 1.4 }}
+                                    >
+                                      Closed{a.closed_at ? ` · ${a.closed_at}` : ''}
+                                    </span>
+                                  )}
+                                  {Boolean(a.is_hidden) && !isClosed && (
+                                    <span
+                                      className="badge badge-neutral"
+                                      style={{ fontSize: 10.5, padding: '1px 7px', lineHeight: 1.4 }}
+                                    >
+                                      Hidden
+                                    </span>
+                                  )}
+                                  <span>{metaParts.join(' · ')}</span>
                                 </div>
-
-                                {isManual && (
-                                  <div className="field">
-                                    <label>Bank / Provider</label>
-                                    <input
-                                      key={`inst-${a.id}-${a.institution_name || ''}`}
-                                      className="input"
-                                      placeholder="e.g. Vanguard, Chase"
-                                      defaultValue={a.institution_name || ''}
-                                      onBlur={(e) => {
-                                        const nextVal = e.target.value.trim();
-                                        if (nextVal !== (a.institution_name || '')) {
-                                          patchAccount(a.id, { institution_name: nextVal });
-                                        }
-                                      }}
-                                    />
-                                  </div>
-                                )}
-
-                                {!isZillow && (
-                                  <div className="field">
-                                    <label>Tracking</label>
-                                    <select
-                                      className="select"
-                                      value={a.tracking_mode}
-                                      onChange={(e) => patchAccount(a.id, { tracking_mode: e.target.value })}
-                                    >
-                                      <option value="transactions">Transactions + Balance</option>
-                                      <option value="balance_only">Balance Only</option>
-                                    </select>
-                                  </div>
-                                )}
-
-                                {isPlaid && (
-                                  <div className="field">
-                                    <label>Plaid Sync</label>
-                                    <select
-                                      className="select"
-                                      value={a.sync_cadence}
-                                      onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
-                                    >
-                                      <option value="daily">Daily</option>
-                                      <option value="monthly">Monthly</option>
-                                      <option value="manual">Paused</option>
-                                    </select>
-                                  </div>
-                                )}
-
-                                {isZillow && (
-                                  <div className="field">
-                                    <label>Zillow Refresh</label>
-                                    <select
-                                      className="select"
-                                      value={a.sync_cadence === 'manual' ? 'manual' : 'monthly'}
-                                      onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
-                                    >
-                                      <option value="monthly">Monthly</option>
-                                      <option value="manual">Manual only</option>
-                                    </select>
-                                  </div>
-                                )}
-
-                                {showCutoffField && (
-                                  <div className="field">
-                                    <label>{isManual ? 'Ignore Plaid Before (When Linked)' : 'Ignore Plaid Before'}</label>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                      <input
-                                        key={`cut-${a.id}-${a.sync_start_date || ''}`}
-                                        type="date"
-                                        className="input mono"
-                                        style={{ flex: 1, fontSize: 13 }}
-                                        defaultValue={a.sync_start_date || ''}
-                                        title="Plaid skips transactions dated before this cutoff so imported history is never overwritten"
-                                        onChange={(e) => patchAccount(a.id, { sync_start_date: e.target.value })}
-                                      />
-                                      {a.sync_start_date && (
-                                        <button
-                                          type="button"
-                                          className="btn btn-subtle btn-sm"
-                                          style={{ padding: '5px 8px', minHeight: 38 }}
-                                          title="Clear cutoff date"
-                                          aria-label="Clear cutoff date"
-                                          onClick={() => patchAccount(a.id, { sync_start_date: '' })}
-                                        >
-                                          ✕
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                )}
-
-                                {(isPlaid || isZillow) && a.sync_cadence === 'monthly' && (
-                                  <div className="field">
-                                    <label>{isZillow ? 'Refresh Day (1–28)' : 'Monthly Sync Day'}</label>
-                                    <input
-                                      type="number"
-                                      min="1"
-                                      max="28"
-                                      className="input num"
-                                      defaultValue={a.sync_day || 1}
-                                      onBlur={(e) => patchAccount(a.id, { sync_day: Number(e.target.value || 1) })}
-                                    />
-                                  </div>
-                                )}
                               </div>
+                            </div>
 
-                              {isZillow && (
+                            {isClosed ? (
+                              <>
                                 <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                                  Home Zestimate updates automatically from <strong>Zillow Properties</strong> above (balance only).
+                                  Closed{a.closed_at ? ` on ${a.closed_at}` : ''}. Balance zeroed, syncs paused, and omitted from your Emergency Guide; past transactions stay in Reports &amp; Spending Plan.
                                 </div>
-                              )}
-
-                              <div className="account-editor-footer">
-                                <div>
-                                  {isPlaid && a.dismissed_tx_count > 0 && (
+                                <div className="account-card-actions">
+                                  <div className="account-card-actions-group">
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      title="Reopen this account, restore prior balance & sync schedule, and include it in your Emergency Guide again"
+                                      onClick={() => handleReopenAccount(a)}
+                                    >
+                                      Reopen
+                                    </button>
+                                  </div>
+                                  <div className="account-card-actions-group">
                                     <button
                                       type="button"
                                       className="btn btn-subtle btn-sm"
-                                      title="Deleted Plaid transactions remembered so sync won't recreate them. Tap to clear."
-                                      onClick={() => handleClearTombstones(a)}
+                                      onClick={() => handleDeleteAccount(a)}
                                     >
-                                      {a.dismissed_tx_count} blocked · Reset
+                                      {isPlaid ? 'Hide' : 'Delete'}
                                     </button>
-                                  )}
+                                  </div>
                                 </div>
-                                <button
-                                  type="button"
-                                  className="btn btn-danger btn-sm"
-                                  onClick={() => handleDeleteAccount(a)}
-                                >
-                                  {isPlaid ? 'Hide Account' : 'Delete Account'}
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </>
-                      )}
+                              </>
+                            ) : (
+                              <>
+                                <div className="account-card-actions">
+                                  <div className="account-card-actions-group">
+                                    <button
+                                      type="button"
+                                      className={`btn btn-sm ${isEditing ? 'btn-primary' : 'btn-subtle'}`}
+                                      aria-expanded={isEditing}
+                                      onClick={() => setEditingAccountId(isEditing ? null : a.id)}
+                                    >
+                                      {isEditing ? 'Done' : 'Edit'}
+                                    </button>
+                                    {isManual && plaidAccounts.length > 0 && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        title="Attach a connected Plaid account to take over this manual account while preserving your imports and cutoff date"
+                                        onClick={() => openAttachModal({ manualAccount: a })}
+                                      >
+                                        Attach Plaid…
+                                      </button>
+                                    )}
+                                    {isPlaid && manualAccounts.length > 0 && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-subtle btn-sm"
+                                        title="Move this Plaid connection onto an existing manual account"
+                                        onClick={() => openAttachModal({ plaidAccount: a })}
+                                      >
+                                        Take Over Manual…
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <div className="account-card-actions-group">
+                                    <button
+                                      type="button"
+                                      className="btn btn-subtle btn-sm"
+                                      title="Zero balance, pause all syncs, remove from Emergency Guide, and keep past transactions in Reports & Spending Plan"
+                                      onClick={() => handleCloseAccount(a)}
+                                    >
+                                      Close
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-subtle btn-sm"
+                                      title="Hide from Home, Spending Plan, and Reports"
+                                      onClick={() => patchAccount(a.id, { is_hidden: a.is_hidden ? 0 : 1 })}
+                                    >
+                                      {a.is_hidden ? 'Unhide' : 'Hide'}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isEditing && (
+                                  <div className="account-card-editor">
+                                    <div className="field">
+                                      <label>Account Name</label>
+                                      <input
+                                        key={`an-${a.id}-${a.name}`}
+                                        className="input"
+                                        defaultValue={a.name}
+                                        onBlur={(e) => {
+                                          if (e.target.value.trim() && e.target.value !== a.name) {
+                                            patchAccount(a.id, { name: e.target.value.trim() });
+                                          }
+                                        }}
+                                      />
+                                    </div>
+
+                                    <div className="account-card-controls">
+                                      <div className="field">
+                                        <label>Account Type</label>
+                                        <select
+                                          className="select"
+                                          value={a.account_type || 'checking'}
+                                          onChange={(e) => patchAccount(a.id, { account_type: e.target.value })}
+                                        >
+                                          <option value="checking">Checking</option>
+                                          <option value="savings">Savings</option>
+                                          <option value="credit">Credit Card</option>
+                                          <option value="investment">Investment / Retirement</option>
+                                          <option value="loan">Loan / Mortgage</option>
+                                          <option value="asset">Real Estate / Asset</option>
+                                        </select>
+                                      </div>
+
+                                      {isManual && (
+                                        <div className="field">
+                                          <label>Bank / Provider</label>
+                                          <input
+                                            key={`inst-${a.id}-${a.institution_name || ''}`}
+                                            className="input"
+                                            placeholder="e.g. Vanguard, Chase"
+                                            defaultValue={a.institution_name || ''}
+                                            onBlur={(e) => {
+                                              const nextVal = e.target.value.trim();
+                                              if (nextVal !== (a.institution_name || '')) {
+                                                patchAccount(a.id, { institution_name: nextVal });
+                                              }
+                                            }}
+                                          />
+                                        </div>
+                                      )}
+
+                                      {!isZillow && (
+                                        <div className="field">
+                                          <label>Tracking</label>
+                                          <select
+                                            className="select"
+                                            value={a.tracking_mode}
+                                            onChange={(e) => patchAccount(a.id, { tracking_mode: e.target.value })}
+                                          >
+                                            <option value="transactions">Transactions + Balance</option>
+                                            <option value="balance_only">Balance Only</option>
+                                          </select>
+                                        </div>
+                                      )}
+
+                                      {isPlaid && (
+                                        <div className="field">
+                                          <label>Plaid Sync</label>
+                                          <select
+                                            className="select"
+                                            value={a.sync_cadence}
+                                            onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
+                                          >
+                                            <option value="daily">Daily</option>
+                                            <option value="monthly">Monthly</option>
+                                            <option value="manual">Paused</option>
+                                          </select>
+                                        </div>
+                                      )}
+
+                                      {isZillow && (
+                                        <div className="field">
+                                          <label>Zillow Refresh</label>
+                                          <select
+                                            className="select"
+                                            value={a.sync_cadence === 'manual' ? 'manual' : 'monthly'}
+                                            onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
+                                          >
+                                            <option value="monthly">Monthly</option>
+                                            <option value="manual">Manual only</option>
+                                          </select>
+                                        </div>
+                                      )}
+
+                                      {showCutoffField && (
+                                        <div className="field">
+                                          <label>{isManual ? 'Ignore Plaid Before (When Linked)' : 'Ignore Plaid Before'}</label>
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                            <input
+                                              key={`cut-${a.id}-${a.sync_start_date || ''}`}
+                                              type="date"
+                                              className="input mono"
+                                              style={{ flex: 1, fontSize: 13 }}
+                                              defaultValue={a.sync_start_date || ''}
+                                              title="Plaid skips transactions dated before this cutoff so imported history is never overwritten"
+                                              onChange={(e) => patchAccount(a.id, { sync_start_date: e.target.value })}
+                                            />
+                                            {a.sync_start_date && (
+                                              <button
+                                                type="button"
+                                                className="btn btn-subtle btn-sm"
+                                                style={{ padding: '5px 8px', minHeight: 38 }}
+                                                title="Clear cutoff date"
+                                                aria-label="Clear cutoff date"
+                                                onClick={() => patchAccount(a.id, { sync_start_date: '' })}
+                                              >
+                                                ✕
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {(isPlaid || isZillow) && a.sync_cadence === 'monthly' && (
+                                        <div className="field">
+                                          <label>{isZillow ? 'Refresh Day (1–28)' : 'Monthly Sync Day'}</label>
+                                          <input
+                                            type="number"
+                                            min="1"
+                                            max="28"
+                                            className="input num"
+                                            defaultValue={a.sync_day || 1}
+                                            onBlur={(e) => patchAccount(a.id, { sync_day: Number(e.target.value || 1) })}
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {isZillow && (
+                                      <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                                        Home Zestimate updates automatically from <strong>Zillow Properties</strong> above (balance only).
+                                      </div>
+                                    )}
+
+                                    <div className="account-editor-footer">
+                                      <div>
+                                        {isPlaid && a.dismissed_tx_count > 0 && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-subtle btn-sm"
+                                            title="Deleted Plaid transactions remembered so sync won't recreate them. Tap to clear."
+                                            onClick={() => handleClearTombstones(a)}
+                                          >
+                                            {a.dismissed_tx_count} blocked · Reset
+                                          </button>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="btn btn-danger btn-sm"
+                                        onClick={() => handleDeleteAccount(a)}
+                                      >
+                                        {isPlaid ? 'Hide Account' : 'Delete Account'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })
+                  ));
+                })()
               )}
             </div>
           </section>

@@ -245,6 +245,13 @@ export function formatMonthLabel(monthStr) {
   return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 }
 
+export function formatMonthShort(monthStr) {
+  if (!monthStr || !monthStr.includes('-')) return monthStr || '';
+  const [y, m] = monthStr.split('-').map(Number);
+  const d = new Date(y, m - 1, 1);
+  return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+}
+
 export function shiftMonth(monthStr, delta) {
   const [y, m] = monthStr.split('-').map(Number);
   const d = new Date(y, m - 1 + delta, 1);

@@ -49,11 +49,29 @@ export default function DashboardView({
   const expectedByToday = ((pacePct || 0) / 100) * catPlanned;
   const paceDelta = Math.round(expectedByToday - catSpent);
 
-  const groupedAccounts = {};
+  const ACCOUNT_GROUP_ORDER = [
+    'Cash & Banking',
+    'Credit Cards',
+    'Investments & Retirement',
+    'Real Estate & Loans',
+    'Other Accounts',
+  ];
+  const groupedMap = {};
   activeAccounts.forEach((a) => {
     const label = getAccountGroupLabel(a.account_type);
-    if (!groupedAccounts[label]) groupedAccounts[label] = [];
-    groupedAccounts[label].push(a);
+    if (!groupedMap[label]) groupedMap[label] = [];
+    groupedMap[label].push(a);
+  });
+  const groupedAccounts = {};
+  ACCOUNT_GROUP_ORDER.forEach((label) => {
+    if (groupedMap[label]?.length) {
+      groupedAccounts[label] = [...groupedMap[label]].sort((a, b) => {
+        const instA = (a.institution_name || (a.zillow_zpid ? 'Zillow' : 'zzz')).toLowerCase();
+        const instB = (b.institution_name || (b.zillow_zpid ? 'Zillow' : 'zzz')).toLowerCase();
+        if (instA !== instB) return instA.localeCompare(instB);
+        return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+      });
+    }
   });
 
   const paidBillsCount = billItems.filter((b) => b.is_paid).length;

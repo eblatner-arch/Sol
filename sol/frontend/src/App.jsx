@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, formatMonthLabel, shiftMonth } from './api';
+import { api, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
 import SheetModal from './components/SheetModal';
 import { useLeftDrawerSwipe } from './hooks/useLeftDrawerSwipe';
@@ -482,7 +482,10 @@ export default function App() {
                 >
                   ‹
                 </button>
-                <span className="month-label">{formatMonthLabel(month)}</span>
+                <span className="month-label">
+                  <span className="month-label-full">{formatMonthLabel(month)}</span>
+                  <span className="month-label-short">{formatMonthShort(month)}</span>
+                </span>
                 <button
                   id="btn-next-month"
                   type="button"

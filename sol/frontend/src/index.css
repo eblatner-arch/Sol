@@ -1155,7 +1155,6 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding-left: 35px;
 }
 
 .account-card-actions-group {
@@ -1166,7 +1165,6 @@ textarea {
 }
 
 .account-card-editor {
-  margin-left: 35px;
   padding: 13px 14px;
   border-radius: 13px;
   background: var(--bg-canvas);
@@ -1509,6 +1507,10 @@ textarea {
   }
 }
 
+.month-label-short {
+  display: none;
+}
+
 @media (max-width: 780px) {
   .app-shell {
     grid-template-columns: 1fr;
@@ -1520,19 +1522,32 @@ textarea {
     display: inline-flex;
   }
   .topbar {
-    padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
     min-height: 54px;
+    gap: 8px;
+  }
+  .topbar-left {
+    gap: 7px;
+  }
+  .topbar-controls {
+    gap: 5px;
   }
   .page-heading {
-    font-size: 17.5px;
+    font-size: 17px;
   }
   .page-subheading {
     display: none;
   }
   .month-stepper .month-label {
-    min-width: 88px;
+    min-width: 70px;
     padding: 0 5px;
     font-size: 12px;
+  }
+  .month-label-full {
+    display: none;
+  }
+  .month-label-short {
+    display: inline;
   }
   .content-container {
     padding: 12px 12px calc(32px + env(safe-area-inset-bottom, 0px));
