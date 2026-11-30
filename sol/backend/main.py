@@ -190,7 +190,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.29.0",
+    version="1.30.0",
     lifespan=lifespan,
 )
 
@@ -4707,6 +4707,17 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_list_merchants()
     if tool_name == "find_transfer_candidates":
         return api_transfer_candidates(int(args["tx_id"]))
+    if tool_name == "preview_rule":
+        return api_preview_rule(RulePayload(**args))
+    if tool_name == "get_category_suggestions":
+        return api_category_suggestions(
+            tx_id=int(args["tx_id"]) if args.get("tx_id") is not None else None,
+            merchant=args.get("merchant"),
+            amount=float(args["amount"]) if args.get("amount") is not None else None,
+            account_id=int(args["account_id"]) if args.get("account_id") is not None else None,
+            tx_date=args.get("tx_date"),
+            limit=min(12, max(1, int(args.get("limit") or 6))),
+        )
 
     # --- Transactions Write Tools ---
     if tool_name == "create_transaction":
@@ -4731,6 +4742,8 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_unlink_transfer(int(args["tx_id"]))
     if tool_name == "auto_link_transfers":
         return api_auto_link_transfers()
+    if tool_name == "sync_transfers":
+        return api_sync_linked_transfers()
     if tool_name == "rename_merchant":
         return api_rename_merchant(MerchantRenamePayload(**args))
 
@@ -4756,7 +4769,7 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
     if tool_name == "bulk_category_budget_visibility":
         return api_bulk_category_budget_visibility(CategoryBulkVisibilityPayload(**args))
 
-    # --- Recurring Bills & Subscriptions Write Tools ---
+    # --- Recurring Bills, Subscriptions & Income Write Tools ---
     if tool_name == "create_recurring_bill":
         return api_create_bill(BillCreatePayload(**args))
     if tool_name == "update_recurring_bill":
@@ -4765,6 +4778,11 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_update_bill(bid, BillUpdatePayload(**patch_args))
     if tool_name == "delete_recurring_bill":
         return api_delete_bill(int(args["bill_id"]))
+    if tool_name == "skip_recurring_bill":
+        return api_skip_bill_month(
+            int(args["bill_id"]),
+            BillSkipPayload(month=str(args["month"]), skip=bool(args.get("skip", True))),
+        )
 
     # --- Rules Write Tools ---
     if tool_name == "create_rule":

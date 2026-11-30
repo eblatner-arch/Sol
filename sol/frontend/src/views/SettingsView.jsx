@@ -7,6 +7,13 @@ import { useConfirm } from '../components/ConfirmDialog';
 import CsvAccountSetupModal from '../components/CsvAccountSetupModal';
 import GoogleDriveBackupCard from '../components/GoogleDriveBackupCard';
 import McpServerCard from '../components/McpServerCard';
+import {
+  amountBoundsFromCondition,
+  amountConditionFromBounds,
+  formatRuleAmountBadge,
+  RuleAmountFields,
+  RuleMatchPreviewList,
+} from '../components/RuleMatchPreview';
 import SheetModal from '../components/SheetModal';
 import ZillowPropertiesCard from '../components/ZillowPropertiesCard';
 import { openPlaidLinkModal } from '../plaidLink';
@@ -66,8 +73,9 @@ export default function SettingsView({
     match_merchant_regex: '',
     exclude_merchant_contains: '',
     match_account_id: '',
-    min_amount: '',
-    max_amount: '',
+    amount_op: 'any',
+    amount_val: '',
+    amount_max: '',
     set_merchant: '',
     set_category_id: '',
     set_bill_id: '',
@@ -423,14 +431,14 @@ export default function SettingsView({
 
   async function handleSubmitRule(e) {
     e.preventDefault();
+    const bounds = amountBoundsFromCondition(ruleForm.amount_op, ruleForm.amount_val, ruleForm.amount_max);
     const payload = {
       priority: Number(ruleForm.priority || 100),
       match_type: ruleForm.match_type || 'contains',
       match_merchant_regex: ruleForm.match_merchant_regex || null,
       exclude_merchant_contains: ruleForm.exclude_merchant_contains || null,
       match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
-      min_amount: ruleForm.min_amount !== '' ? Number(ruleForm.min_amount) : null,
-      max_amount: ruleForm.max_amount !== '' ? Number(ruleForm.max_amount) : null,
+      ...bounds,
       set_merchant: ruleForm.set_merchant || null,
       set_category_id: ruleForm.set_category_id ? Number(ruleForm.set_category_id) : null,
       set_bill_id: ruleForm.set_bill_id ? Number(ruleForm.set_bill_id) : null,
@@ -458,8 +466,9 @@ export default function SettingsView({
         match_merchant_regex: '',
         exclude_merchant_contains: '',
         match_account_id: '',
-        min_amount: '',
-        max_amount: '',
+        amount_op: 'any',
+        amount_val: '',
+        amount_max: '',
         set_merchant: '',
         set_category_id: '',
         set_bill_id: '',
@@ -480,14 +489,14 @@ export default function SettingsView({
   function startEditRule(r) {
     setEditingRuleId(r.id);
     setShowRuleForm(true);
+    const amtCond = amountConditionFromBounds(r.min_amount, r.max_amount);
     setRuleForm({
       priority: r.priority ?? 50,
       match_type: r.match_type || 'regex',
       match_merchant_regex: r.match_merchant_regex || '',
       exclude_merchant_contains: r.exclude_merchant_contains || '',
       match_account_id: r.match_account_id ? String(r.match_account_id) : '',
-      min_amount: r.min_amount ?? '',
-      max_amount: r.max_amount ?? '',
+      ...amtCond,
       set_merchant: r.set_merchant || '',
       set_category_id: r.set_category_id ? String(r.set_category_id) : '',
       set_bill_id: r.set_bill_id ? String(r.set_bill_id) : '',
@@ -497,6 +506,17 @@ export default function SettingsView({
       set_exclude_from_reports: Boolean(r.set_exclude_from_reports),
       set_is_reviewed: Boolean(r.set_is_reviewed),
     });
+    api
+      .previewRule({
+        match_type: r.match_type || 'regex',
+        match_merchant_regex: r.match_merchant_regex || null,
+        exclude_merchant_contains: r.exclude_merchant_contains || null,
+        match_account_id: r.match_account_id ? Number(r.match_account_id) : null,
+        min_amount: r.min_amount ?? null,
+        max_amount: r.max_amount ?? null,
+      })
+      .then(setRuleTestResult)
+      .catch(() => {});
   }
 
   async function handleSaveMerchantRename(e) {
@@ -1506,29 +1526,12 @@ export default function SettingsView({
                     ))}
                   </select>
                 </div>
-                <div className="field">
-                  <label>Amount Range (Optional)</label>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="input num"
-                      style={{ width: '100%' }}
-                      placeholder="Min"
-                      value={ruleForm.min_amount}
-                      onChange={(e) => setRuleForm({ ...ruleForm, min_amount: e.target.value })}
-                    />
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="input num"
-                      style={{ width: '100%' }}
-                      placeholder="Max"
-                      value={ruleForm.max_amount}
-                      onChange={(e) => setRuleForm({ ...ruleForm, max_amount: e.target.value })}
-                    />
-                  </div>
-                </div>
+                <RuleAmountFields
+                  amountOp={ruleForm.amount_op}
+                  amountVal={ruleForm.amount_val}
+                  amountMax={ruleForm.amount_max}
+                  onChange={(patch) => setRuleForm({ ...ruleForm, ...patch })}
+                />
               </div>
 
               <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
@@ -1565,11 +1568,6 @@ export default function SettingsView({
                     />
                     ⇄ Mark Transfer
                   </label>
-                  {ruleTestResult && (
-                    <span style={{ color: 'var(--accent-income)', fontWeight: 700 }}>
-                      Matches {ruleTestResult.total_matches} transaction(s)
-                    </span>
-                  )}
                 </div>
 
                 <div style={{ display: 'flex', gap: 8 }}>
@@ -1589,19 +1587,19 @@ export default function SettingsView({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() =>
+                    onClick={() => {
+                      const bounds = amountBoundsFromCondition(ruleForm.amount_op, ruleForm.amount_val, ruleForm.amount_max);
                       api
                         .previewRule({
                           match_type: ruleForm.match_type || 'contains',
                           match_merchant_regex: ruleForm.match_merchant_regex || null,
                           exclude_merchant_contains: ruleForm.exclude_merchant_contains || null,
                           match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
-                          min_amount: ruleForm.min_amount !== '' ? Number(ruleForm.min_amount) : null,
-                          max_amount: ruleForm.max_amount !== '' ? Number(ruleForm.max_amount) : null,
+                          ...bounds,
                         })
                         .then(setRuleTestResult)
-                        .catch((err) => notify(err.message))
-                    }
+                        .catch((err) => notify(err.message));
+                    }}
                   >
                     Test Match
                   </button>
@@ -1610,6 +1608,12 @@ export default function SettingsView({
                   </button>
                 </div>
               </div>
+
+              {ruleTestResult && (
+                <div style={{ marginTop: 12 }}>
+                  <RuleMatchPreviewList preview={ruleTestResult} />
+                </div>
+              )}
             </form>
           )}
 
@@ -1633,6 +1637,7 @@ export default function SettingsView({
                   {rules.map((r) => {
                     const mt = r.match_type || 'regex';
                     const mtLabel = mt === 'contains' ? 'Contains' : mt === 'exact' ? 'Exact' : 'Regex';
+                    const amtBadge = formatRuleAmountBadge(r.min_amount, r.max_amount);
                     return (
                     <tr key={r.id}>
                       <td className="num" style={{ fontWeight: 700 }}>#{r.priority}</td>
@@ -1651,9 +1656,9 @@ export default function SettingsView({
                               Not: {r.exclude_merchant_contains}
                             </span>
                           )}
-                          {(r.min_amount !== null || r.max_amount !== null) && (
+                          {amtBadge && (
                             <span className="badge badge-neutral" style={{ fontSize: 10.5 }}>
-                              {r.min_amount ?? '0'}..{r.max_amount ?? '∞'}
+                              {amtBadge}
                             </span>
                           )}
                         </div>

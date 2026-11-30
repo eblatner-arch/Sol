@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.30.0
+- **Live Matching Transactions Preview on Rules, User-Friendly Amount Conditions, & Full MCP Server Parity (48 Tools):**
+  - **Live Matching Transactions List on Rules:** Both **Transaction Inspector → Rule** and **Settings → Rules** now render a scrollable list of matching transactions (date, merchant, account, category, and signed amount) right below the match count, updating live as you adjust criteria.
+  - **User-Friendly Rule Amount Conditions:** Added an **Amount Condition** picker (**Any amount**, **Equal to (=)**, **Greater than (≥)**, **Less than (≤)**, **Between**) and optional **Match Account** in both Transaction Inspector → Rule and Settings → Rules, with readable badges (`= $100`, `≥ $50`, `≤ $25`) in the Rules table.
+  - **Full MCP Server Parity (48 Tools):** Added `preview_rule`, `get_category_suggestions`, `skip_recurring_bill`, and `sync_transfers` MCP tools, and updated `create_transaction`, `update_transaction`, `create_recurring_bill`, and `update_recurring_bill` schemas with `flow_type`, `transfer_account_id`, `include_transfer_in_budget`, `include_transfer_in_reports`, `exclude_from_budget`, and `exclude_from_reports`.
+
 ## 1.29.0
 - **Critical Transactions Screen Fix, Separate Real Estate & Loans, Smart Account Clicks, Recurring Income, & Budget Cleanup:**
   - **Fixed Blank / Locked Transactions Screen:** Fixed a `ReferenceError` in `App.jsx` (`budget={dashboard?.budget}`) that crashed the Transactions tab in `v1.27.0`/`v1.28.0`.

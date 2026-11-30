@@ -3665,6 +3665,66 @@ def test_recurring_income_no_phantom_flex_budget_and_account_tx_count(tmp_path, 
         assert accts2[loan]["tx_count"] == 1
 
 
+def test_mcp_full_parity_preview_rule_suggestions_skip_and_sync_transfers(tmp_path, monkeypatch):
+    """
+    Verifies v1.30.0 MCP server parity tools:
+    - `preview_rule` returns matching transactions with amount & exclusion filters
+    - `get_category_suggestions` returns ranked suggestions
+    - `create_recurring_bill` with `flow_type='income'` + `skip_recurring_bill`
+    - `sync_transfers` runs cleanly
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app, _dispatch_mcp_tool
+
+    db_file = tmp_path / "sol_v130_mcp.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        chk = client.post(
+            "/api/accounts",
+            json={"name": "BOA Checking", "account_type": "checking", "mask": "3145", "initial_balance": 5000},
+        ).json()["id"]
+        client.post(
+            "/api/transactions",
+            json={"account_id": chk, "tx_date": "2026-11-01", "amount": 5699.32, "merchant_raw": "Deposit Ach United Airlines"},
+        )
+        client.post(
+            "/api/transactions",
+            json={"account_id": chk, "tx_date": "2026-11-02", "amount": -25.0, "merchant_raw": "United Airlines WiFi"},
+        )
+
+        # 1. preview_rule with Contains + Greater than >= 1000
+        prev = _dispatch_mcp_tool(
+            "preview_rule",
+            {
+                "match_type": "contains",
+                "match_merchant_regex": "united airlines",
+                "min_amount": 1000.0,
+            },
+        )
+        assert prev["total_matches"] == 1
+        assert len(prev["sample_matches"]) == 1
+        assert prev["sample_matches"][0]["amount"] == 5699.32
+
+        # 2. get_category_suggestions via MCP
+        sugs = _dispatch_mcp_tool("get_category_suggestions", {"merchant": "Transfer to BOA 3145", "limit": 5})
+        assert "suggestions" in sugs
+
+        # 3. create_recurring_bill (income) + skip_recurring_bill via MCP
+        inc = _dispatch_mcp_tool(
+            "create_recurring_bill",
+            {"name": "United Paycheck", "expected_amount": 5699.32, "due_day": 1, "flow_type": "income"},
+        )
+        assert inc["id"] > 0
+        sk = _dispatch_mcp_tool("skip_recurring_bill", {"bill_id": inc["id"], "month": "2026-11", "skip": True})
+        assert sk["skipped"] is True
+
+        # 4. sync_transfers via MCP
+        st = _dispatch_mcp_tool("sync_transfers", {})
+        assert "backfilled_rows" in st
+
+
 
 
 

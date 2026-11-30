@@ -3,6 +3,7 @@ import { api, formatMoney } from '../api';
 import AccountPicker from './AccountPicker';
 import CategoryPicker from './CategoryPicker';
 import { useConfirm } from './ConfirmDialog';
+import { amountBoundsFromCondition, RuleAmountFields, RuleMatchPreviewList } from './RuleMatchPreview';
 import SheetModal from './SheetModal';
 
 function escapeRegexLiteral(text) {
@@ -62,6 +63,10 @@ export default function TransactionInspector({
     match_type: 'contains',
     match_merchant_regex: baseToken || origClean,
     exclude_merchant_contains: '',
+    match_account_id: '',
+    amount_op: 'any',
+    amount_val: '',
+    amount_max: '',
     set_merchant: origClean,
     set_category_id: tx.category_id ? String(tx.category_id) : '',
     set_bill_id: tx.bill_id || '',
@@ -72,6 +77,20 @@ export default function TransactionInspector({
     apply_now: true,
   });
   const [rulePreview, setRulePreview] = useState(null);
+
+  function refreshRulePreview(draftObj) {
+    const bounds = amountBoundsFromCondition(draftObj.amount_op, draftObj.amount_val, draftObj.amount_max);
+    api
+      .previewRule({
+        match_type: draftObj.match_type || 'contains',
+        match_merchant_regex: draftObj.match_merchant_regex || null,
+        exclude_merchant_contains: draftObj.exclude_merchant_contains || null,
+        match_account_id: draftObj.match_account_id ? Number(draftObj.match_account_id) : null,
+        ...bounds,
+      })
+      .then(setRulePreview)
+      .catch(() => {});
+  }
 
   useEffect(() => {
     let active = true;
@@ -230,11 +249,14 @@ export default function TransactionInspector({
   async function handleSaveRule(e) {
     e.preventDefault();
     try {
+      const bounds = amountBoundsFromCondition(ruleDraft.amount_op, ruleDraft.amount_val, ruleDraft.amount_max);
       const res = await api.createRule({
         priority: Number(ruleDraft.priority || 50),
         match_type: ruleDraft.match_type || 'contains',
         match_merchant_regex: ruleDraft.match_merchant_regex || null,
         exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
+        match_account_id: ruleDraft.match_account_id ? Number(ruleDraft.match_account_id) : null,
+        ...bounds,
         set_merchant: ruleDraft.set_merchant || null,
         set_category_id: ruleDraft.set_category_id ? Number(ruleDraft.set_category_id) : null,
         set_bill_id: ruleDraft.set_bill_id ? Number(ruleDraft.set_bill_id) : null,
@@ -302,14 +324,7 @@ export default function TransactionInspector({
               className={mode === 'rule' ? 'active' : ''}
               onClick={() => {
                 setMode('rule');
-                api
-                  .previewRule({
-                    match_type: ruleDraft.match_type || 'contains',
-                    match_merchant_regex: ruleDraft.match_merchant_regex,
-                    exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
-                  })
-                  .then(setRulePreview)
-                  .catch(() => {});
+                refreshRulePreview(ruleDraft);
               }}
             >
               Rule
@@ -789,18 +804,33 @@ export default function TransactionInspector({
                   placeholder="e.g. subscription, insurance"
                   value={ruleDraft.exclude_merchant_contains}
                   onChange={(e) => setRuleDraft({ ...ruleDraft, exclude_merchant_contains: e.target.value })}
-                  onBlur={() =>
-                    api
-                      .previewRule({
-                        match_type: ruleDraft.match_type || 'contains',
-                        match_merchant_regex: ruleDraft.match_merchant_regex,
-                        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
-                      })
-                      .then(setRulePreview)
-                      .catch(() => {})
-                  }
+                  onBlur={() => refreshRulePreview(ruleDraft)}
                 />
               </div>
+              <div className="field">
+                <label>Match Account (Optional)</label>
+                <AccountPicker
+                  accounts={accounts}
+                  value={ruleDraft.match_account_id}
+                  placeholder="Any Account"
+                  onChange={(val) => {
+                    const next = { ...ruleDraft, match_account_id: val };
+                    setRuleDraft(next);
+                    refreshRulePreview(next);
+                  }}
+                />
+              </div>
+              <RuleAmountFields
+                amountOp={ruleDraft.amount_op}
+                amountVal={ruleDraft.amount_val}
+                amountMax={ruleDraft.amount_max}
+                onChange={(patch) => {
+                  const next = { ...ruleDraft, ...patch };
+                  setRuleDraft(next);
+                  refreshRulePreview(next);
+                }}
+                onBlur={() => refreshRulePreview(ruleDraft)}
+              />
               <div className="field">
                 <label>Rename Merchant To</label>
                 <input
@@ -879,11 +909,7 @@ export default function TransactionInspector({
               </label>
             </div>
 
-            {rulePreview && (
-              <div style={{ padding: '9px 12px', borderRadius: 10, background: 'var(--bg-canvas)', fontSize: 12.5 }}>
-                Matches <strong>{rulePreview.total_matches}</strong> existing transaction(s).
-              </div>
-            )}
+            <RuleMatchPreviewList preview={rulePreview} />
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn btn-subtle" onClick={onClose}>Cancel</button>
