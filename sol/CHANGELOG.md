@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.31.2
+
+- **Spending Plan — Recurring Income Actuals:** Updated the Recurring Income card header total to reflect actual received income (matching the top-level Income basis and individual received paychecks).
+- **Spending Plan — Spending Header & Not-in-Plan Totals:** Renamed `CATEGORIES · $X OF $Y` to `Spending · $X of $Y` and included **Other Spending (Not in Plan)** in the spent total (`total_non_recurring_spent`) so it reflects all non-recurring spending.
+- **Spending Plan — Compact Cash Flow Comparison:** Added an **Actual Income vs. Actual Spend** and **Net Cash Flow** (surplus/deficit) summary strip directly inside the Spending Plan card.
+- **iOS PWA Navigation & Drawer Stability:** Removed custom `useEdgeSwipeBack`, added a non-passive left-edge `touchstart` guard and standalone-mode `replaceState` history handling to prevent accidental iOS PWA swipe-back navigation, and locked `.mobile-drawer` to mobile viewports with immediate reset on navigation to eliminate overlapping double-sidebar glitches.
+- **Net Worth Chart — True Calendar Timeframe Ranges (3M, 6M, 1Y):** Replaced point-count slicing with calendar-date cutoffs relative to the latest snapshot date, updating the delta pill and x-axis labels accurately.
+- **Net Worth Chart — Smooth ALL Curve:** Added monthly/weekly downsampling for dense historical snapshots (preserving the first and latest snapshot), monotone cubic spline interpolation (`Fritsch-Carlson`), and clean hover/endpoint-only markers on dense series.
+
 ## 1.31.1
 
 - Budget income now rises to actual received income when it exceeds the plan (no more stuck planned value; the income box only saves when you edit it).
