@@ -717,6 +717,7 @@ def sync_single_institution(
     provider: Optional[SyncProvider] = None,
     today: Optional[date] = None,
     force_write: bool = False,
+    daily_only: bool = False,
 ) -> Dict[str, Any]:
     d = today or date.today()
     today_str = d.strftime("%Y-%m-%d")
@@ -736,7 +737,18 @@ def sync_single_institution(
         dict(r)
         for r in conn.execute("SELECT * FROM accounts WHERE institution_id = ?", (institution_id,)).fetchall()
     ]
-    if existing_accts and not force_write:
+    if daily_only:
+        has_daily = any(
+            not a.get("is_closed") and (a.get("sync_cadence") or "").lower() == "daily"
+            for a in existing_accts
+        )
+        if not has_daily:
+            return {
+                "institution_id": institution_id,
+                "status": "skipped_cadence",
+                "reason": "Skipped non-daily institution (monthly/manual accounts are excluded from Sync All to avoid 2FA prompts).",
+            }
+    elif existing_accts and not force_write:
         any_due = any(should_write_account_update(a, today=d) for a in existing_accts)
         if not any_due:
             return {
@@ -851,7 +863,12 @@ def sync_single_institution(
         else:
             acct_dict = dict(row)
             acct_id = int(acct_dict["id"])
-            write_allowed = False if acct_dict.get("is_closed") else (force_write or should_write_account_update(acct_dict, today=d))
+            if acct_dict.get("is_closed"):
+                write_allowed = False
+            elif daily_only:
+                write_allowed = (acct_dict.get("sync_cadence") or "").lower() == "daily"
+            else:
+                write_allowed = force_write or should_write_account_update(acct_dict, today=d)
 
         acct_map[nacct.external_account_id] = acct_dict
 
@@ -922,6 +939,7 @@ def sync_single_institution(
             acct_dict.get("is_closed")
             or acct_dict.get("tracking_mode") == "balance_only"
             or acct_dict.get("sync_cadence") == "manual"
+            or (daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily")
         ):
             continue
 
@@ -955,7 +973,7 @@ def sync_single_institution(
     for rem_ext_id in res.removed_external_tx_ids:
         row = conn.execute(
             """
-            SELECT t.id, COALESCE(a.is_closed, 0) AS acct_is_closed
+            SELECT t.id, COALESCE(a.is_closed, 0) AS acct_is_closed, a.sync_cadence AS acct_cadence
             FROM transactions t
             JOIN accounts a ON a.id = t.account_id
             WHERE t.external_tx_id = ?
@@ -963,6 +981,8 @@ def sync_single_institution(
             (rem_ext_id,),
         ).fetchone()
         if not row or row["acct_is_closed"]:
+            continue
+        if daily_only and (row["acct_cadence"] or "").lower() != "daily":
             continue
         # If this row was originally imported via CSV, keep the user's row and restore its CSV ID
         csv_alias = conn.execute(

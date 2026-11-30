@@ -202,8 +202,26 @@ export default function SettingsView({
   async function handleRunSync(institutionId = null) {
     setSyncing(true);
     try {
-      await api.runSync({ institution_id: institutionId, force_write: true });
-      notify('Sync completed cleanly');
+      const isSyncAll = institutionId === null;
+      const res = await api.runSync({
+        institution_id: institutionId,
+        daily_only: isSyncAll,
+        force_write: !isSyncAll,
+      });
+      const results = res?.results || [];
+      const syncedCount = results.filter((r) => r.status === 'ok').length;
+      const skippedCount = results.filter((r) => r.status === 'skipped_cadence').length;
+      if (isSyncAll) {
+        if (syncedCount === 0 && skippedCount > 0) {
+          notify(`Skipped ${skippedCount} non-daily bank${skippedCount === 1 ? '' : 's'} (no daily accounts to sync)`);
+        } else if (skippedCount > 0) {
+          notify(`Synced ${syncedCount} daily bank${syncedCount === 1 ? '' : 's'} · skipped ${skippedCount} non-daily`);
+        } else {
+          notify(`Synced ${syncedCount} daily bank${syncedCount === 1 ? '' : 's'} cleanly`);
+        }
+      } else {
+        notify('Sync completed cleanly');
+      }
       await loadSettingsData();
       if (onDataChanged) onDataChanged();
     } catch (err) {
@@ -613,9 +631,10 @@ export default function SettingsView({
                   type="button"
                   className="btn btn-subtle btn-sm"
                   disabled={syncing || plaidInstitutions.length === 0}
+                  title="Syncs daily accounts only (skips monthly & manual accounts to avoid 2FA prompts)"
                   onClick={() => handleRunSync(null)}
                 >
-                  {syncing ? 'Syncing…' : 'Sync All Now'}
+                  {syncing ? 'Syncing…' : 'Sync Daily Now'}
                 </button>
               </div>
             </div>

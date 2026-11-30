@@ -2483,6 +2483,119 @@ def test_account_group_ordering_and_balance_history_graphs(tmp_path, monkeypatch
         assert h_after["points"][0]["date"] == "2026-11-01"
 
 
+def test_sync_all_daily_only_skips_monthly_and_manual_2fa_institutions(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. Sync All (daily_only=True) syncs daily accounts and skips institutions whose accounts
+       are monthly or manual WITHOUT calling the Plaid provider (preventing 2FA triggers).
+    2. Within a mixed institution (1 daily + 1 monthly account), daily_only=True updates ONLY
+       the daily account's balance & transactions and leaves the monthly account untouched.
+    3. Explicitly syncing a single monthly/2FA institution with daily_only=False & force_write=True
+       still syncs that single bank on demand.
+    """
+    from backend.crypto import encrypt_secret
+    from backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+    from backend.sync_service import sync_single_institution
+
+    db_file = tmp_path / "daily_only_sync.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(tmp_path / ".secret_key"))
+    init_db(str(db_file))
+
+    called_creds: list[str] = []
+
+    class TrackingPlaid(SyncProvider):
+        def sync_institution(self, decrypted_credential: str, sync_cursor=None, product_scope="transactions"):
+            called_creds.append(decrypted_credential)
+            if decrypted_credential == "tok_mixed":
+                return ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount("ext_daily", "Daily Checking", None, "1111", "checking", 3500.0),
+                        NormalizedAccount("ext_monthly_mix", "Monthly IRA", None, "2222", "investment", 88000.0),
+                    ],
+                    added=[
+                        NormalizedTransaction("tx_d1", "ext_daily", "2026-11-29", -25.0, "COFFEE", "Coffee"),
+                        NormalizedTransaction("tx_m1", "ext_monthly_mix", "2026-11-29", -10.0, "FEE", "Fee"),
+                    ],
+                    next_cursor="cur_mix_2",
+                    status="ok",
+                )
+            return ProviderSyncResult(
+                accounts=[NormalizedAccount("ext_2fa", "2FA Bank", None, "3333", "checking", 9999.0)],
+                added=[],
+                next_cursor="cur_2fa_2",
+                status="ok",
+            )
+
+    provider = TrackingPlaid()
+    with get_db(str(db_file)) as conn:
+        i_mix = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_mix', 'Mixed Bank', ?, 'ok')",
+                (encrypt_secret("tok_mixed"),),
+            ).lastrowid
+        )
+        i_2fa_monthly = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_2fa_m', '2FA Monthly Bank', ?, 'ok')",
+                (encrypt_secret("tok_2fa_monthly"),),
+            ).lastrowid
+        )
+        i_2fa_manual = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_2fa_man', '2FA Manual Bank', ?, 'ok')",
+                (encrypt_secret("tok_2fa_manual"),),
+            ).lastrowid
+        )
+
+        a_daily = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_daily', 'Daily Checking', 'checking', 'transactions', 'daily')",
+                (i_mix,),
+            ).lastrowid
+        )
+        a_monthly_mix = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_monthly_mix', 'Monthly IRA', 'investment', 'transactions', 'monthly')",
+                (i_mix,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_2fa', '2FA Monthly Acct', 'checking', 'transactions', 'monthly')",
+            (i_2fa_monthly,),
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_2fa_man', '2FA Manual Acct', 'checking', 'transactions', 'manual')",
+            (i_2fa_manual,),
+        )
+
+        # Sync All with daily_only=True across all 3 institutions
+        r_mix = sync_single_institution(conn, i_mix, provider=provider, force_write=False, daily_only=True)
+        r_2fa_m = sync_single_institution(conn, i_2fa_monthly, provider=provider, force_write=False, daily_only=True)
+        r_2fa_man = sync_single_institution(conn, i_2fa_manual, provider=provider, force_write=False, daily_only=True)
+
+        assert r_mix["status"] == "ok"
+        assert r_mix["balances_written"] == 1
+        assert r_mix["tx_added"] == 1
+        assert r_2fa_m["status"] == "skipped_cadence"
+        assert r_2fa_man["status"] == "skipped_cadence"
+
+        # Crucial: Plaid was NEVER called for either 2FA institution!
+        assert called_creds == ["tok_mixed"]
+
+        # Inside mixed bank: daily account got balance + tx; monthly account got neither!
+        assert conn.execute("SELECT COUNT(*) FROM account_balances WHERE account_id = ?", (a_daily,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM account_balances WHERE account_id = ?", (a_monthly_mix,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM transactions WHERE account_id = ?", (a_daily,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM transactions WHERE account_id = ?", (a_monthly_mix,)).fetchone()[0] == 0
+
+        # Explicit single-bank sync on the 2FA monthly bank STILL works when user triggers it directly
+        r_single = sync_single_institution(conn, i_2fa_monthly, provider=provider, force_write=True, daily_only=False)
+        assert r_single["status"] == "ok"
+        assert "tok_2fa_monthly" in called_creds
+
+
+
 
 
 

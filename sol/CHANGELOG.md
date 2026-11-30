@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.19.2
+- **Daily-Only "Sync Daily Now" Button (No Unwanted 2FA Prompts):**
+  - Updated **Sync All** (`Sync Daily Now` in **Settings → Accounts & Sync**, and `POST /api/sync/run` without `institution_id`) to only sync institutions/accounts set to **`daily`** cadence.
+  - Institutions whose accounts are all `monthly` or `manual` (e.g. set that way because of 2FA) are skipped **before** calling Plaid, and inside mixed institutions only `daily` accounts are updated.
+  - Clicking the individual **Sync** button on a specific bank card still lets you manually trigger a sync for that single bank on demand whenever you are ready for 2FA.
+
 ## 1.19.1
 - **Quicken Simplifi Export Verified & Upgraded to Official Import Specs:**
   - **Exact 7-Column Transaction Template (Simplifi Article 4413430):** Upgraded `Accounts_Import_Template/<Account>_Simplifi_Import.csv` and `GET /api/export/simplifi.csv?mode=template` from the legacy 4-column header (`Date,Payee,Amount,Tags`) to Quicken Simplifi's exact 7-column import header (`Date,Payee,Amount,Category,Tags,Notes,Check_No`), preserving categories and notes on import.

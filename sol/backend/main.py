@@ -122,7 +122,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.19.1",
+    version="1.19.2",
     lifespan=lifespan,
 )
 
@@ -433,6 +433,7 @@ class PlaidSimulateRequest(BaseModel):
 class SyncRunRequest(BaseModel):
     institution_id: Optional[int] = None
     force_write: bool = False
+    daily_only: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1201,28 +1202,51 @@ def api_run_sync(payload: SyncRunRequest):
     with get_db() as conn:
         try:
             if payload.institution_id is not None:
+                single_daily_only = bool(payload.daily_only) if payload.daily_only is not None else False
                 inst = conn.execute("SELECT * FROM institutions WHERE id = ?", (payload.institution_id,)).fetchone()
                 if inst and str(inst["external_item_id"] or "").startswith("sim_"):
                     res = sync_single_institution(
-                        conn, payload.institution_id, provider=_LocalSimulatedPlaidProvider("followup"), force_write=True
+                        conn,
+                        payload.institution_id,
+                        provider=_LocalSimulatedPlaidProvider("followup"),
+                        force_write=True,
+                        daily_only=single_daily_only,
                     )
                     return {"results": [res]}
-                res = sync_single_institution(conn, payload.institution_id, force_write=payload.force_write)
+                res = sync_single_institution(
+                    conn,
+                    payload.institution_id,
+                    force_write=payload.force_write,
+                    daily_only=single_daily_only,
+                )
                 if res.get("status") == "ok":
                     _upsert_app_setting(conn, "plaid_last_error", "")
                 return {"results": [res]}
 
+            # Sync All defaults to daily_only=True so monthly/manual (2FA) institutions are never touched
+            all_daily_only = True if payload.daily_only is None else bool(payload.daily_only)
             rows = conn.execute("SELECT id, external_item_id FROM institutions WHERE provider != 'manual'").fetchall()
             results = []
             for r in rows:
                 if str(r["external_item_id"] or "").startswith("sim_"):
                     results.append(
                         sync_single_institution(
-                            conn, int(r["id"]), provider=_LocalSimulatedPlaidProvider("followup"), force_write=payload.force_write
+                            conn,
+                            int(r["id"]),
+                            provider=_LocalSimulatedPlaidProvider("followup"),
+                            force_write=payload.force_write,
+                            daily_only=all_daily_only,
                         )
                     )
                 else:
-                    results.append(sync_single_institution(conn, int(r["id"]), force_write=payload.force_write))
+                    results.append(
+                        sync_single_institution(
+                            conn,
+                            int(r["id"]),
+                            force_write=payload.force_write,
+                            daily_only=all_daily_only,
+                        )
+                    )
             if results and all(r.get("status") in ("ok", "skipped", "skipped_cadence") for r in results):
                 _upsert_app_setting(conn, "plaid_last_error", "")
             return {"results": results}
