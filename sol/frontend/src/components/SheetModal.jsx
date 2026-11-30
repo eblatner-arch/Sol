@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * Native-feeling modal / bottom sheet with touch gestures & full dialog accessibility:
+ * - Portaled to document.body so nested sheets (e.g. CategoryPicker inside Inspector) are never clipped
  * - Swipe down on the grab handle, header, or when scrolled to top to dismiss interactively
  * - Swipe right from the left edge of the sheet to dismiss
  * - Tap backdrop or press Escape to dismiss
@@ -20,6 +22,7 @@ export default function SheetModal({
   children,
 }) {
   const titleId = useId();
+  const backdropRef = useRef(null);
   const cardRef = useRef(null);
   const bodyRef = useRef(null);
   const gestureRef = useRef({ active: false, mode: null, startX: 0, startY: 0, startTime: 0 });
@@ -50,6 +53,8 @@ export default function SheetModal({
 
     function onKey(e) {
       if (e.key === 'Escape') {
+        const sheets = document.querySelectorAll('.sheet-backdrop');
+        if (sheets.length > 0 && sheets[sheets.length - 1] !== backdropRef.current) return;
         onCloseRef.current?.();
         return;
       }
@@ -167,8 +172,9 @@ export default function SheetModal({
         ? `translate3d(${dragX}px, 0, 0)`
         : 'translate3d(0, 0, 0)';
 
-  return (
+  const modalContent = (
     <div
+      ref={backdropRef}
       className="modal-backdrop sheet-backdrop"
       style={{
         zIndex,
@@ -229,4 +235,6 @@ export default function SheetModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

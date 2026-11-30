@@ -3309,6 +3309,88 @@ def test_mcp_rule_partial_patch_guard_list_transactions_and_run_report(tmp_path,
         assert rep_res["summary"]["total_spending"] == 127.5
 
 
+def test_category_suggestions_and_unreviewed_transfer_counterpart(tmp_path, monkeypatch):
+    """
+    Verifies v1.26.0 features:
+    1. Auto-created transfer counterpart (`manual_xfer_*`) is created with `is_reviewed = 0`.
+    2. `GET /api/categories/suggestions` surfaces account mask matches (`··3145`),
+       past merchant category history, and matching opposite-sign transfer peers.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = tmp_path / "sol_suggestions_test.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        sav = client.post(
+            "/api/accounts",
+            json={"name": "Short Term Savings", "account_type": "savings", "initial_balance": 10000},
+        ).json()["id"]
+        chk = client.post(
+            "/api/accounts",
+            json={"name": "BOA Checking", "account_type": "checking", "mask": "3145", "initial_balance": 5000},
+        ).json()["id"]
+        grp = client.post("/api/category-groups", json={"name": "Food", "section": "expense"}).json()["id"]
+        cat_groc = client.post("/api/categories", json={"group_id": grp, "name": "Groceries"}).json()["id"]
+
+        # 1. Auto-created transfer counterpart must be unreviewed (is_reviewed == 0)
+        tx_xfer = client.post(
+            "/api/transactions",
+            json={
+                "account_id": sav,
+                "tx_date": "2026-11-30",
+                "amount": -1871.71,
+                "merchant_raw": "Requested transfer to Eric M Blatner (BANK OF AMERICA N.A. Checking XXXXXX3145)",
+            },
+        ).json()["id"]
+
+        # Before linking: suggestions should immediately recommend Transfer - BOA Checking (Matches ··3145) at #1!
+        s_xfer = client.get(f"/api/categories/suggestions?tx_id={tx_xfer}").json()["suggestions"]
+        assert len(s_xfer) >= 1
+        assert s_xfer[0]["type"] == "transfer_account"
+        assert s_xfer[0]["transfer_account_id"] == chk
+        assert "3145" in s_xfer[0]["reason"]
+
+        # Now link it -> creates manual_xfer counterpart in chk with is_reviewed == 0
+        upd = client.patch(f"/api/transactions/{tx_xfer}", json={"transfer_account_id": chk}).json()
+        assert upd["transfer"]["action"] == "created"
+        peer_id = upd["transfer"]["peer_tx_id"]
+        with get_db() as conn:
+            peer_row = conn.execute("SELECT is_reviewed FROM transactions WHERE id = ?", (peer_id,)).fetchone()
+            assert int(peer_row["is_reviewed"]) == 0
+
+        # 2. Past merchant history suggestion
+        for d in ("2026-11-01", "2026-11-10"):
+            client.post(
+                "/api/transactions",
+                json={
+                    "account_id": chk,
+                    "tx_date": d,
+                    "amount": -65.0,
+                    "merchant_raw": "TRADER JOES #102",
+                    "merchant_clean": "Trader Joe's",
+                    "category_id": cat_groc,
+                },
+            )
+        new_tj = client.post(
+            "/api/transactions",
+            json={
+                "account_id": chk,
+                "tx_date": "2026-11-20",
+                "amount": -72.0,
+                "merchant_raw": "TRADER JOES #102",
+                "merchant_clean": "Trader Joe's",
+            },
+        ).json()["id"]
+        s_tj = client.get(f"/api/categories/suggestions?tx_id={new_tj}").json()["suggestions"]
+        assert len(s_tj) >= 1
+        assert s_tj[0]["type"] == "category"
+        assert s_tj[0]["category_id"] == cat_groc
+        assert "2×" in s_tj[0]["reason"]
+
+
 
 
 

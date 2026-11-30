@@ -56,6 +56,14 @@ export const api = {
     request('/budget/target', { method: 'PUT', body: JSON.stringify(payload) }),
 
   getCategories: () => request('/categories'),
+  getCategorySuggestions: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/categories/suggestions${suffix}`);
+  },
   deleteAllCategories: () =>
     request('/categories/delete-all', { method: 'POST' }),
   seedDefaultCategories: (includeInBudget = 1) =>

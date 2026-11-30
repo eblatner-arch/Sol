@@ -15,6 +15,7 @@ export default function SwipeableTxRow({
   selected = false,
   onToggleSelect,
   onOpenInspector,
+  onQuickCategorize,
   onToggleReviewed,
   onQuickHideBudget,
 }) {
@@ -190,7 +191,8 @@ export default function SwipeableTxRow({
             onClick={(e) => {
               e.stopPropagation();
               setOffset(0);
-              if (onOpenInspector) onOpenInspector(tx, 'details');
+              if (onQuickCategorize) onQuickCategorize(tx);
+              else if (onOpenInspector) onOpenInspector(tx, 'details');
             }}
           >
             <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">

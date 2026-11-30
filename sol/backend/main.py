@@ -189,7 +189,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.25.1",
+    version="1.26.0",
     lifespan=lifespan,
 )
 
@@ -2154,6 +2154,323 @@ def api_list_categories():
     for g in groups:
         g["subcategories"] = by_gid.get(int(g["id"]), [])
     return {"groups": groups, "categories": cats}
+
+
+@app.get("/api/categories/suggestions")
+def api_category_suggestions(
+    tx_id: Optional[int] = Query(default=None),
+    merchant: Optional[str] = Query(default=None),
+    amount: Optional[float] = Query(default=None),
+    account_id: Optional[int] = Query(default=None),
+    tx_date: Optional[str] = Query(default=None),
+    limit: int = Query(default=6, ge=1, le=12),
+):
+    """
+    Returns dynamic, ranked category and `Transfer - <Account>` suggestions for a transaction
+    (or recurring draft) using:
+      1. Opposite-sign unlinked transfer candidates within ±7 days
+      2. Account mask / name / institution match in merchant text
+      3. Past transactions for the same merchant (categories & linked transfer accounts)
+      4. Matching recurring bills & automation rules
+      5. Built-in smart enrichment heuristics
+      6. Recently / frequently used categories matching the transaction sign
+    """
+    import re as _re
+
+    with get_db() as conn:
+        tx_row = None
+        if tx_id is not None:
+            tx_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),)).fetchone()
+
+        eff_account_id = int(tx_row["account_id"]) if tx_row else (int(account_id) if account_id is not None else None)
+        eff_amount = float(tx_row["amount"]) if tx_row else (float(amount) if amount is not None else None)
+        eff_date = str(tx_row["tx_date"]) if tx_row else (tx_date or None)
+        raw_text = str(tx_row["merchant_raw"] or "") if tx_row else str(merchant or "")
+        clean_text = str(tx_row["merchant_clean"] or "") if tx_row else str(merchant or "")
+        notes_text = str(tx_row["notes"] or "") if tx_row else ""
+        haystack = f"{raw_text} {clean_text} {notes_text}".strip()
+        hay_lower = haystack.lower()
+
+        open_accounts = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT a.id, a.name, a.mask, a.account_type, COALESCE(i.name, '') AS institution_name
+                FROM accounts a
+                LEFT JOIN institutions i ON i.id = a.institution_id
+                WHERE COALESCE(a.is_closed, 0) = 0
+                ORDER BY a.name ASC
+                """
+            ).fetchall()
+        ]
+        acct_by_id = {int(a["id"]): a for a in open_accounts}
+
+        cat_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT c.id, c.name, c.budget_bucket, COALESCE(g.name, '') AS group_name, COALESCE(g.section, 'expense') AS section
+                FROM categories c
+                LEFT JOIN category_groups g ON g.id = c.group_id
+                """
+            ).fetchall()
+        ]
+        cat_by_id = {int(c["id"]): c for c in cat_rows}
+
+        scored: Dict[str, Dict[str, Any]] = {}
+
+        def _add_suggestion(
+            key: str,
+            item_type: str,
+            score: float,
+            reason: str,
+            *,
+            category_id: Optional[int] = None,
+            transfer_account_id: Optional[int] = None,
+        ) -> None:
+            if item_type == "transfer_account":
+                if transfer_account_id is None or int(transfer_account_id) == eff_account_id:
+                    return
+                acct = acct_by_id.get(int(transfer_account_id))
+                if not acct:
+                    return
+                label = f"Transfer - {acct['name']}" + (f" ··{acct['mask']}" if acct.get("mask") else "")
+                payload = {
+                    "type": "transfer_account",
+                    "transfer_account_id": int(transfer_account_id),
+                    "label": label,
+                    "group_name": "Transfer",
+                    "reason": reason,
+                    "score": round(score, 2),
+                }
+            else:
+                if category_id is None:
+                    return
+                cat = cat_by_id.get(int(category_id))
+                if not cat:
+                    return
+                payload = {
+                    "type": "category",
+                    "category_id": int(category_id),
+                    "label": cat["name"],
+                    "group_name": cat["group_name"],
+                    "budget_bucket": cat["budget_bucket"],
+                    "reason": reason,
+                    "score": round(score, 2),
+                }
+            existing = scored.get(key)
+            if existing is None or payload["score"] > existing["score"]:
+                scored[key] = payload
+
+        # 1. Opposite-sign unlinked transfer peer within ±7 days
+        if eff_amount is not None and abs(eff_amount) > 0.01 and eff_date and eff_account_id is not None:
+            target_signed = round(-eff_amount, 2)
+            peers = conn.execute(
+                """
+                SELECT account_id, tx_date
+                FROM transactions
+                WHERE account_id != ?
+                  AND COALESCE(is_split_parent, 0) = 0
+                  AND is_hidden = 0
+                  AND transfer_peer_tx_id IS NULL
+                  AND ABS(amount - ?) < 0.02
+                  AND ABS(julianday(tx_date) - julianday(?)) <= 7
+                ORDER BY ABS(julianday(tx_date) - julianday(?)) ASC
+                LIMIT 3
+                """,
+                (eff_account_id, target_signed, eff_date, eff_date),
+            ).fetchall()
+            for p in peers:
+                aid = int(p["account_id"])
+                _add_suggestion(
+                    f"xfer:{aid}",
+                    "transfer_account",
+                    110.0,
+                    f"Matching ${abs(eff_amount):,.2f} tx",
+                    transfer_account_id=aid,
+                )
+
+        # 2. Account mask / name / institution match in merchant text
+        transfer_hint = bool(
+            _re.search(
+                r"\b(transfer|xfer|payment|autopay|epay|ach|crd|card|checking|savings|brokerage|loan|mortgage|wire|zelle|venmo|online banking)\b",
+                hay_lower,
+            )
+        )
+        if hay_lower:
+            for acct in open_accounts:
+                aid = int(acct["id"])
+                if aid == eff_account_id:
+                    continue
+                mask = str(acct.get("mask") or "").strip()
+                if len(mask) >= 3 and mask in haystack:
+                    _add_suggestion(
+                        f"xfer:{aid}",
+                        "transfer_account",
+                        102.0,
+                        f"Matches ··{mask}",
+                        transfer_account_id=aid,
+                    )
+                    continue
+                # Token overlap on account name / institution name
+                name_tokens = [
+                    tok
+                    for tok in _re.findall(r"[a-z0-9]{3,}", f"{acct['name']} {acct['institution_name']}".lower())
+                    if tok not in {"card", "account", "bank", "the", "and", "for", "credit", "debit"}
+                ]
+                hits = [tok for tok in set(name_tokens) if tok in hay_lower]
+                if len(hits) >= 2 or (len(hits) == 1 and transfer_hint):
+                    bonus = 88.0 + min(len(hits) * 4.0, 10.0) if transfer_hint else 76.0
+                    _add_suggestion(
+                        f"xfer:{aid}",
+                        "transfer_account",
+                        bonus,
+                        "Matches account",
+                        transfer_account_id=aid,
+                    )
+
+        # 3. Past transactions for the same merchant
+        norm_clean = clean_text.strip().lower()
+        norm_raw = raw_text.strip().lower()
+        # Also extract a compact prefix (first 16 chars) for noisy statement strings
+        raw_prefix = norm_raw[:18].strip() if len(norm_raw) >= 6 else ""
+        if norm_clean or norm_raw:
+            excl_id = int(tx_id) if tx_id is not None else -1
+            past_rows = conn.execute(
+                """
+                SELECT category_id, transfer_account_id, COUNT(*) AS cnt, MAX(tx_date) AS last_dt
+                FROM transactions
+                WHERE id != ?
+                  AND COALESCE(is_split_parent, 0) = 0
+                  AND is_hidden = 0
+                  AND (category_id IS NOT NULL OR transfer_account_id IS NOT NULL)
+                  AND (
+                      (LOWER(TRIM(COALESCE(merchant_clean, ''))) = ? AND ? != '')
+                      OR (LOWER(TRIM(COALESCE(merchant_raw, ''))) = ? AND ? != '')
+                      OR (? != '' AND LOWER(COALESCE(merchant_raw, '')) LIKE ? || '%')
+                  )
+                GROUP BY category_id, transfer_account_id
+                ORDER BY cnt DESC, last_dt DESC
+                LIMIT 5
+                """,
+                (excl_id, norm_clean, norm_clean, norm_raw, norm_raw, raw_prefix, raw_prefix),
+            ).fetchall()
+            for r in past_rows:
+                cnt = int(r["cnt"] or 1)
+                reason = f"Used {cnt}× for merchant" if cnt > 1 else "Used before"
+                if r["transfer_account_id"] is not None:
+                    _add_suggestion(
+                        f"xfer:{int(r['transfer_account_id'])}",
+                        "transfer_account",
+                        94.0 + min(cnt, 10),
+                        reason,
+                        transfer_account_id=int(r["transfer_account_id"]),
+                    )
+                elif r["category_id"] is not None:
+                    _add_suggestion(
+                        f"cat:{int(r['category_id'])}",
+                        "category",
+                        92.0 + min(cnt, 10),
+                        reason,
+                        category_id=int(r["category_id"]),
+                    )
+
+        # 4. Matching recurring bills & automation rules
+        if haystack:
+            bills = [dict(r) for r in conn.execute("SELECT * FROM bills WHERE is_active = 1").fetchall()]
+            for b in bills:
+                pat = (b.get("match_merchant_regex") or "").strip()
+                bname = (b.get("name") or "").strip().lower()
+                matched = False
+                if pat:
+                    try:
+                        matched = bool(_re.search(pat, haystack, _re.IGNORECASE))
+                    except _re.error:
+                        matched = False
+                elif len(bname) >= 3 and bname in hay_lower:
+                    matched = True
+                if matched:
+                    if b.get("transfer_account_id") is not None:
+                        _add_suggestion(
+                            f"xfer:{int(b['transfer_account_id'])}",
+                            "transfer_account",
+                            86.0,
+                            f"Matches {b['name']}",
+                            transfer_account_id=int(b["transfer_account_id"]),
+                        )
+                    elif b.get("category_id") is not None:
+                        _add_suggestion(
+                            f"cat:{int(b['category_id'])}",
+                            "category",
+                            86.0,
+                            f"Matches {b['name']}",
+                            category_id=int(b["category_id"]),
+                        )
+
+            rules = [dict(r) for r in conn.execute("SELECT * FROM rules WHERE COALESCE(enabled, 1) = 1 ORDER BY priority ASC").fetchall()]
+            probe_tx = {
+                "merchant_raw": raw_text,
+                "merchant_clean": clean_text,
+                "account_id": eff_account_id,
+                "amount": eff_amount if eff_amount is not None else -1.0,
+            }
+            for rule in rules:
+                if rule_matches_tx(rule, probe_tx) and rule.get("set_category_id") is not None:
+                    _add_suggestion(
+                        f"cat:{int(rule['set_category_id'])}",
+                        "category",
+                        84.0,
+                        "Matches rule",
+                        category_id=int(rule["set_category_id"]),
+                    )
+
+            # 5. Built-in smart enrichment heuristics
+            enr = evaluate_transaction_enrichment(
+                conn,
+                probe_tx,
+                rules=[],
+                bills=[],
+                enable_smart_fallback=True,
+            )
+            if enr.get("category_id") is not None:
+                _add_suggestion(
+                    f"cat:{int(enr['category_id'])}",
+                    "category",
+                    70.0,
+                    "Smart match",
+                    category_id=int(enr["category_id"]),
+                )
+
+        # 6. Top recently/frequently used categories matching transaction sign (fills remaining slots)
+        want_section = "income" if (eff_amount is not None and eff_amount > 0) else "expense"
+        freq_rows = conn.execute(
+            """
+            SELECT t.category_id, COUNT(*) AS cnt
+            FROM transactions t
+            JOIN categories c ON c.id = t.category_id
+            LEFT JOIN category_groups g ON g.id = c.group_id
+            WHERE COALESCE(t.is_split_parent, 0) = 0
+              AND t.is_hidden = 0
+              AND COALESCE(t.is_transfer, 0) = 0
+              AND COALESCE(g.section, 'expense') = ?
+              AND t.tx_date >= date('now', '-90 days')
+            GROUP BY t.category_id
+            ORDER BY cnt DESC
+            LIMIT 8
+            """,
+            (want_section,),
+        ).fetchall()
+        for idx, r in enumerate(freq_rows):
+            _add_suggestion(
+                f"cat:{int(r['category_id'])}",
+                "category",
+                50.0 - idx * 2.0,
+                "Frequent",
+                category_id=int(r["category_id"]),
+            )
+
+    ranked = sorted(scored.values(), key=lambda x: (-x["score"], x["label"]))[:limit]
+    return {"suggestions": ranked}
 
 
 @app.post("/api/categories/delete-all")

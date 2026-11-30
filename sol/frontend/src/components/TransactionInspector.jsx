@@ -373,6 +373,14 @@ export default function TransactionInspector({
                   categoryId={draft.category_id}
                   transferAccountId={draft.transfer_account_id}
                   placeholder="— Uncategorized —"
+                  txContext={{
+                    id: tx.id,
+                    merchant_raw: tx.merchant_raw,
+                    merchant_clean: draft.merchant_clean || tx.merchant_clean,
+                    amount: draft.amount,
+                    account_id: draft.account_id,
+                    tx_date: draft.tx_date,
+                  }}
                   onChange={({ category_id, transfer_account_id, is_transfer }) =>
                     setDraft({
                       ...draft,

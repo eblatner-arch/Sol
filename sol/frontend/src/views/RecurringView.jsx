@@ -502,6 +502,12 @@ export default function RecurringView({
                   categoryId={draft.category_id}
                   transferAccountId={draft.transfer_account_id}
                   placeholder="None"
+                  txContext={{
+                    name: draft.name,
+                    merchant_raw: draft.match_merchant_regex || draft.name,
+                    amount: draft.expected_amount ? -Math.abs(Number(draft.expected_amount)) : undefined,
+                    account_id: draft.account_id || undefined,
+                  }}
                   onChange={({ category_id, transfer_account_id, is_transfer }) =>
                     setDraft({
                       ...draft,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.26.0
+- **Smart Category Suggestions, Standalone Swipe-to-Categorize, Portal Sheet Fix & Unreviewed Transfer Counterparts:**
+  - **Fixed Clipped Close Button in Nested Category Picker:** `SheetModal` now portals directly to `document.body` (with topmost-sheet `Escape` handling), so opening the Category Picker from inside Transaction Inspector or Edit Recurring never clips its header or close (`×`) button.
+  - **Dynamic `✨ Suggested` Categories & Transfers (`GET /api/categories/suggestions`):** The Category Picker now surfaces top ranked suggestions at the top of the list — combining matching opposite-sign transfer peers, account mask/name detection (e.g., `··3145` → `Transfer - BOA Checking`), past merchant category history, matching recurring bills/rules, smart merchant heuristics, and frequently used categories. Regular category groups also now appear ahead of the full alphabetical account list when browsing `All`.
+  - **Direct Swipe-to-Categorize Sheet:** Swiping left on any transaction (in **Transactions** or **Home**) and tapping **Cat** now immediately opens the standalone Category Picker sheet — completely bypassing the full Transaction screen and saving on tap.
+  - **Unreviewed Auto-Created Transfer Counterparts:** Manual counterpart transactions (`manual_xfer_*`) created in the other account by `Transfer - <Account>` are now created with `is_reviewed = 0` (**Needs Review**) instead of pre-reviewed.
+
 ## 1.25.1
 - **Critical MCP Server & Rules Safety Fixes:**
   - **Fixed `update_rule` Partial Update & Match-All Guardrail:** `PATCH /api/rules/{rule_id}` (and MCP `update_rule`) now performs a true partial update using `model_fields_set` so omitted fields like `match_merchant_regex`, `set_bill_id`, and `set_is_bill` are never wiped to `NULL`. Added hard validation in `api_create_rule`, `api_update_rule`, and `rule_matches_tx` rejecting/ignoring any rule with zero match criteria so a rule can never accidentally match every transaction.

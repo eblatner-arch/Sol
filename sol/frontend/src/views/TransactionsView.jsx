@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
 import { useConfirm } from '../components/ConfirmDialog';
+import { CategoryPickerSheet } from '../components/CategoryPicker';
 import SheetModal from '../components/SheetModal';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
@@ -69,8 +70,9 @@ export default function TransactionsView({
   const [dupLoading, setDupLoading] = useState(false);
   const [mergingDups, setMergingDups] = useState(false);
 
-  // Slide-Up Inspector
+  // Slide-Up Inspector & Quick Categorize Sheet
   const [inspectorState, setInspectorState] = useState(null);
+  const [quickCatTx, setQuickCatTx] = useState(null);
 
   // Manual Add Transaction Draft
   const [newTx, setNewTx] = useState(() => ({
@@ -707,6 +709,7 @@ export default function TransactionsView({
                       selected={selectedIdSet.has(tx.id)}
                       onToggleSelect={toggleSelectId}
                       onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
+                      onQuickCategorize={(t) => setQuickCatTx(t)}
                       onToggleReviewed={handleToggleReviewed}
                       onQuickHideBudget={handleQuickHideBudget}
                     />
@@ -1011,6 +1014,50 @@ export default function TransactionsView({
             )}
           </div>
         </SheetModal>
+      )}
+
+      {quickCatTx && (
+        <CategoryPickerSheet
+          title="Categorize"
+          subtitle={`${formatMoney(quickCatTx.amount, { signed: true })} · ${quickCatTx.merchant_clean || quickCatTx.merchant_raw}`}
+          categoriesTree={categoriesTree}
+          accounts={accounts}
+          excludeAccountId={quickCatTx.account_id}
+          categoryId={quickCatTx.category_id ? String(quickCatTx.category_id) : ''}
+          transferAccountId={quickCatTx.transfer_account_id ? String(quickCatTx.transfer_account_id) : ''}
+          placeholder="— Uncategorized —"
+          txContext={quickCatTx}
+          onClose={() => setQuickCatTx(null)}
+          onSelect={async ({ category_id, transfer_account_id, is_transfer }) => {
+            const target = quickCatTx;
+            try {
+              const payload = transfer_account_id
+                ? {
+                    transfer_account_id: Number(transfer_account_id),
+                    is_transfer: 1,
+                    include_transfer_in_budget: 0,
+                    include_transfer_in_reports: 0,
+                  }
+                : {
+                    category_id: category_id ? Number(category_id) : null,
+                    transfer_account_id: null,
+                    is_transfer: is_transfer ? 1 : 0,
+                  };
+              const res = await api.updateTransaction(target.id, payload);
+              if (res?.transfer?.action === 'created') {
+                notify('Transfer linked & counterpart created (Needs Review)');
+              } else if (res?.transfer?.action === 'linked') {
+                notify('Transfer linked to matching transaction');
+              } else {
+                notify('Category updated');
+              }
+              await loadTransactions();
+              if (onDataChanged) onDataChanged();
+            } catch (err) {
+              notify(err?.message || 'Failed to update category', 'error');
+            }
+          }}
+        />
       )}
 
       {inspectorState && (

@@ -355,7 +355,7 @@ def apply_transfer_to_account(
             is_hidden, exclude_from_budget, exclude_from_reports,
             include_transfer_in_budget, include_transfer_in_reports,
             tags, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 1, 1, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 0, 1, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)
         """,
         (
             tgt_acct_id,

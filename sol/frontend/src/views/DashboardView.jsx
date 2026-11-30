@@ -6,6 +6,7 @@ import {
   getGroupVisual,
   getMonthPacePercent,
 } from '../categoryMeta';
+import { CategoryPickerSheet } from '../components/CategoryPicker';
 import { NetWorthChart, PaceProgressBar } from '../components/Charts';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
@@ -38,6 +39,7 @@ export default function DashboardView({
   notify,
 }) {
   const [inspectorState, setInspectorState] = useState(null);
+  const [quickCatTx, setQuickCatTx] = useState(null);
   const [reorderMode, setReorderMode] = useState(false);
   const [optimisticGroupOrder, setOptimisticGroupOrder] = useState(null);
   const [optimisticAccountIds, setOptimisticAccountIds] = useState(null);
@@ -270,6 +272,7 @@ export default function DashboardView({
                     key={tx.id}
                     tx={tx}
                     onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
+                    onQuickCategorize={(t) => setQuickCatTx(t)}
                     onToggleReviewed={handleToggleReviewed}
                     onQuickHideBudget={async (t) => {
                       await api.updateTransaction(t.id, { exclude_from_budget: t.exclude_from_budget ? 0 : 1 });
@@ -587,6 +590,7 @@ export default function DashboardView({
                     key={tx.id}
                     tx={tx}
                     onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
+                    onQuickCategorize={(t) => setQuickCatTx(t)}
                     onToggleReviewed={handleToggleReviewed}
                   />
                 ))}
@@ -595,6 +599,49 @@ export default function DashboardView({
           </section>
         </div>
       </div>
+
+      {quickCatTx && (
+        <CategoryPickerSheet
+          title="Categorize"
+          subtitle={`${formatMoney(quickCatTx.amount, { signed: true })} · ${quickCatTx.merchant_clean || quickCatTx.merchant_raw}`}
+          categoriesTree={categoriesTree}
+          accounts={accounts}
+          excludeAccountId={quickCatTx.account_id}
+          categoryId={quickCatTx.category_id ? String(quickCatTx.category_id) : ''}
+          transferAccountId={quickCatTx.transfer_account_id ? String(quickCatTx.transfer_account_id) : ''}
+          placeholder="— Uncategorized —"
+          txContext={quickCatTx}
+          onClose={() => setQuickCatTx(null)}
+          onSelect={async ({ category_id, transfer_account_id, is_transfer }) => {
+            const target = quickCatTx;
+            try {
+              const payload = transfer_account_id
+                ? {
+                    transfer_account_id: Number(transfer_account_id),
+                    is_transfer: 1,
+                    include_transfer_in_budget: 0,
+                    include_transfer_in_reports: 0,
+                  }
+                : {
+                    category_id: category_id ? Number(category_id) : null,
+                    transfer_account_id: null,
+                    is_transfer: is_transfer ? 1 : 0,
+                  };
+              const res = await api.updateTransaction(target.id, payload);
+              if (res?.transfer?.action === 'created') {
+                notify('Transfer linked & counterpart created (Needs Review)');
+              } else if (res?.transfer?.action === 'linked') {
+                notify('Transfer linked to matching transaction');
+              } else {
+                notify('Category updated');
+              }
+              if (onRefresh) onRefresh();
+            } catch (err) {
+              notify(err?.message || 'Failed to update category', 'error');
+            }
+          }}
+        />
+      )}
 
       {inspectorState && (
         <TransactionInspector
