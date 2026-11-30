@@ -972,7 +972,9 @@ def test_recurring_occurrences_weekly_months_years_and_custom_dates(tmp_path: Pa
 
         # Check November 2026: Lawn Care (3x $50 = $150) + Property Tax ($1000) = $1150; all_recurring has all 4
         b_nov = client.get("/api/budget?month=2026-11").json()
-        nov_names = {i["name"]: i for i in b_nov["bills_section"]["items"]}
+        assert {i["name"] for i in b_nov["bills_section"]["items"]} == {"Lawn Care", "Property Tax"}
+        assert len(b_nov["bills_section"]["items"]) == 4  # Lawn Care split into 3 tiles
+        nov_names = {i["name"]: i for i in b_nov["bills_section"]["all_recurring"] if i["occurs_this_month"]}
         assert set(nov_names.keys()) == {"Lawn Care", "Property Tax"}
         assert nov_names["Lawn Care"]["occurrences_in_month"] == ["2026-11-02", "2026-11-16", "2026-11-30"]
         assert nov_names["Lawn Care"]["planned_amount"] == 150.0
@@ -984,7 +986,8 @@ def test_recurring_occurrences_weekly_months_years_and_custom_dates(tmp_path: Pa
         b_dec = client.get("/api/budget?month=2026-12").json()
         dec_names = {i["name"]: i for i in b_dec["bills_section"]["items"]}
         assert set(dec_names.keys()) == {"Lawn Care", "Pest Control"}
-        assert dec_names["Lawn Care"]["planned_amount"] == 100.0
+        assert dec_names["Lawn Care"]["planned_amount"] == 50.0  # one tile per date
+        assert sum(i["planned_amount"] for i in b_dec["bills_section"]["items"] if i["name"] == "Lawn Care") == 100.0
         assert dec_names["Pest Control"]["planned_amount"] == 120.0
         assert b_dec["waterfall"]["planned_bills_total"] == 220.0
 
@@ -3752,7 +3755,8 @@ def test_multi_day_monthly_recurring_and_february_clamping(tmp_path, monkeypatch
         ).json()["id"]
 
         b_nov = client.get("/api/budget?month=2026-11").json()
-        inc_item = next(i for i in b_nov["income_section"]["items"] if i["id"] == inc_id)
+        assert len([i for i in b_nov["income_section"]["items"] if i["id"] == inc_id]) == 2
+        inc_item = next(i for i in b_nov["bills_section"]["all_recurring"] if i["id"] == inc_id)
         assert inc_item["occurrences_in_month"] == ["2026-11-01", "2026-11-16"]
         assert inc_item["planned_amount"] == 10000.0
         assert inc_item["monthly_days"] == [1, 16]
@@ -3794,3 +3798,18 @@ def test_multi_day_monthly_recurring_and_february_clamping(tmp_path, monkeypatch
 
 
 
+
+
+def test_split_tiles_assigns_matches_per_occurrence():
+    from sol.backend.budget_service import _split_tiles
+
+    item = {
+        "id": 7, "name": "Paycheck", "flow_type": "income", "planned_amount": 10200.0,
+        "occurrences_in_month": ["2026-11-16", "2026-11-01"],
+        "_matched": [{"id": 1, "tx_date": "2026-11-01", "amount": 6700.0}],
+    }
+    tiles = _split_tiles([item])
+    assert [t["occurrence_date"] for t in tiles] == ["2026-11-01", "2026-11-16"]
+    assert tiles[0]["is_paid"] and tiles[0]["actual_paid"] == 6700.0
+    assert not tiles[1]["is_paid"] and tiles[1]["planned_amount"] == 5100.0
+    assert all("_matched" not in t for t in tiles)

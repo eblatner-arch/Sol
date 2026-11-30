@@ -314,6 +314,47 @@ def upsert_monthly_budget(
     return {"id": row_id, "month": month, "scope_type": scope_type, "planned_amount": round(float(planned_amount), 2)}
 
 
+def _split_tiles(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Expand recurring items with multiple occurrences this month into one tile per date."""
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        occ = sorted(item.get("occurrences_in_month") or [])
+        matched = sorted(item.get("_matched") or [], key=lambda t: (t["tx_date"], t["id"]))
+        if len(occ) <= 1:
+            tile = {k: v for k, v in item.items() if k != "_matched"}
+            tile["occurrence_date"] = occ[0] if occ else None
+            tile["tile_key"] = f"{item['id']}-{tile['occurrence_date'] or 'x'}"
+            out.append(tile)
+            continue
+        is_income = item.get("flow_type") == "income"
+        n = len(occ)
+        per_planned = round(float(item.get("planned_amount") or 0) / n, 2)
+        # Extra matches beyond occurrence count fold into the last tile
+        buckets: List[List[Dict[str, Any]]] = [[] for _ in range(n)]
+        for i, t in enumerate(matched):
+            buckets[min(i, n - 1)].append(t)
+        for idx, d in enumerate(occ):
+            ms = buckets[idx]
+            paid = sum(t["amount"] for t in ms if t["amount"] > 0) if is_income else sum(-t["amount"] for t in ms)
+            tile = {k: v for k, v in item.items() if k != "_matched"}
+            tile.update(
+                {
+                    "occurrence_date": d,
+                    "occurrence_index": idx + 1,
+                    "occurrence_total": n,
+                    "tile_key": f"{item['id']}-{d}",
+                    "planned_amount": per_planned,
+                    "actual_paid": round(max(0.0, paid), 2),
+                    "is_paid": len(ms) > 0,
+                    "paid_date": ms[0]["tx_date"] if ms else None,
+                    "matched_tx_count": len(ms),
+                    "occurrences_in_month": [d],
+                }
+            )
+            out.append(tile)
+    return out
+
+
 def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = None) -> Dict[str, Any]:
     target_month = month or current_month_str()
     targets = _resolve_budget_targets(conn, target_month)
@@ -509,6 +550,9 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "is_transfer_bill": is_transfer_bill,
             "counts_in_budget": counts_in_budget,
             "matched_tx_count": len(matched),
+            "_matched": [
+                {"id": t["id"], "tx_date": t["tx_date"], "amount": float(t["amount"])} for t in matched
+            ],
         }
         all_recurring.append(item)
 
@@ -544,7 +588,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     remaining_recurring_income = round(remaining_recurring_income, 2)
     actual_income = round(actual_income + actual_recurring_income, 2)
     if planned_income > 0:
-        income_basis = planned_income
+        income_basis = round(max(planned_income, actual_income), 2)
     elif planned_recurring_income > 0:
         income_basis = round(max(planned_recurring_income, actual_income), 2)
     else:
@@ -734,14 +778,15 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "excluded_expense_categories_count": excluded_expense_categories_count,
         },
         "income_section": {
-            "items": recurring_income_items,
+            "items": _split_tiles(recurring_income_items),
             "planned_total": planned_recurring_income,
             "actual_received": actual_recurring_income,
             "remaining_expected": remaining_recurring_income,
         },
         "bills_section": {
-            "items": bills_checklist,
-            "all_recurring": all_recurring,
+            "items": _split_tiles(bills_checklist),
+            "all_recurring": [{k: v for k, v in r.items() if k != "_matched"} for r in all_recurring],
+            "all_recurring_tiles": _split_tiles(all_recurring),
             "monthly_average_total": round(monthly_avg_recurring, 2),
             "adhoc_bill_transactions": unlinked_bill_txs,
             "adhoc_bills_paid": adhoc_bills_paid,

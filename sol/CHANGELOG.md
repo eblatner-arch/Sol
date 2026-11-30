@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.31.1
+
+- Budget income now rises to actual received income when it exceeds the plan (no more stuck planned value; the income box only saves when you edit it).
+- Recurring incomes/bills/subscriptions with multiple dates in a month are split into individual tiles (Budget lists + Transactions recurring strip), each matched to its own transaction.
+
 ## 1.31.0
 - **Multi-Day Monthly Recurring Schedules (e.g. 1st & 16th) with End-of-Month Clamping:**
   - Added `monthly_days` (`1..31` multi-day list) on recurring Bills, Subscriptions, and Recurring Income across the database, budget engine, API, and MCP server (`create_recurring_bill` / `update_recurring_bill`).

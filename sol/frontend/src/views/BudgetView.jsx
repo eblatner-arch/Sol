@@ -25,6 +25,7 @@ export default function BudgetView({
   if (!budget) return null;
 
   const wf = budget.waterfall || {};
+  const fmtDay = (iso) => new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   const recurringIncome = budget.income_section?.items || [];
   const receivedIncomeCount = recurringIncome.filter((i) => i.is_paid).length;
   const bills = budget.bills_section?.items || [];
@@ -185,8 +186,11 @@ export default function BudgetView({
                 key={`inc-${month}-${wf.planned_income}-${wf.income_basis}`}
                 type="number"
                 step="50"
-                defaultValue={wf.planned_income || wf.income_basis || wf.actual_income || 0}
-                onBlur={(e) => saveTarget('income', e.target.value, { bucket_name: 'income' })}
+                defaultValue={Math.round(wf.income_basis || wf.planned_income || wf.actual_income || 0)}
+                onBlur={(e) => {
+                  const shown = Math.round(wf.income_basis || wf.planned_income || wf.actual_income || 0);
+                  if (Number(e.target.value) !== shown) saveTarget('income', e.target.value, { bucket_name: 'income' });
+                }}
                 onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                 className="inline-input num"
                 style={{ width: 82, fontWeight: 800, fontSize: 16, padding: '1px 4px', color: 'var(--accent-income)' }}
@@ -271,7 +275,7 @@ export default function BudgetView({
             <div style={{ borderTop: '1px solid var(--border-hairline)' }}>
               {recurringIncome.map((inc) => (
                 <div
-                  key={`inc-${inc.id}`}
+                  key={`inc-${inc.tile_key || inc.id}`}
                   className="tx-feed-row"
                   style={{ padding: '9px 16px' }}
                   onClick={() => onNavigate('recurring')}
@@ -285,7 +289,7 @@ export default function BudgetView({
                         {inc.name}
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                        {inc.is_paid ? 'Received' : 'Expected'} · {inc.occurrence_label || 'Monthly'}
+                        {inc.is_paid ? 'Received' : 'Expected'} · {inc.occurrence_date ? fmtDay(inc.occurrence_date) : (inc.occurrence_label || 'Monthly')}
                         {inc.account_name ? ` · ${inc.account_name}` : ''}
                       </div>
                     </div>
@@ -347,7 +351,7 @@ export default function BudgetView({
             ) : (
               bills.map((b) => (
                 <div
-                  key={b.id}
+                  key={b.tile_key || b.id}
                   className="tx-feed-row"
                   style={{ padding: '9px 16px' }}
                   onClick={() => onNavigate('recurring')}
@@ -359,7 +363,7 @@ export default function BudgetView({
                     <span style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {b.name}
                     </span>
-                    <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{b.occurrence_label}</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{b.occurrence_date ? fmtDay(b.occurrence_date) : b.occurrence_label}</span>
                   </div>
                   <span className={`num ${b.is_paid ? 'amt-positive' : ''}`} style={{ fontWeight: 700, fontSize: 13.5 }}>
                     {formatMoney(b.is_paid ? b.actual_paid : b.planned_amount)}

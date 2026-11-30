@@ -677,7 +677,7 @@ export default function TransactionsView({
 
       {/* Horizontal Scrolling Recurring Strip (filtered by selected account) */}
       {(() => {
-        const allRec = budget?.bills_section?.all_recurring || [];
+        const allRec = budget?.bills_section?.all_recurring_tiles || budget?.bills_section?.all_recurring || [];
         const railItems = allRec
           .filter((item) => item.occurs_this_month || item.matched_tx_count > 0)
           .filter((item) => {
@@ -725,7 +725,7 @@ export default function TransactionsView({
                 const firstDate = (item.occurrences_in_month || [])[0];
                 return (
                   <div
-                    key={`rail-${item.id}`}
+                    key={`rail-${item.tile_key || item.id}`}
                     role="button"
                     tabIndex={0}
                     className={`recurring-rail-card ${item.is_paid && !item.is_skipped ? 'is-paid' : ''} ${item.is_skipped ? 'is-skipped' : ''}`}
@@ -777,7 +777,7 @@ export default function TransactionsView({
                           textDecoration: item.is_skipped ? 'line-through' : 'none',
                         }}
                       >
-                        {formatMoney(item.planned_amount || item.expected_amount)}
+                        {formatMoney(item.is_paid && item.actual_paid > 0 ? item.actual_paid : (item.planned_amount || item.expected_amount))}
                       </span>
                       {!item.is_paid && (
                         <button
