@@ -15,11 +15,14 @@ const DEFAULT_ACCOUNT_GROUP_ORDER = [
   'Cash & Banking',
   'Credit Cards',
   'Investments & Retirement',
-  'Real Estate & Loans',
+  'Real Estate & Assets',
+  'Loans & Mortgages',
   'Other Accounts',
 ];
 
 function opensBalanceHistory(acct) {
+  // Always open Transactions if the account has transactions; only open the balance graph when empty
+  if (Number(acct.tx_count || 0) > 0) return false;
   return (
     acct.account_type === 'investment' ||
     acct.account_type === 'asset' ||
@@ -236,9 +239,6 @@ export default function DashboardView({
                   Assets <span className="num amt-positive">{formatMoney(netWorth?.current_assets || 0, { decimals: 0 })}</span> · Liabilities <span className="num">{formatMoney(netWorth?.current_liabilities || 0, { decimals: 0 })}</span>
                 </p>
               </div>
-              <button type="button" className="btn btn-sm" onClick={() => onNavigate('checkin')}>
-                ⚡ 30s Check-In
-              </button>
             </div>
             <div className="panel-body">
               <NetWorthChart points={netWorth?.points || []} />
@@ -426,25 +426,20 @@ export default function DashboardView({
                 {groupedEntries.map(([groupTitle, list], groupIdx) => {
                   const sum = list.reduce((acc, a) => acc + Number(a.current_balance || 0), 0);
                   const isInvestmentGroup = groupTitle === 'Investments & Retirement';
-                  const propertyAccountsInGroup = list.filter(
-                    (a) => Boolean((a.zillow_zpid || '').trim()) || a.account_type === 'asset'
-                  );
+                  const isRealEstateGroup = groupTitle === 'Real Estate & Assets';
+                  const isLoansGroup = groupTitle === 'Loans & Mortgages';
                   const showGroupGraph =
-                    !reorderMode &&
-                    (isInvestmentGroup ||
-                      (groupTitle === 'Real Estate & Loans' && propertyAccountsInGroup.length > 0));
+                    !reorderMode && (isInvestmentGroup || isRealEstateGroup || isLoansGroup);
 
                   const openGroupGraph = () => {
-                    if (isInvestmentGroup) {
-                      if (list.length === 1) {
-                        onNavigate('account_history', { account_id: list[0].id });
-                      } else {
-                        onNavigate('account_history', { group: 'investments' });
-                      }
-                    } else if (propertyAccountsInGroup.length === 1) {
-                      onNavigate('account_history', { account_id: propertyAccountsInGroup[0].id });
-                    } else {
+                    if (list.length === 1) {
+                      onNavigate('account_history', { account_id: list[0].id });
+                    } else if (isInvestmentGroup) {
+                      onNavigate('account_history', { group: 'investments' });
+                    } else if (isRealEstateGroup) {
                       onNavigate('account_history', { group: 'zillow' });
+                    } else {
+                      onNavigate('account_history', { group: 'loans' });
                     }
                   };
 

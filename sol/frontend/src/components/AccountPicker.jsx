@@ -6,7 +6,8 @@ const GROUP_ORDER = [
   'Cash & Banking',
   'Credit Cards',
   'Investments & Retirement',
-  'Real Estate & Loans',
+  'Real Estate & Assets',
+  'Loans & Mortgages',
   'Other Accounts',
 ];
 
@@ -15,7 +16,8 @@ function typeFilterKey(acct) {
   if (grp === 'Cash & Banking') return 'cash';
   if (grp === 'Credit Cards') return 'credit';
   if (grp === 'Investments & Retirement') return 'investments';
-  if (grp === 'Real Estate & Loans') return 'loans';
+  if (grp === 'Real Estate & Assets') return 'real_estate';
+  if (grp === 'Loans & Mortgages') return 'loans';
   return 'other';
 }
 
@@ -135,6 +137,7 @@ export default function AccountPicker({
                   ['cash', 'Cash'],
                   ['credit', 'Credit'],
                   ['investments', 'Invest'],
+                  ['real_estate', 'Real Estate'],
                   ['loans', 'Loans'],
                 ].map(([key, label]) => (
                   <button

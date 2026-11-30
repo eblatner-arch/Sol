@@ -382,16 +382,22 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         skipped_bill_ids = set()
 
     bills_checklist: List[Dict[str, Any]] = []
+    recurring_income_items: List[Dict[str, Any]] = []
     all_recurring: List[Dict[str, Any]] = []
     planned_bills_total = 0.0
     actual_bills_paid = 0.0
     remaining_unpaid_bills = 0.0
     monthly_avg_recurring = 0.0
+    planned_recurring_income = 0.0
+    actual_recurring_income = 0.0
+    remaining_recurring_income = 0.0
 
     for b_row in bill_rows:
         b = enrich_bill_metadata(dict(b_row))
         bid = int(b["id"])
         is_skipped = bid in skipped_bill_ids
+        flow_type = (b.get("flow_type") or "expense").strip().lower()
+        is_income_bill = flow_type == "income"
         occurrences = get_bill_occurrences_in_month(b, target_month)
         occurs_this_month = len(occurrences) > 0
         override_amt = targets.get(("bill", 0, 0, bid, ""))
@@ -401,7 +407,10 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             planned_amt = round(float(b["expected_amount"]) * len(occurrences), 2)
 
         matched = bill_txs_by_bill_id.get(bid, [])
-        paid_amt = round(max(0.0, sum(-float(t["amount"]) for t in matched)), 2)
+        if is_income_bill:
+            paid_amt = round(max(0.0, sum(float(t["amount"]) for t in matched if float(t["amount"]) > 0)), 2)
+        else:
+            paid_amt = round(max(0.0, sum(-float(t["amount"]) for t in matched)), 2)
         is_paid = (len(matched) >= len(occurrences)) if occurs_this_month else (len(matched) > 0)
 
         bill_exclude_budget = bool(b.get("exclude_from_budget"))
@@ -409,7 +418,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         bill_include_xfer_budget = bool(b.get("include_transfer_in_budget"))
         bill_include_xfer_reports = bool(b.get("include_transfer_in_reports"))
 
-        is_transfer_bill = (
+        is_transfer_bill = (not is_income_bill) and (
             b.get("transfer_account_id") is not None
             or (b.get("category_bucket") == "transfer")
             or (
@@ -422,12 +431,13 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             (not is_transfer_bill) or bill_include_xfer_budget or tx_opted_in_budget
         )
 
-        if counts_in_budget:
+        if counts_in_budget and not is_income_bill:
             monthly_avg_recurring += float(b["monthly_equivalent"])
 
         item = {
             "id": bid,
             "name": b["name"],
+            "flow_type": "income" if is_income_bill else "expense",
             "expected_amount": float(b["expected_amount"]),
             "planned_amount": planned_amt,
             "actual_paid": paid_amt,
@@ -465,7 +475,20 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         }
         all_recurring.append(item)
 
-        if (occurs_this_month or len(matched) > 0) and counts_in_budget:
+        if is_income_bill:
+            if (occurs_this_month or len(matched) > 0) and counts_in_budget:
+                if is_skipped:
+                    if paid_amt > 0:
+                        planned_recurring_income += paid_amt
+                        actual_recurring_income += paid_amt
+                        recurring_income_items.append(item)
+                else:
+                    planned_recurring_income += planned_amt
+                    actual_recurring_income += paid_amt
+                    if not is_paid and planned_amt > paid_amt:
+                        remaining_recurring_income += round(planned_amt - paid_amt, 2)
+                    recurring_income_items.append(item)
+        elif (occurs_this_month or len(matched) > 0) and counts_in_budget:
             if is_skipped:
                 if paid_amt > 0:
                     planned_bills_total += paid_amt
@@ -477,6 +500,18 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
                 if not is_paid and planned_amt > paid_amt:
                     remaining_unpaid_bills += round(planned_amt - paid_amt, 2)
                 bills_checklist.append(item)
+
+    # Fold received recurring income into actual_income, and use recurring income as basis if no manual override
+    planned_recurring_income = round(planned_recurring_income, 2)
+    actual_recurring_income = round(actual_recurring_income, 2)
+    remaining_recurring_income = round(remaining_recurring_income, 2)
+    actual_income = round(actual_income + actual_recurring_income, 2)
+    if planned_income > 0:
+        income_basis = planned_income
+    elif planned_recurring_income > 0:
+        income_basis = round(max(planned_recurring_income, actual_income), 2)
+    else:
+        income_basis = actual_income
 
     adhoc_bills_paid = round(max(0.0, sum(-float(t["amount"]) for t in unlinked_bill_txs)), 2)
     if adhoc_bills_paid > 0:
@@ -623,13 +658,9 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     flex_categories_spent = round(flex_categories_spent + uncategorized_non_bill_spent, 2)
     uncategorized_non_bill_spent = round(uncategorized_non_bill_spent, 2)
 
-    flex_pool_override = targets.get(("bucket", 0, 0, 0, "flex"))
-    flex_pool_planned = round(
-        flex_pool_override if (flex_pool_override is not None and flex_pool_override > 0) else flex_categories_planned,
-        2,
-    )
-
-    total_category_planned = round(fixed_categories_planned + flex_pool_planned, 2)
+    # Always compute Budgeted directly from the budgeted categories/groups in the spending plan below
+    flex_pool_planned = flex_categories_planned
+    total_category_planned = round(fixed_categories_planned + flex_categories_planned, 2)
     total_category_spent = round(fixed_categories_spent + flex_categories_spent, 2)
     total_all_spent = round(actual_bills_paid + total_category_spent + other_unplanned_spent, 2)
     left_to_budget = round(available_after_bills - total_category_planned, 2)
@@ -640,6 +671,9 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         "waterfall": {
             "planned_income": planned_income,
             "actual_income": actual_income,
+            "planned_recurring_income": planned_recurring_income,
+            "actual_recurring_income": actual_recurring_income,
+            "remaining_recurring_income": remaining_recurring_income,
             "income_basis": round(income_basis, 2),
             "planned_bills_total": planned_bills_total,
             "actual_bills_paid": actual_bills_paid,
@@ -661,6 +695,12 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "net_cash_flow_actual": net_cash_flow_actual,
             "total_expense_categories_count": total_expense_categories_count,
             "excluded_expense_categories_count": excluded_expense_categories_count,
+        },
+        "income_section": {
+            "items": recurring_income_items,
+            "planned_total": planned_recurring_income,
+            "actual_received": actual_recurring_income,
+            "remaining_expected": remaining_recurring_income,
         },
         "bills_section": {
             "items": bills_checklist,

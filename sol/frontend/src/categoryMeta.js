@@ -87,9 +87,10 @@ export function getAccountGroupLabel(accountType = '') {
       return 'Credit Cards';
     case 'investment':
       return 'Investments & Retirement';
-    case 'loan':
     case 'asset':
-      return 'Real Estate & Loans';
+      return 'Real Estate & Assets';
+    case 'loan':
+      return 'Loans & Mortgages';
     default:
       return 'Other Accounts';
   }

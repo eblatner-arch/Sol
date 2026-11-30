@@ -14,6 +14,7 @@ export default function BudgetView({
   onNavigate,
 }) {
   const confirm = useConfirm();
+  const [incomeExpanded, setIncomeExpanded] = useState(false);
   const [billsExpanded, setBillsExpanded] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(false);
   const [showNewGroupSheet, setShowNewGroupSheet] = useState(false);
@@ -24,6 +25,8 @@ export default function BudgetView({
   if (!budget) return null;
 
   const wf = budget.waterfall || {};
+  const recurringIncome = budget.income_section?.items || [];
+  const receivedIncomeCount = recurringIncome.filter((i) => i.is_paid).length;
   const bills = budget.bills_section?.items || [];
   const adhocBills = budget.bills_section?.adhoc_bill_transactions || [];
   const expenseGroups = budget.expense_groups || [];
@@ -179,10 +182,10 @@ export default function BudgetView({
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
               <span style={{ fontSize: 13, color: 'var(--ink-muted)' }}>$</span>
               <input
-                key={`inc-${month}-${wf.planned_income}-${wf.actual_income}`}
+                key={`inc-${month}-${wf.planned_income}-${wf.income_basis}`}
                 type="number"
                 step="50"
-                defaultValue={wf.planned_income || wf.actual_income || 0}
+                defaultValue={wf.planned_income || wf.income_basis || wf.actual_income || 0}
                 onBlur={(e) => saveTarget('income', e.target.value, { bucket_name: 'income' })}
                 onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                 className="inline-input num"
@@ -224,6 +227,78 @@ export default function BudgetView({
           <div style={{ width: `${pctSavings}%`, background: 'var(--accent-income)', borderRadius: 999 }} title="Unallocated / Savings" />
         </div>
       </section>
+
+      {/* 1b. Collapsible Recurring Income Strip */}
+      {recurringIncome.length > 0 && (
+        <section className="panel">
+          <div
+            style={{
+              padding: '11px 16px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              cursor: 'pointer',
+            }}
+            onClick={() => setIncomeExpanded((v) => !v)}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{incomeExpanded ? '▾' : '▸'}</span>
+              <span style={{ fontWeight: 750, fontSize: 14 }}>Recurring Income</span>
+              <span className="badge badge-income" style={{ fontSize: 11 }}>
+                {receivedIncomeCount}/{recurringIncome.length} received
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="num amt-positive" style={{ fontWeight: 750, fontSize: 14 }}>
+                +{formatMoney(wf.planned_recurring_income || 0, { decimals: 0 })}
+              </span>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                style={{ padding: '4px 9px', fontSize: 11.5 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onNavigate('recurring');
+                }}
+              >
+                Manage
+              </button>
+            </div>
+          </div>
+
+          {incomeExpanded && (
+            <div style={{ borderTop: '1px solid var(--border-hairline)' }}>
+              {recurringIncome.map((inc) => (
+                <div
+                  key={`inc-${inc.id}`}
+                  className="tx-feed-row"
+                  style={{ padding: '9px 16px' }}
+                  onClick={() => onNavigate('recurring')}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <span style={{ color: inc.is_paid ? 'var(--accent-income)' : 'var(--ink-muted)', fontWeight: 800 }}>
+                      {inc.is_paid ? '✓' : '○'}
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 650, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {inc.name}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                        {inc.is_paid ? 'Received' : 'Expected'} · {inc.occurrence_label || 'Monthly'}
+                        {inc.account_name ? ` · ${inc.account_name}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="num amt-positive" style={{ fontWeight: 750, fontSize: 13.5 }}>
+                    +{formatMoney(inc.is_paid && inc.actual_paid > 0 ? inc.actual_paid : inc.planned_amount)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 2. Compact Collapsible Recurring Strip */}
       <section className="panel">

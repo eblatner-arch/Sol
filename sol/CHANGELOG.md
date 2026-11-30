@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.29.0
+- **Critical Transactions Screen Fix, Separate Real Estate & Loans, Smart Account Clicks, Recurring Income, & Budget Cleanup:**
+  - **Fixed Blank / Locked Transactions Screen:** Fixed a `ReferenceError` in `App.jsx` (`budget={dashboard?.budget}`) that crashed the Transactions tab in `v1.27.0`/`v1.28.0`.
+  - **Separated Real Estate from Loans:** Split `Real Estate & Loans` into two dedicated account groups — **Real Estate & Assets** and **Loans & Mortgages** — across Home, Account Picker, and saved group ordering (with seamless migration of existing saved order).
+  - **Open Transactions When Account Has Transactions:** Accounts (including loans) now include `tx_count` and only navigate to the Balance History graph when they have **0 transactions**; any account with transactions opens its Transactions view.
+  - **Fixed Phantom `$3,000` Budgeted Total:** Removed the legacy uneditable `bucket='flex'` override in `budget_service.py` so **Budgeted** always equals the exact sum of the budgeted categories & groups below.
+  - **Removed `⚡ 30s Check-In` Button:** Removed the top-right Check-In shortcut from the Household Net Worth card on Home.
+  - **Recurring Income in Budget & Recurring:** Added `flow_type` (`expense` | `income`) to recurring schedules so you can track recurring paychecks/deposits, auto-match positive deposits, filter by **Income** in Recurring, and see **Recurring Income** directly in the Spending Plan’s Income section.
+
 ## 1.28.0
 - **User-Friendly Rules (`Contains`, `Exact Match`, `Does Not Contain`) & Unified Searchable Category + Account Pickers Everywhere:**
   - **User-Friendly Rule Matching (`match_type` + `exclude_merchant_contains`):** Rules now support **Contains**, **Exact Match**, and **Regex (Advanced)** plus an optional **Does Not Contain** field (supports comma-separated exclusions, e.g., `Contains: Tesla` + `Does Not Contain: subscription` matches `Tesla` and `Tesla Supercharger` without matching `Tesla Subscription`). Existing regex rules remain 100% compatible.

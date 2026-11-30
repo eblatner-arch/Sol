@@ -2396,8 +2396,14 @@ def test_account_group_ordering_and_balance_history_graphs(tmp_path, monkeypatch
         r_ord = client.post("/api/accounts/group-order", json={"group_order": custom_order})
         assert r_ord.status_code == 200
         saved_order = r_ord.json()["group_order"]
-        assert saved_order[:4] == custom_order
-        assert saved_order[4] == "Other Accounts"
+        assert saved_order == [
+            "Investments & Retirement",
+            "Cash & Banking",
+            "Real Estate & Assets",
+            "Loans & Mortgages",
+            "Credit Cards",
+            "Other Accounts",
+        ]
 
         dash = client.get("/api/dashboard").json()
         assert dash["account_group_order"] == saved_order
@@ -3582,6 +3588,81 @@ def test_user_friendly_rules_contains_exact_and_exclude(tmp_path, monkeypatch):
         assert r1_row["match_type"] == "contains"
         assert r1_row["exclude_merchant_contains"] == "subscription, insurance"
         assert r1_row["set_merchant"] == "Tesla Supercharger"
+
+
+def test_recurring_income_no_phantom_flex_budget_and_account_tx_count(tmp_path, monkeypatch):
+    """
+    Verifies v1.29.0 fixes & features:
+    1. Stale `bucket='flex'` override ($3,000) no longer inflates `total_category_planned`.
+    2. Recurring Income (`flow_type='income'`) appears in `income_section`, feeds `income_basis`,
+       and auto-matches positive deposit transactions.
+    3. Accounts include `tx_count` so loans with transactions open Transactions instead of the graph.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = tmp_path / "sol_v129.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        chk = client.post(
+            "/api/accounts",
+            json={"name": "Checking", "account_type": "checking", "initial_balance": 2000},
+        ).json()["id"]
+        loan = client.post(
+            "/api/accounts",
+            json={"name": "Tesla Loan", "account_type": "loan", "tracking_mode": "balance_only", "initial_balance": -9000},
+        ).json()["id"]
+
+        # Seed a stale orphaned flex pool override ($3,000)
+        client.put(
+            "/api/budget/target",
+            json={"month": "2026-12", "scope_type": "bucket", "bucket_name": "flex", "planned_amount": 3000.0},
+        )
+
+        # Create recurring income (Paycheck $5,000 on 15th)
+        inc_id = client.post(
+            "/api/bills",
+            json={
+                "name": "Acme Payroll",
+                "expected_amount": 5000.0,
+                "due_day": 15,
+                "flow_type": "income",
+                "account_id": chk,
+                "match_merchant_regex": "acme payroll",
+            },
+        ).json()["id"]
+
+        b1 = client.get("/api/budget?month=2026-12").json()
+        # No phantom $3,000!
+        assert b1["waterfall"]["total_category_planned"] == 0.0
+        # Recurring income shows up in income_section and sets income_basis
+        assert b1["waterfall"]["planned_recurring_income"] == 5000.0
+        assert b1["waterfall"]["income_basis"] == 5000.0
+        assert b1["waterfall"]["planned_bills_total"] == 0.0
+        assert len(b1["income_section"]["items"]) == 1
+        assert b1["income_section"]["items"][0]["id"] == inc_id
+        assert b1["income_section"]["items"][0]["is_paid"] is False
+
+        # Positive deposit auto-matches the recurring income item
+        client.post(
+            "/api/transactions",
+            json={"account_id": chk, "tx_date": "2026-12-15", "amount": 5000.0, "merchant_raw": "ACME PAYROLL DIRECT DEP"},
+        )
+        b2 = client.get("/api/budget?month=2026-12").json()
+        assert b2["income_section"]["items"][0]["is_paid"] is True
+        assert b2["waterfall"]["actual_income"] == 5000.0
+
+        # Account tx_count reflects actual transactions (loan has 0 -> then 1 after adding a payment)
+        accts1 = {a["id"]: a for a in client.get("/api/accounts").json()["accounts"]}
+        assert accts1[loan]["tx_count"] == 0
+        client.post(
+            "/api/transactions",
+            json={"account_id": loan, "tx_date": "2026-12-01", "amount": 400.0, "merchant_raw": "Loan Payment"},
+        )
+        accts2 = {a["id"]: a for a in client.get("/api/accounts").json()["accounts"]}
+        assert accts2[loan]["tx_count"] == 1
 
 
 

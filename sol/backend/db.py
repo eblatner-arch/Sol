@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS bills (
     match_merchant_regex TEXT,
     is_autopay INTEGER DEFAULT 1,
     is_subscription INTEGER DEFAULT 0,   -- 0 = Bill, 1 = Subscription
+    flow_type TEXT NOT NULL DEFAULT 'expense', -- 'expense' | 'income'
     exclude_from_budget INTEGER DEFAULT 0,
     exclude_from_reports INTEGER DEFAULT 0,
     include_transfer_in_budget INTEGER DEFAULT 0,
@@ -502,6 +503,7 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "include_transfer_in_budget", "INTEGER DEFAULT 0")
         _ensure_column(conn, "bills", "include_transfer_in_reports", "INTEGER DEFAULT 0")
         _ensure_column(conn, "bills", "transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
+        _ensure_column(conn, "bills", "flow_type", "TEXT NOT NULL DEFAULT 'expense'")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")

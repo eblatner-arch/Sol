@@ -190,7 +190,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.28.0",
+    version="1.29.0",
     lifespan=lifespan,
 )
 
@@ -397,6 +397,7 @@ class BillCreatePayload(BaseModel):
     match_merchant_regex: Optional[str] = None
     is_autopay: int = 1
     is_subscription: int = 0
+    flow_type: str = "expense"  # 'expense' | 'income'
     exclude_from_budget: int = 0
     exclude_from_reports: int = 0
     include_transfer_in_budget: int = 0
@@ -422,6 +423,7 @@ class BillUpdatePayload(BaseModel):
     match_merchant_regex: Optional[str] = None
     is_autopay: Optional[int] = None
     is_subscription: Optional[int] = None
+    flow_type: Optional[str] = None
     exclude_from_budget: Optional[int] = None
     exclude_from_reports: Optional[int] = None
     include_transfer_in_budget: Optional[int] = None
@@ -600,6 +602,7 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,
             ab.source AS latest_balance_source,
+            (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id AND COALESCE(t.is_split_parent, 0) = 0) AS tx_count,
             (SELECT COUNT(*) FROM deleted_external_tx_ids d WHERE d.account_id = a.id) AS dismissed_tx_count
         FROM accounts a
         LEFT JOIN institutions i ON i.id = a.institution_id
@@ -661,7 +664,8 @@ DEFAULT_ACCOUNT_GROUP_ORDER = [
     "Cash & Banking",
     "Credit Cards",
     "Investments & Retirement",
-    "Real Estate & Loans",
+    "Real Estate & Assets",
+    "Loans & Mortgages",
     "Other Accounts",
 ]
 
@@ -671,7 +675,11 @@ def _sanitize_account_group_order(raw_order: Optional[List[str]]) -> List[str]:
     cleaned: List[str] = []
     for item in raw_order or []:
         label = str(item or "").strip()
-        if label in allowed and label not in cleaned:
+        if label == "Real Estate & Loans":
+            for split_lbl in ("Real Estate & Assets", "Loans & Mortgages"):
+                if split_lbl not in cleaned:
+                    cleaned.append(split_lbl)
+        elif label in allowed and label not in cleaned:
             cleaned.append(label)
     for fallback in DEFAULT_ACCOUNT_GROUP_ORDER:
         if fallback not in cleaned:
@@ -2702,15 +2710,19 @@ def api_create_bill(payload: BillCreatePayload):
         except ValueError:
             pass
 
+    flow_type = (payload.flow_type or "expense").strip().lower()
+    if flow_type not in ("expense", "income"):
+        flow_type = "expense"
+
     with get_db() as conn:
         cur = conn.execute(
             """
             INSERT INTO bills (
                 name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates,
                 category_id, account_id, transfer_account_id, match_merchant_regex, is_autopay, is_subscription,
-                exclude_from_budget, exclude_from_reports, include_transfer_in_budget, include_transfer_in_reports,
+                flow_type, exclude_from_budget, exclude_from_reports, include_transfer_in_budget, include_transfer_in_reports,
                 is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -2726,6 +2738,7 @@ def api_create_bill(payload: BillCreatePayload):
                 (payload.match_merchant_regex or "").strip() or None,
                 payload.is_autopay,
                 payload.is_subscription,
+                flow_type,
                 1 if payload.exclude_from_budget else 0,
                 1 if payload.exclude_from_reports else 0,
                 1 if payload.include_transfer_in_budget else 0,
@@ -2791,6 +2804,8 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
         )
         is_autopay = payload.is_autopay if payload.is_autopay is not None else existing["is_autopay"]
         is_subscription = payload.is_subscription if payload.is_subscription is not None else existing["is_subscription"]
+        raw_flow = payload.flow_type if payload.flow_type is not None else (existing["flow_type"] or "expense")
+        flow_type = raw_flow.strip().lower() if str(raw_flow).strip().lower() in ("expense", "income") else "expense"
         exclude_from_budget = (
             int(payload.exclude_from_budget)
             if payload.exclude_from_budget is not None
@@ -2819,7 +2834,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             SET name = ?, expected_amount = ?, due_day = ?, frequency = ?, interval_count = ?,
                 anchor_date = ?, custom_dates = ?, category_id = ?, account_id = ?,
                 transfer_account_id = ?, match_merchant_regex = ?, is_autopay = ?, is_subscription = ?,
-                exclude_from_budget = ?, exclude_from_reports = ?,
+                flow_type = ?, exclude_from_budget = ?, exclude_from_reports = ?,
                 include_transfer_in_budget = ?, include_transfer_in_reports = ?,
                 is_active = ?
             WHERE id = ?
@@ -2838,6 +2853,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 match_regex,
                 is_autopay,
                 is_subscription,
+                flow_type,
                 exclude_from_budget,
                 exclude_from_reports,
                 include_transfer_in_budget,

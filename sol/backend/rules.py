@@ -193,11 +193,17 @@ def evaluate_transaction_enrichment(
                 result["tags"] = rule["set_tags"]
                 set_fields_locked.add("tags")
 
-    # Stage 2: Auto-match active recurring Bills & Subscriptions
-    if result["bill_id"] is None and "is_bill" not in set_fields_locked and float(tx["amount"]) < 0:
+    # Stage 2: Auto-match active recurring Bills, Subscriptions & Recurring Income
+    tx_amt = float(tx["amount"])
+    if result["bill_id"] is None and "is_bill" not in set_fields_locked and abs(tx_amt) > 0:
         haystack_raw = raw_str
         haystack_clean = result["merchant_clean"] or ""
         for bill in bills:
+            bill_flow = (bill.get("flow_type") or "expense").strip().lower()
+            if bill_flow == "income" and tx_amt <= 0:
+                continue
+            if bill_flow != "income" and tx_amt >= 0:
+                continue
             if bill.get("account_id") is not None and int(bill["account_id"]) != int(tx["account_id"]):
                 continue
             pattern = (bill.get("match_merchant_regex") or "").strip()

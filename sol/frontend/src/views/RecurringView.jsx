@@ -31,6 +31,7 @@ function emptyDraft() {
     custom_dates: [],
     pending_custom_date: today,
     is_subscription: 0,
+    flow_type: 'expense', // 'expense' | 'income'
     category_id: '',
     account_id: '',
     transfer_account_id: '',
@@ -55,7 +56,7 @@ export default function RecurringView({
 }) {
   const confirm = useConfirm();
   const [viewMode, setViewMode] = useState('list'); // 'list' | 'calendar'
-  const [filter, setFilter] = useState('all'); // 'all' | 'this_month' | 'bills' | 'subs'
+  const [filter, setFilter] = useState('all'); // 'all' | 'this_month' | 'bills' | 'subs' | 'income'
   const [selectedDay, setSelectedDay] = useState('');
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -66,9 +67,11 @@ export default function RecurringView({
   const monthlyAvg = budget?.bills_section?.monthly_average_total ?? wf.planned_bills_total ?? 0;
 
   const visibleItems = allRecurring.filter((item) => {
+    const isInc = (item.flow_type || 'expense') === 'income';
     if (filter === 'this_month') return item.occurs_this_month || item.matched_tx_count > 0;
-    if (filter === 'bills') return !item.is_subscription;
-    if (filter === 'subs') return Boolean(item.is_subscription);
+    if (filter === 'bills') return !isInc && !item.is_subscription;
+    if (filter === 'subs') return !isInc && Boolean(item.is_subscription);
+    if (filter === 'income') return isInc;
     return true;
   });
 
@@ -137,6 +140,7 @@ export default function RecurringView({
       custom_dates: Array.isArray(item.custom_dates) ? [...item.custom_dates] : [],
       pending_custom_date: today,
       is_subscription: item.is_subscription ? 1 : 0,
+      flow_type: item.flow_type === 'income' ? 'income' : 'expense',
       category_id: item.category_id ? String(item.category_id) : '',
       account_id: item.account_id ? String(item.account_id) : '',
       transfer_account_id: item.transfer_account_id ? String(item.transfer_account_id) : '',
@@ -190,7 +194,8 @@ export default function RecurringView({
       due_day: derivedDueDay,
       anchor_date: draft.frequency === 'custom_dates' ? null : draft.anchor_date || null,
       custom_dates: draft.frequency === 'custom_dates' ? draft.custom_dates : [],
-      is_subscription: Number(draft.is_subscription),
+      is_subscription: draft.flow_type === 'income' ? 0 : Number(draft.is_subscription),
+      flow_type: draft.flow_type === 'income' ? 'income' : 'expense',
       category_id: draft.category_id ? Number(draft.category_id) : null,
       clear_category: !draft.category_id,
       account_id: draft.account_id ? Number(draft.account_id) : null,
@@ -274,6 +279,7 @@ export default function RecurringView({
             ['this_month', `This Month (${thisMonthItems.length})`],
             ['bills', 'Bills'],
             ['subs', 'Subscriptions'],
+            ['income', 'Income'],
           ].map(([k, lbl]) => (
             <button
               key={k}
@@ -782,11 +788,21 @@ export default function RecurringView({
                 <label>Type</label>
                 <select
                   className="select"
-                  value={draft.is_subscription}
-                  onChange={(e) => setDraft({ ...draft, is_subscription: Number(e.target.value) })}
+                  value={draft.flow_type === 'income' ? 'income' : (draft.is_subscription ? 'sub' : 'bill')}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === 'income') {
+                      setDraft({ ...draft, flow_type: 'income', is_subscription: 0, is_transfer: false, transfer_account_id: '' });
+                    } else if (v === 'sub') {
+                      setDraft({ ...draft, flow_type: 'expense', is_subscription: 1 });
+                    } else {
+                      setDraft({ ...draft, flow_type: 'expense', is_subscription: 0 });
+                    }
+                  }}
                 >
-                  <option value={0}>Bill</option>
-                  <option value={1}>Subscription</option>
+                  <option value="bill">Bill (Expense)</option>
+                  <option value="sub">Subscription (Expense)</option>
+                  <option value="income">Income (Paycheck / Deposit)</option>
                 </select>
               </div>
               <div className="field">
