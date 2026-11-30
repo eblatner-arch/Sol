@@ -168,7 +168,9 @@ CREATE INDEX IF NOT EXISTS idx_deleted_ext_acct ON deleted_external_tx_ids(accou
 CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     priority INTEGER NOT NULL DEFAULT 100,
+    match_type TEXT NOT NULL DEFAULT 'regex', -- 'contains' | 'exact' | 'regex'
     match_merchant_regex TEXT,
+    exclude_merchant_contains TEXT,
     match_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     min_amount REAL,
     max_amount REAL,
@@ -506,6 +508,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "transactions", "is_reviewed", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "transfer_peer_tx_id", "INTEGER REFERENCES transactions(id) ON DELETE SET NULL")
         _ensure_column(conn, "transactions", "transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
+        _ensure_column(conn, "rules", "match_type", "TEXT NOT NULL DEFAULT 'regex'")
+        _ensure_column(conn, "rules", "exclude_merchant_contains", "TEXT")
         _ensure_column(conn, "transactions", "transfer_unlinked", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "exclude_from_budget", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "exclude_from_reports", "INTEGER DEFAULT 0")

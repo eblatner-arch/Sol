@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon } from '../categoryMeta';
+import AccountPicker from '../components/AccountPicker';
 import CategoryPicker from '../components/CategoryPicker';
 import { useConfirm } from '../components/ConfirmDialog';
 import SheetModal from '../components/SheetModal';
@@ -818,16 +819,12 @@ export default function RecurringView({
               </div>
               <div className="field">
                 <label>Account</label>
-                <select
-                  className="select"
+                <AccountPicker
+                  accounts={accounts}
                   value={draft.account_id}
-                  onChange={(e) => setDraft({ ...draft, account_id: e.target.value })}
-                >
-                  <option value="">Any Account</option>
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
-                  ))}
-                </select>
+                  placeholder="Any Account"
+                  onChange={(val) => setDraft({ ...draft, account_id: val })}
+                />
               </div>
               <div className="field">
                 <label>Auto-Match Text / Regex</label>

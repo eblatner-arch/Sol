@@ -87,6 +87,7 @@ from .providers.plaid_provider import (
 from .rules import (
     apply_rules_to_existing,
     evaluate_transaction_enrichment,
+    normalize_rule_match_type,
     preview_rule,
     validate_regex,
 )
@@ -189,7 +190,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.27.1",
+    version="1.28.0",
     lifespan=lifespan,
 )
 
@@ -522,7 +523,9 @@ class MerchantRenamePayload(BaseModel):
 
 class RulePayload(BaseModel):
     priority: int = 100
+    match_type: str = "regex"
     match_merchant_regex: Optional[str] = None
+    exclude_merchant_contains: Optional[str] = None
     match_account_id: Optional[int] = None
     min_amount: Optional[float] = None
     max_amount: Optional[float] = None
@@ -3654,27 +3657,33 @@ def _ensure_rule_has_matcher(
 
 @app.post("/api/rules")
 def api_create_rule(payload: RulePayload):
-    try:
-        validate_regex(payload.match_merchant_regex)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    match_type = normalize_rule_match_type(payload.match_type)
+    if match_type == "regex":
+        try:
+            validate_regex(payload.match_merchant_regex)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     clean_regex = (payload.match_merchant_regex or "").strip() or None
+    clean_exclude = (payload.exclude_merchant_contains or "").strip() or None
     _ensure_rule_has_matcher(clean_regex, payload.match_account_id, payload.min_amount, payload.max_amount)
 
     with get_db() as conn:
         cur = conn.execute(
             """
             INSERT INTO rules (
-                priority, match_merchant_regex, match_account_id, min_amount, max_amount,
+                priority, match_type, match_merchant_regex, exclude_merchant_contains,
+                match_account_id, min_amount, max_amount,
                 set_merchant, set_category_id, set_is_bill, set_bill_id,
                 set_is_transfer, set_is_hidden, set_exclude_from_budget,
                 set_exclude_from_reports, set_is_reviewed, set_tags, enabled
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.priority,
+                match_type,
                 clean_regex,
+                clean_exclude,
                 payload.match_account_id,
                 payload.min_amount,
                 payload.max_amount,
@@ -3701,11 +3710,6 @@ def api_create_rule(payload: RulePayload):
 @app.patch("/api/rules/{rule_id}")
 def api_update_rule(rule_id: int, payload: RulePayload):
     fields = payload.model_fields_set
-    if "match_merchant_regex" in fields:
-        try:
-            validate_regex(payload.match_merchant_regex)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     with get_db() as conn:
         existing = conn.execute("SELECT * FROM rules WHERE id = ?", (rule_id,)).fetchone()
@@ -3713,11 +3717,27 @@ def api_update_rule(rule_id: int, payload: RulePayload):
             raise HTTPException(status_code=404, detail="Rule not found")
 
         priority = payload.priority if "priority" in fields else existing["priority"]
+        match_type = (
+            normalize_rule_match_type(payload.match_type)
+            if "match_type" in fields
+            else normalize_rule_match_type(existing["match_type"])
+        )
         match_merchant_regex = (
             ((payload.match_merchant_regex or "").strip() or None)
             if "match_merchant_regex" in fields
             else existing["match_merchant_regex"]
         )
+        exclude_merchant_contains = (
+            ((payload.exclude_merchant_contains or "").strip() or None)
+            if "exclude_merchant_contains" in fields
+            else existing["exclude_merchant_contains"]
+        )
+        if match_type == "regex" and match_merchant_regex:
+            try:
+                validate_regex(match_merchant_regex)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         match_account_id = payload.match_account_id if "match_account_id" in fields else existing["match_account_id"]
         min_amount = payload.min_amount if "min_amount" in fields else existing["min_amount"]
         max_amount = payload.max_amount if "max_amount" in fields else existing["max_amount"]
@@ -3755,7 +3775,9 @@ def api_update_rule(rule_id: int, payload: RulePayload):
             """
             UPDATE rules
             SET priority = ?,
+                match_type = ?,
                 match_merchant_regex = ?,
+                exclude_merchant_contains = ?,
                 match_account_id = ?,
                 min_amount = ?,
                 max_amount = ?,
@@ -3774,7 +3796,9 @@ def api_update_rule(rule_id: int, payload: RulePayload):
             """,
             (
                 priority,
+                match_type,
                 match_merchant_regex,
+                exclude_merchant_contains,
                 match_account_id,
                 min_amount,
                 max_amount,

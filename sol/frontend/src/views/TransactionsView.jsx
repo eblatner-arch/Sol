@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import AccountPicker from '../components/AccountPicker';
+import CategoryPicker, { CategoryPickerSheet } from '../components/CategoryPicker';
 import { useConfirm } from '../components/ConfirmDialog';
-import { CategoryPickerSheet } from '../components/CategoryPicker';
 import SheetModal from '../components/SheetModal';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
@@ -643,21 +644,16 @@ export default function TransactionsView({
           <span style={{ fontSize: 13, fontWeight: 700 }}>{selectedIds.length} selected</span>
 
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <select
-              className="select"
-              style={{ padding: '5px 9px', fontSize: 12.5 }}
-              value={bulkCatId}
-              onChange={(e) => setBulkCatId(e.target.value)}
-            >
-              <option value="">Category…</option>
-              {groups.map((g) => (
-                <optgroup key={g.id} label={g.name}>
-                  {g.subcategories.map((sc) => (
-                    <option key={sc.id} value={sc.id}>{sc.name}</option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+            <CategoryPicker
+              categoriesTree={categoriesTree}
+              accounts={accounts}
+              categoryId={bulkCatId}
+              placeholder="Category…"
+              allowTransferAccounts={false}
+              showSuggestions={false}
+              compact
+              onChange={({ category_id }) => setBulkCatId(category_id)}
+            />
             <button
               type="button"
               className="btn btn-sm"
@@ -915,25 +911,25 @@ export default function TransactionsView({
             <div className="form-grid">
               <div className="field">
                 <label>Account</label>
-                <select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-                  <option value="">All Accounts</option>
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}{a.is_closed ? ' (Closed)' : ''}</option>
-                  ))}
-                </select>
+                <AccountPicker
+                  accounts={accounts}
+                  value={accountId}
+                  placeholder="All Accounts"
+                  includeClosed
+                  onChange={(val) => setAccountId(val)}
+                />
               </div>
               <div className="field">
                 <label>Category</label>
-                <select className="select" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
-                  <option value="">All Categories</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
+                <CategoryPicker
+                  categoriesTree={categoriesTree}
+                  accounts={accounts}
+                  categoryId={categoryId}
+                  placeholder="All Categories"
+                  allowTransferAccounts={false}
+                  showSuggestions={false}
+                  onChange={({ category_id }) => setCategoryId(category_id)}
+                />
               </div>
             </div>
 
@@ -1043,32 +1039,30 @@ export default function TransactionsView({
               </div>
               <div className="field">
                 <label>Account</label>
-                <select
-                  className="select"
-                  value={newTx.account_id || accounts[0]?.id || ''}
-                  onChange={(e) => setNewTx({ ...newTx, account_id: e.target.value })}
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}{a.is_closed ? ' (Closed)' : ''}</option>
-                  ))}
-                </select>
+                <AccountPicker
+                  accounts={accounts}
+                  value={newTx.account_id ? String(newTx.account_id) : (accounts[0]?.id ? String(accounts[0].id) : '')}
+                  allowClear={false}
+                  placeholder="Select Account"
+                  onChange={(val) => setNewTx({ ...newTx, account_id: val })}
+                />
               </div>
               <div className="field">
                 <label>Category</label>
-                <select
-                  className="select"
-                  value={newTx.category_id}
-                  onChange={(e) => setNewTx({ ...newTx, category_id: e.target.value })}
-                >
-                  <option value="">Auto-categorize</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
+                <CategoryPicker
+                  categoriesTree={categoriesTree}
+                  accounts={accounts}
+                  excludeAccountId={newTx.account_id || accounts[0]?.id}
+                  categoryId={newTx.category_id ? String(newTx.category_id) : ''}
+                  placeholder="Auto-categorize"
+                  allowTransferAccounts={false}
+                  txContext={{
+                    merchant_raw: newTx.merchant_raw,
+                    amount: newTx.amount ? (newTx.type === 'income' ? Math.abs(Number(newTx.amount)) : -Math.abs(Number(newTx.amount))) : undefined,
+                    account_id: newTx.account_id || accounts[0]?.id,
+                  }}
+                  onChange={({ category_id }) => setNewTx({ ...newTx, category_id })}
+                />
               </div>
             </div>
             <div className="field">

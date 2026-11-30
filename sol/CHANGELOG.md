@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.28.0
+- **User-Friendly Rules (`Contains`, `Exact Match`, `Does Not Contain`) & Unified Searchable Category + Account Pickers Everywhere:**
+  - **User-Friendly Rule Matching (`match_type` + `exclude_merchant_contains`):** Rules now support **Contains**, **Exact Match**, and **Regex (Advanced)** plus an optional **Does Not Contain** field (supports comma-separated exclusions, e.g., `Contains: Tesla` + `Does Not Contain: subscription` matches `Tesla` and `Tesla Supercharger` without matching `Tesla Subscription`). Existing regex rules remain 100% compatible.
+  - **Unified Searchable `CategoryPicker` Everywhere:** Upgraded every remaining legacy category dropdown across the entire app — **Rules Editor**, **Create Rule (Inspector)**, **Split Transaction**, **Bulk Categorize**, **Transaction Filters**, **Add Manual Transaction**, and **Merchant Rename** — to the new searchable, keyboard-aware `CategoryPicker`.
+  - **New Searchable, Grouped `AccountPicker` Everywhere:** Built `AccountPicker` matching `CategoryPicker` (grouped by Cash, Credit, Investments, Loans with search, last-4 masks, and institution names) and replaced every legacy account dropdown across **Transaction Inspector**, **Edit Recurring**, **Transaction Filters**, **Add Manual Transaction**, **Reports**, **Rules Editor**, and **CSV / Balance Imports**.
+
 ## 1.27.1
 - **Removed Auto-Generated Transfer Notes:** Auto-created transfer counterpart transactions (`manual_xfer_*`) no longer populate `"Linked transfer with <Account>"` in the Notes field (leaving Notes blank unless the source transaction already had a note).
 

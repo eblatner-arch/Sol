@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
+import AccountPicker from '../components/AccountPicker';
 import CsvAccountSetupModal from '../components/CsvAccountSetupModal';
 
 const COLUMN_FIELDS = [
@@ -406,20 +407,15 @@ export default function CheckInImportView({
           <div className="form-grid">
             <div className="field">
               <label>Account Matching Mode</label>
-              <select
-                className="select"
+              <AccountPicker
+                accounts={accounts}
                 value={targetAccountId}
-                onChange={(e) => {
-                  const val = e.target.value;
+                placeholder='Match CSV "Account" column'
+                onChange={(val) => {
                   setTargetAccountId(val);
                   if (csvFile) runPreview(csvFile, val, preset, customCols, importOpts);
                 }}
-              >
-                <option value="">Match CSV &ldquo;Account&rdquo; column (skip unknown accounts)</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>Force all rows into: {a.name}</option>
-                ))}
-              </select>
+              />
             </div>
 
             <div className="field">
@@ -841,20 +837,15 @@ export default function CheckInImportView({
           <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
             <div className="field" style={{ minWidth: 260 }}>
               <label>Account Matching Mode</label>
-              <select
-                className="select"
+              <AccountPicker
+                accounts={accounts}
                 value={balAcctId}
-                onChange={(e) => {
-                  const val = e.target.value;
+                placeholder='Match CSV "Account" column'
+                onChange={(val) => {
                   setBalAcctId(val);
                   if (balCsvFile) runBalancePreview(balCsvFile, val, accountMap);
                 }}
-              >
-                <option value="">Match CSV &ldquo;Account&rdquo; column (skip unknown accounts)</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>Force all rows into: {a.name}</option>
-                ))}
-              </select>
+              />
             </div>
             <div className="field" style={{ flex: 1, minWidth: 220 }}>
               <label>Balance History CSV File</label>

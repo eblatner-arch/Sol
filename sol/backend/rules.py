@@ -27,6 +27,14 @@ def _amount_matches(amount: float, min_amount: Optional[float], max_amount: Opti
     return True
 
 
+VALID_RULE_MATCH_TYPES = {"contains", "exact", "regex"}
+
+
+def normalize_rule_match_type(match_type: Optional[str]) -> str:
+    mt = (match_type or "regex").strip().lower()
+    return mt if mt in VALID_RULE_MATCH_TYPES else "regex"
+
+
 def rule_matches_tx(rule: Dict[str, Any], tx: Dict[str, Any]) -> bool:
     if not rule.get("enabled", 1):
         return False
@@ -52,16 +60,35 @@ def rule_matches_tx(rule: Dict[str, Any], tx: Dict[str, Any]) -> bool:
     ):
         return False
 
-    pattern = (rule.get("match_merchant_regex") or "").strip()
+    haystack_raw = tx.get("merchant_raw") or ""
+    haystack_clean = tx.get("merchant_clean") or ""
+    raw_lower = haystack_raw.lower()
+    clean_lower = haystack_clean.lower()
+
     if pattern:
-        haystack_raw = tx.get("merchant_raw") or ""
-        haystack_clean = tx.get("merchant_clean") or ""
-        try:
-            regex = re.compile(pattern, re.IGNORECASE)
-        except re.error:
-            return False
-        if not (regex.search(haystack_raw) or regex.search(haystack_clean)):
-            return False
+        match_type = normalize_rule_match_type(rule.get("match_type"))
+        if match_type == "contains":
+            needle = pattern.lower()
+            if not (needle in raw_lower or needle in clean_lower):
+                return False
+        elif match_type == "exact":
+            needle = pattern.lower()
+            if not (raw_lower.strip() == needle or clean_lower.strip() == needle):
+                return False
+        else:
+            try:
+                regex = re.compile(pattern, re.IGNORECASE)
+            except re.error:
+                return False
+            if not (regex.search(haystack_raw) or regex.search(haystack_clean)):
+                return False
+
+    exclude_raw = (rule.get("exclude_merchant_contains") or "").strip()
+    if exclude_raw:
+        terms = [t.strip().lower() for t in exclude_raw.split(",") if t.strip()]
+        for term in terms:
+            if term in raw_lower or term in clean_lower:
+                return False
 
     return True
 
@@ -211,7 +238,8 @@ def evaluate_transaction_enrichment(
 
 
 def preview_rule(conn: sqlite3.Connection, rule_payload: Dict[str, Any], limit: int = 25) -> Dict[str, Any]:
-    validate_regex(rule_payload.get("match_merchant_regex"))
+    if normalize_rule_match_type(rule_payload.get("match_type")) == "regex":
+        validate_regex(rule_payload.get("match_merchant_regex"))
     tx_rows = conn.execute(
         """
         SELECT t.*, a.name AS account_name, c.name AS category_name

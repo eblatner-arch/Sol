@@ -18,6 +18,8 @@ export function CategoryPickerSheet({
   transferAccountId = '',
   placeholder = 'Uncategorized',
   txContext = null,
+  allowTransferAccounts = true,
+  showSuggestions = true,
   zIndex = 80,
   onSelect,
   onClose,
@@ -31,13 +33,19 @@ export function CategoryPickerSheet({
 
   const openAccounts = useMemo(
     () =>
-      (accounts || [])
-        .filter((a) => !a.is_closed && String(a.id) !== String(excludeAccountId || ''))
-        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''))),
-    [accounts, excludeAccountId]
+      allowTransferAccounts
+        ? (accounts || [])
+            .filter((a) => !a.is_closed && String(a.id) !== String(excludeAccountId || ''))
+            .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')))
+        : [],
+    [accounts, excludeAccountId, allowTransferAccounts]
   );
 
   useEffect(() => {
+    if (!showSuggestions) {
+      setSuggestions([]);
+      return;
+    }
     let active = true;
     const params = { limit: 5 };
     if (txContext?.id) params.tx_id = txContext.id;
@@ -56,7 +64,11 @@ export function CategoryPickerSheet({
       .getCategorySuggestions(params)
       .then((res) => {
         if (active && Array.isArray(res?.suggestions)) {
-          setSuggestions(res.suggestions);
+          setSuggestions(
+            allowTransferAccounts
+              ? res.suggestions
+              : res.suggestions.filter((s) => s.type !== 'transfer_account')
+          );
         }
       })
       .catch(() => {
@@ -66,6 +78,8 @@ export function CategoryPickerSheet({
       active = false;
     };
   }, [
+    showSuggestions,
+    allowTransferAccounts,
     txContext?.id,
     txContext?.merchant_raw,
     txContext?.merchant_clean,
@@ -378,6 +392,9 @@ export default function CategoryPicker({
   transferAccountId = '',
   placeholder = 'Uncategorized',
   txContext = null,
+  allowTransferAccounts = true,
+  showSuggestions = true,
+  compact = false,
   onChange,
 }) {
   const [open, setOpen] = useState(false);
@@ -412,6 +429,7 @@ export default function CategoryPicker({
           textAlign: 'left',
           cursor: 'pointer',
           color: transferAccountId || categoryId ? 'var(--ink-primary)' : 'var(--ink-muted)',
+          ...(compact ? { padding: '6px 10px', fontSize: 13, minWidth: 130 } : {}),
         }}
       >
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -432,7 +450,9 @@ export default function CategoryPicker({
           transferAccountId={transferAccountId}
           placeholder={placeholder}
           txContext={txContext}
-          zIndex={80}
+          allowTransferAccounts={allowTransferAccounts}
+          showSuggestions={showSuggestions}
+          zIndex={82}
           onSelect={onChange}
           onClose={() => setOpen(false)}
         />

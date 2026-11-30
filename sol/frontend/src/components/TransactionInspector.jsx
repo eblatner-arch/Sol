@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import AccountPicker from './AccountPicker';
 import CategoryPicker from './CategoryPicker';
 import { useConfirm } from './ConfirmDialog';
 import SheetModal from './SheetModal';
@@ -58,9 +59,11 @@ export default function TransactionInspector({
   const baseToken = (tx.merchant_raw || origClean).split(/\s+#|\s+\d{3,}/)[0].trim();
   const [ruleDraft, setRuleDraft] = useState({
     priority: 25,
-    match_merchant_regex: escapeRegexLiteral(baseToken || origClean),
+    match_type: 'contains',
+    match_merchant_regex: baseToken || origClean,
+    exclude_merchant_contains: '',
     set_merchant: origClean,
-    set_category_id: tx.category_id || '',
+    set_category_id: tx.category_id ? String(tx.category_id) : '',
     set_bill_id: tx.bill_id || '',
     set_is_bill: Boolean(tx.is_bill),
     set_exclude_from_budget: Boolean(tx.exclude_from_budget),
@@ -229,7 +232,9 @@ export default function TransactionInspector({
     try {
       const res = await api.createRule({
         priority: Number(ruleDraft.priority || 50),
+        match_type: ruleDraft.match_type || 'contains',
         match_merchant_regex: ruleDraft.match_merchant_regex || null,
+        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
         set_merchant: ruleDraft.set_merchant || null,
         set_category_id: ruleDraft.set_category_id ? Number(ruleDraft.set_category_id) : null,
         set_bill_id: ruleDraft.set_bill_id ? Number(ruleDraft.set_bill_id) : null,
@@ -297,7 +302,14 @@ export default function TransactionInspector({
               className={mode === 'rule' ? 'active' : ''}
               onClick={() => {
                 setMode('rule');
-                api.previewRule({ match_merchant_regex: ruleDraft.match_merchant_regex }).then(setRulePreview).catch(() => {});
+                api
+                  .previewRule({
+                    match_type: ruleDraft.match_type || 'contains',
+                    match_merchant_regex: ruleDraft.match_merchant_regex,
+                    exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
+                  })
+                  .then(setRulePreview)
+                  .catch(() => {});
               }}
             >
               Rule
@@ -442,15 +454,13 @@ export default function TransactionInspector({
 
             <div className="field">
               <label>Account</label>
-              <select
-                className="select"
-                value={draft.account_id}
-                onChange={(e) => setDraft({ ...draft, account_id: e.target.value })}
-              >
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
-                ))}
-              </select>
+              <AccountPicker
+                accounts={accounts}
+                value={draft.account_id ? String(draft.account_id) : ''}
+                allowClear={false}
+                placeholder="Select Account"
+                onChange={(val) => setDraft({ ...draft, account_id: val })}
+              />
             </div>
 
             <div className="field">
@@ -655,24 +665,19 @@ export default function TransactionInspector({
                       }}
                       required
                     />
-                    <select
-                      className="select"
-                      value={sp.category_id}
-                      onChange={(e) => {
+                    <CategoryPicker
+                      categoriesTree={categoriesTree}
+                      accounts={accounts}
+                      categoryId={sp.category_id ? String(sp.category_id) : ''}
+                      placeholder="Category…"
+                      allowTransferAccounts={false}
+                      showSuggestions={false}
+                      onChange={({ category_id }) => {
                         const next = [...splits];
-                        next[idx] = { ...next[idx], category_id: e.target.value };
+                        next[idx] = { ...next[idx], category_id };
                         setSplits(next);
                       }}
-                    >
-                      <option value="">Category…</option>
-                      {groups.map((g) => (
-                        <optgroup key={g.id} label={g.name}>
-                          {g.subcategories.map((sc) => (
-                            <option key={sc.id} value={sc.id}>{sc.name}</option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
+                    />
                     <input
                       className="input"
                       placeholder="Memo / item"
@@ -730,13 +735,70 @@ export default function TransactionInspector({
           <form onSubmit={handleSaveRule} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="form-grid">
               <div className="field">
-                <label>Match Merchant Regex</label>
+                <label>Match Type</label>
+                <select
+                  className="select"
+                  value={ruleDraft.match_type}
+                  onChange={(e) => {
+                    const nextType = e.target.value;
+                    setRuleDraft({ ...ruleDraft, match_type: nextType });
+                    api
+                      .previewRule({
+                        match_type: nextType,
+                        match_merchant_regex: ruleDraft.match_merchant_regex,
+                        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
+                      })
+                      .then(setRulePreview)
+                      .catch(() => {});
+                  }}
+                >
+                  <option value="contains">Contains</option>
+                  <option value="exact">Exact Match</option>
+                  <option value="regex">Regex (Advanced)</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>
+                  {ruleDraft.match_type === 'exact'
+                    ? 'Merchant Equals'
+                    : ruleDraft.match_type === 'regex'
+                      ? 'Merchant Regex'
+                      : 'Merchant Contains'}
+                </label>
                 <input
-                  className="input mono"
+                  className={`input ${ruleDraft.match_type === 'regex' ? 'mono' : ''}`}
                   value={ruleDraft.match_merchant_regex}
                   onChange={(e) => setRuleDraft({ ...ruleDraft, match_merchant_regex: e.target.value })}
-                  onBlur={() => api.previewRule({ match_merchant_regex: ruleDraft.match_merchant_regex }).then(setRulePreview).catch(() => {})}
+                  onBlur={() =>
+                    api
+                      .previewRule({
+                        match_type: ruleDraft.match_type || 'contains',
+                        match_merchant_regex: ruleDraft.match_merchant_regex,
+                        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
+                      })
+                      .then(setRulePreview)
+                      .catch(() => {})
+                  }
                   required
+                />
+              </div>
+              <div className="field">
+                <label>Does Not Contain (Optional)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. subscription, insurance"
+                  value={ruleDraft.exclude_merchant_contains}
+                  onChange={(e) => setRuleDraft({ ...ruleDraft, exclude_merchant_contains: e.target.value })}
+                  onBlur={() =>
+                    api
+                      .previewRule({
+                        match_type: ruleDraft.match_type || 'contains',
+                        match_merchant_regex: ruleDraft.match_merchant_regex,
+                        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
+                      })
+                      .then(setRulePreview)
+                      .catch(() => {})
+                  }
                 />
               </div>
               <div className="field">
@@ -749,20 +811,23 @@ export default function TransactionInspector({
               </div>
               <div className="field">
                 <label>Set Category</label>
-                <select
-                  className="select"
-                  value={ruleDraft.set_category_id}
-                  onChange={(e) => setRuleDraft({ ...ruleDraft, set_category_id: e.target.value })}
-                >
-                  <option value="">Leave unchanged</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
+                <CategoryPicker
+                  categoriesTree={categoriesTree}
+                  accounts={accounts}
+                  categoryId={ruleDraft.set_category_id ? String(ruleDraft.set_category_id) : ''}
+                  placeholder="Leave unchanged"
+                  allowTransferAccounts={false}
+                  txContext={{
+                    id: tx.id,
+                    merchant_raw: tx.merchant_raw,
+                    merchant_clean: ruleDraft.set_merchant || origClean,
+                    amount: tx.amount,
+                    account_id: tx.account_id,
+                  }}
+                  onChange={({ category_id }) =>
+                    setRuleDraft({ ...ruleDraft, set_category_id: category_id })
+                  }
+                />
               </div>
               <div className="field">
                 <label>Link Recurring Bill / Sub</label>

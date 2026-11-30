@@ -1301,7 +1301,9 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "Create a transaction automation rule (optional apply_now: true to run immediately).",
         {
             "priority": {"type": "integer"},
-            "match_merchant_regex": {"type": "string"},
+            "match_type": {"type": "string", "description": "Match mode: contains | exact | regex (default regex for backward compatibility)."},
+            "match_merchant_regex": {"type": "string", "description": "Merchant text or regex pattern to match."},
+            "exclude_merchant_contains": {"type": "string", "description": "Optional comma-separated terms that must NOT appear in the merchant name."},
             "match_account_id": {"type": "integer"},
             "min_amount": {"type": "number"},
             "max_amount": {"type": "number"},
@@ -1321,11 +1323,13 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     ),
     _tool(
         "update_rule",
-        "Update an existing transaction automation rule.",
+        "Update an existing transaction automation rule (partial update — omitted fields are preserved).",
         {
             "rule_id": {"type": "integer"},
             "priority": {"type": "integer"},
+            "match_type": {"type": "string", "description": "Match mode: contains | exact | regex."},
             "match_merchant_regex": {"type": "string"},
+            "exclude_merchant_contains": {"type": "string", "description": "Optional comma-separated terms that must NOT appear in the merchant name."},
             "match_account_id": {"type": "integer"},
             "min_amount": {"type": "number"},
             "max_amount": {"type": "number"},

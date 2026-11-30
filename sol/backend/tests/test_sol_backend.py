@@ -3486,6 +3486,104 @@ def test_mcp_backup_exclude_restore_preserve_and_recurring_skip(tmp_path, monkey
         assert b_restored["waterfall"]["planned_bills_total"] == 80.0
 
 
+def test_user_friendly_rules_contains_exact_and_exclude(tmp_path, monkeypatch):
+    """
+    Verifies v1.28.0 user-friendly rules:
+    1. `match_type='contains'` + `exclude_merchant_contains='subscription, insurance'`
+       matches 'Tesla' and 'TESLA SUPERCHARGER', but NOT 'Tesla Subscription' or 'Tesla Insurance'.
+    2. `match_type='exact'` matches 'Netflix' (case-insensitive) but NOT 'Netflix.com'.
+    3. Partial PATCH preserves `match_type` and `exclude_merchant_contains`.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = tmp_path / "sol_v128_rules.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        acct = client.post(
+            "/api/accounts",
+            json={"name": "Visa", "account_type": "credit", "initial_balance": -200},
+        ).json()["id"]
+        grp = client.post("/api/category-groups", json={"name": "Custom", "section": "expense"}).json()["id"]
+        cat_charge = client.post("/api/categories", json={"group_id": grp, "name": "Custom Charging"}).json()["id"]
+        cat_sub = client.post("/api/categories", json={"group_id": grp, "name": "Custom Media"}).json()["id"]
+
+        tx_tesla = client.post(
+            "/api/transactions",
+            json={"account_id": acct, "tx_date": "2026-11-05", "amount": -18.0, "merchant_raw": "TESLA SUPERCHARGER"},
+        ).json()["id"]
+        tx_tesla_sub = client.post(
+            "/api/transactions",
+            json={"account_id": acct, "tx_date": "2026-11-06", "amount": -9.99, "merchant_raw": "Tesla Subscription"},
+        ).json()["id"]
+        tx_tesla_ins = client.post(
+            "/api/transactions",
+            json={"account_id": acct, "tx_date": "2026-11-07", "amount": -140.0, "merchant_raw": "Tesla Insurance"},
+        ).json()["id"]
+        tx_nf_exact = client.post(
+            "/api/transactions",
+            json={"account_id": acct, "tx_date": "2026-11-08", "amount": -22.99, "merchant_raw": "Netflix"},
+        ).json()["id"]
+        tx_nf_partial = client.post(
+            "/api/transactions",
+            json={
+                "account_id": acct,
+                "tx_date": "2026-11-09",
+                "amount": -22.99,
+                "merchant_raw": "Netflix.com Gift",
+                "merchant_clean": "Netflix Gift",
+            },
+        ).json()["id"]
+
+        # 1. Contains 'tesla' AND Does Not Contain 'subscription, insurance'
+        r1 = client.post(
+            "/api/rules",
+            json={
+                "priority": 10,
+                "match_type": "contains",
+                "match_merchant_regex": "tesla",
+                "exclude_merchant_contains": "subscription, insurance",
+                "set_category_id": cat_charge,
+                "apply_now": True,
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["applied"]["updated"] == 1
+        rule1_id = r1.json()["id"]
+
+        # 2. Exact match 'netflix'
+        r2 = client.post(
+            "/api/rules",
+            json={
+                "priority": 20,
+                "match_type": "exact",
+                "match_merchant_regex": "netflix",
+                "set_category_id": cat_sub,
+                "apply_now": True,
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["applied"]["updated"] == 1
+
+        txs = {t["id"]: t for t in client.get("/api/transactions?month=2026-11").json()["transactions"]}
+        assert txs[tx_tesla]["category_id"] == cat_charge
+        assert txs[tx_tesla_sub]["category_id"] is None
+        assert txs[tx_tesla_ins]["category_id"] is None
+        assert txs[tx_nf_exact]["category_id"] == cat_sub
+        assert txs[tx_nf_partial]["category_id"] is None
+
+        # 3. Partial PATCH preserves match_type & exclude_merchant_contains
+        r_patch = client.patch(f"/api/rules/{rule1_id}", json={"set_merchant": "Tesla Supercharger"})
+        assert r_patch.status_code == 200
+        rules_list = client.get("/api/rules").json()["rules"]
+        r1_row = next(r for r in rules_list if r["id"] == rule1_id)
+        assert r1_row["match_type"] == "contains"
+        assert r1_row["exclude_merchant_contains"] == "subscription, insurance"
+        assert r1_row["set_merchant"] == "Tesla Supercharger"
+
+
 
 
 

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
+import AccountPicker from '../components/AccountPicker';
 import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
+import CategoryPicker from '../components/CategoryPicker';
 import { useConfirm } from '../components/ConfirmDialog';
 import CsvAccountSetupModal from '../components/CsvAccountSetupModal';
 import GoogleDriveBackupCard from '../components/GoogleDriveBackupCard';
@@ -60,7 +62,9 @@ export default function SettingsView({
   const [editingRuleId, setEditingRuleId] = useState(null);
   const [ruleForm, setRuleForm] = useState({
     priority: 50,
+    match_type: 'contains',
     match_merchant_regex: '',
+    exclude_merchant_contains: '',
     match_account_id: '',
     min_amount: '',
     max_amount: '',
@@ -421,7 +425,9 @@ export default function SettingsView({
     e.preventDefault();
     const payload = {
       priority: Number(ruleForm.priority || 100),
+      match_type: ruleForm.match_type || 'contains',
       match_merchant_regex: ruleForm.match_merchant_regex || null,
+      exclude_merchant_contains: ruleForm.exclude_merchant_contains || null,
       match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
       min_amount: ruleForm.min_amount !== '' ? Number(ruleForm.min_amount) : null,
       max_amount: ruleForm.max_amount !== '' ? Number(ruleForm.max_amount) : null,
@@ -448,7 +454,9 @@ export default function SettingsView({
       setShowRuleForm(false);
       setRuleForm({
         priority: 50,
+        match_type: 'contains',
         match_merchant_regex: '',
+        exclude_merchant_contains: '',
         match_account_id: '',
         min_amount: '',
         max_amount: '',
@@ -474,13 +482,15 @@ export default function SettingsView({
     setShowRuleForm(true);
     setRuleForm({
       priority: r.priority ?? 50,
+      match_type: r.match_type || 'regex',
       match_merchant_regex: r.match_merchant_regex || '',
-      match_account_id: r.match_account_id || '',
+      exclude_merchant_contains: r.exclude_merchant_contains || '',
+      match_account_id: r.match_account_id ? String(r.match_account_id) : '',
       min_amount: r.min_amount ?? '',
       max_amount: r.max_amount ?? '',
       set_merchant: r.set_merchant || '',
-      set_category_id: r.set_category_id || '',
-      set_bill_id: r.set_bill_id || '',
+      set_category_id: r.set_category_id ? String(r.set_category_id) : '',
+      set_bill_id: r.set_bill_id ? String(r.set_bill_id) : '',
       set_is_bill: Boolean(r.set_is_bill),
       set_is_transfer: Boolean(r.set_is_transfer),
       set_exclude_from_budget: Boolean(r.set_exclude_from_budget),
@@ -1406,40 +1416,82 @@ export default function SettingsView({
                   />
                 </div>
                 <div className="field">
-                  <label>Match Merchant (Text or Regex)</label>
+                  <label>Match Type</label>
+                  <select
+                    className="select"
+                    value={ruleForm.match_type}
+                    onChange={(e) => setRuleForm({ ...ruleForm, match_type: e.target.value })}
+                  >
+                    <option value="contains">Contains</option>
+                    <option value="exact">Exact Match</option>
+                    <option value="regex">Regex (Advanced)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>
+                    {ruleForm.match_type === 'exact'
+                      ? 'Merchant Equals'
+                      : ruleForm.match_type === 'regex'
+                        ? 'Merchant Regex'
+                        : 'Merchant Contains'}
+                  </label>
                   <input
-                    className="input mono"
-                    placeholder="e.g. AMZN|AMAZON"
+                    className={`input ${ruleForm.match_type === 'regex' ? 'mono' : ''}`}
+                    placeholder={
+                      ruleForm.match_type === 'exact'
+                        ? 'e.g. Tesla'
+                        : ruleForm.match_type === 'regex'
+                          ? 'e.g. AMZN|AMAZON'
+                          : 'e.g. Tesla'
+                    }
                     value={ruleForm.match_merchant_regex}
                     onChange={(e) => setRuleForm({ ...ruleForm, match_merchant_regex: e.target.value })}
-                    required
+                  />
+                </div>
+                <div className="field">
+                  <label>Does Not Contain (Optional)</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. subscription, insurance"
+                    value={ruleForm.exclude_merchant_contains}
+                    onChange={(e) => setRuleForm({ ...ruleForm, exclude_merchant_contains: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Match Account (Optional)</label>
+                  <AccountPicker
+                    accounts={accounts}
+                    value={ruleForm.match_account_id}
+                    placeholder="Any Account"
+                    onChange={(val) => setRuleForm({ ...ruleForm, match_account_id: val })}
                   />
                 </div>
                 <div className="field">
                   <label>Rename Merchant To</label>
                   <input
                     className="input"
-                    placeholder="e.g. Amazon"
+                    placeholder="e.g. Tesla"
                     value={ruleForm.set_merchant}
                     onChange={(e) => setRuleForm({ ...ruleForm, set_merchant: e.target.value })}
                   />
                 </div>
                 <div className="field">
                   <label>Assign Category</label>
-                  <select
-                    className="select"
-                    value={ruleForm.set_category_id}
-                    onChange={(e) => setRuleForm({ ...ruleForm, set_category_id: e.target.value })}
-                  >
-                    <option value="">— Optional —</option>
-                    {groups.map((g) => (
-                      <optgroup key={g.id} label={g.name}>
-                        {g.subcategories.map((sc) => (
-                          <option key={sc.id} value={sc.id}>{sc.name}</option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                  <CategoryPicker
+                    categoriesTree={categoriesTree}
+                    accounts={accounts}
+                    categoryId={ruleForm.set_category_id}
+                    placeholder="— Optional —"
+                    allowTransferAccounts={false}
+                    txContext={{
+                      merchant_raw: ruleForm.match_merchant_regex,
+                      merchant_clean: ruleForm.set_merchant || ruleForm.match_merchant_regex,
+                      account_id: ruleForm.match_account_id || undefined,
+                    }}
+                    onChange={({ category_id }) =>
+                      setRuleForm({ ...ruleForm, set_category_id: category_id })
+                    }
+                  />
                 </div>
                 <div className="field">
                   <label>Link Recurring Bill</label>
@@ -1540,7 +1592,10 @@ export default function SettingsView({
                     onClick={() =>
                       api
                         .previewRule({
+                          match_type: ruleForm.match_type || 'contains',
                           match_merchant_regex: ruleForm.match_merchant_regex || null,
+                          exclude_merchant_contains: ruleForm.exclude_merchant_contains || null,
+                          match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
                           min_amount: ruleForm.min_amount !== '' ? Number(ruleForm.min_amount) : null,
                           max_amount: ruleForm.max_amount !== '' ? Number(ruleForm.max_amount) : null,
                         })
@@ -1575,16 +1630,33 @@ export default function SettingsView({
                   </tr>
                 </thead>
                 <tbody>
-                  {rules.map((r) => (
+                  {rules.map((r) => {
+                    const mt = r.match_type || 'regex';
+                    const mtLabel = mt === 'contains' ? 'Contains' : mt === 'exact' ? 'Exact' : 'Regex';
+                    return (
                     <tr key={r.id}>
                       <td className="num" style={{ fontWeight: 700 }}>#{r.priority}</td>
                       <td>
-                        <span className="mono">{r.match_merchant_regex || '*'}</span>
-                        {(r.min_amount !== null || r.max_amount !== null) && (
-                          <span className="badge badge-neutral" style={{ marginLeft: 6 }}>
-                            {r.min_amount ?? '0'}..{r.max_amount ?? '∞'}
-                          </span>
-                        )}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          {r.match_merchant_regex && (
+                            <>
+                              <span className="badge badge-neutral" style={{ fontSize: 10.5 }}>{mtLabel}</span>
+                              <span className={mt === 'regex' ? 'mono' : ''} style={{ fontWeight: 600 }}>
+                                {r.match_merchant_regex}
+                              </span>
+                            </>
+                          )}
+                          {r.exclude_merchant_contains && (
+                            <span className="badge badge-neutral" style={{ fontSize: 10.5, color: 'var(--accent-danger)' }}>
+                              Not: {r.exclude_merchant_contains}
+                            </span>
+                          )}
+                          {(r.min_amount !== null || r.max_amount !== null) && (
+                            <span className="badge badge-neutral" style={{ fontSize: 10.5 }}>
+                              {r.min_amount ?? '0'}..{r.max_amount ?? '∞'}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ fontWeight: 600 }}>{r.set_merchant || '—'}</td>
                       <td>
@@ -1610,7 +1682,8 @@ export default function SettingsView({
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1968,20 +2041,17 @@ export default function SettingsView({
             </div>
             <div className="field">
               <label>Set Category on Matching Transactions (Optional)</label>
-              <select
-                className="select"
-                value={renamingMerchant.default_category_id}
-                onChange={(e) => setRenamingMerchant({ ...renamingMerchant, default_category_id: e.target.value })}
-              >
-                <option value="">Keep existing categories</option>
-                {groups.map((g) => (
-                  <optgroup key={g.id} label={g.name}>
-                    {g.subcategories.map((sc) => (
-                      <option key={sc.id} value={sc.id}>{sc.name}</option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+              <CategoryPicker
+                categoriesTree={categoriesTree}
+                accounts={accounts}
+                categoryId={renamingMerchant.default_category_id ? String(renamingMerchant.default_category_id) : ''}
+                placeholder="Keep existing categories"
+                allowTransferAccounts={false}
+                txContext={{ merchant_clean: renamingMerchant.new_merchant || renamingMerchant.old_merchant }}
+                onChange={({ category_id }) =>
+                  setRenamingMerchant({ ...renamingMerchant, default_category_id: category_id })
+                }
+              />
             </div>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
               <input

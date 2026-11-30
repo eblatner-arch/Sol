@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney, shiftMonth } from '../api';
 import { getCategoryIcon, getGroupVisual } from '../categoryMeta';
+import AccountPicker from '../components/AccountPicker';
 import { CashFlowBarChart, CategoryDonutChart } from '../components/Charts';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
@@ -116,16 +117,14 @@ export default function ReportsView({
               onChange={(e) => setSearch(e.target.value)}
             />
 
-            <select
-              className="select"
+            <AccountPicker
+              accounts={accounts}
               value={accountId}
-              onChange={(e) => setAccountId(e.target.value)}
-            >
-              <option value="">All Accounts</option>
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>{a.name}{a.is_closed ? ' (Closed)' : ''}</option>
-              ))}
-            </select>
+              placeholder="All Accounts"
+              includeClosed
+              compact
+              onChange={(val) => setAccountId(val)}
+            />
 
             <select
               className="select"
