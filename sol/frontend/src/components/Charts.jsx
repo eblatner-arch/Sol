@@ -124,11 +124,32 @@ export function NetWorthChart({ points = [] }) {
         </div>
       </div>
 
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible' }}
-        onMouseLeave={() => setHoverIdx(null)}
-      >
+      <div data-no-drawer-swipe="true" style={{ position: 'relative' }}>
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
+          onMouseLeave={() => setHoverIdx(null)}
+          onTouchStart={(e) => {
+            const touch = e.touches?.[0];
+            if (!touch || visible.length <= 1) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (!rect.width) return;
+            const relX = ((touch.clientX - rect.left) / rect.width) * width;
+            const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+            setHoverIdx(Math.round(frac * (visible.length - 1)));
+          }}
+          onTouchMove={(e) => {
+            const touch = e.touches?.[0];
+            if (!touch || visible.length <= 1) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (!rect.width) return;
+            const relX = ((touch.clientX - rect.left) / rect.width) * width;
+            const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+            setHoverIdx(Math.round(frac * (visible.length - 1)));
+          }}
+          onTouchEnd={() => setHoverIdx(null)}
+          onTouchCancel={() => setHoverIdx(null)}
+        >
         <defs>
           <linearGradient id="solNwFill" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="var(--accent-sol)" stopOpacity="0.26" />
@@ -211,7 +232,8 @@ export function NetWorthChart({ points = [] }) {
             </text>
           );
         })}
-      </svg>
+        </svg>
+      </div>
     </div>
   );
 }
@@ -625,21 +647,23 @@ export function BalanceHistoryChart({
         </div>
       </div>
 
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', touchAction: 'pan-y', cursor: 'crosshair' }}
-        onMouseMove={(e) => updateScrubFromClientX(e.clientX, e.currentTarget)}
-        onMouseLeave={clearScrub}
-        onTouchStart={(e) => {
-          if (e.touches?.[0]) updateScrubFromClientX(e.touches[0].clientX, e.currentTarget);
-        }}
-        onTouchMove={(e) => {
-          if (e.touches?.[0]) updateScrubFromClientX(e.touches[0].clientX, e.currentTarget);
-        }}
-        onTouchEnd={clearScrub}
-        role="img"
-        aria-label="Historical balance line chart"
-      >
+      <div data-no-drawer-swipe="true" style={{ position: 'relative' }}>
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', touchAction: 'none', cursor: 'crosshair', userSelect: 'none', WebkitUserSelect: 'none' }}
+          onMouseMove={(e) => updateScrubFromClientX(e.clientX, e.currentTarget)}
+          onMouseLeave={clearScrub}
+          onTouchStart={(e) => {
+            if (e.touches?.[0]) updateScrubFromClientX(e.touches[0].clientX, e.currentTarget);
+          }}
+          onTouchMove={(e) => {
+            if (e.touches?.[0]) updateScrubFromClientX(e.touches[0].clientX, e.currentTarget);
+          }}
+          onTouchEnd={clearScrub}
+          onTouchCancel={clearScrub}
+          role="img"
+          aria-label="Historical balance line chart"
+        >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={accentColor} stopOpacity="0.24" />
@@ -764,7 +788,8 @@ export function BalanceHistoryChart({
             </text>
           );
         })}
-      </svg>
+        </svg>
+      </div>
 
       {effectiveMode === 'compare' && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 14px', marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border-hairline)', fontSize: 12 }}>

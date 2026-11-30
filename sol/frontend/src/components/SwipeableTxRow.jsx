@@ -1,6 +1,13 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatMoney } from '../api';
 import { getCategoryIcon, getMerchantAvatar } from '../categoryMeta';
+
+const ACTION_BTN_WIDTH = 68;
+const OPEN_LEFT = -(ACTION_BTN_WIDTH * 3); // -204px exact tray width
+const MAX_LEFT = OPEN_LEFT - 14;
+const MAX_RIGHT = 104;
+const REVIEW_THRESHOLD = 68;
+const OPEN_THRESHOLD = -56;
 
 export default function SwipeableTxRow({
   tx,
@@ -13,7 +20,15 @@ export default function SwipeableTxRow({
 }) {
   const [offsetX, setOffsetX] = useState(0);
   const [swiping, setSwiping] = useState(false);
-  const touchStartRef = useRef({ x: 0, y: 0, baseOffset: 0, lockedAxis: null });
+  const rowRef = useRef(null);
+  const offsetRef = useRef(0);
+  const onToggleReviewedRef = useRef(onToggleReviewed);
+  const txRef = useRef(tx);
+
+  useEffect(() => {
+    onToggleReviewedRef.current = onToggleReviewed;
+    txRef.current = tx;
+  }, [onToggleReviewed, tx]);
 
   const avatar = getMerchantAvatar(tx);
   const catIcon = getCategoryIcon(tx.category_name || '', tx.category_group_name || '', tx.category_icon);
@@ -21,70 +36,121 @@ export default function SwipeableTxRow({
   const isBill = Boolean(tx.is_bill || tx.bill_id);
   const isLinkedTransfer = Boolean(tx.transfer_peer_tx_id);
 
-  function handleTouchStart(e) {
-    const t = e.touches?.[0];
-    if (!t) return;
-    touchStartRef.current = {
-      x: t.clientX,
-      y: t.clientY,
-      baseOffset: offsetX,
-      lockedAxis: null,
-    };
-    setSwiping(true);
-  }
-
-  function handleTouchMove(e) {
-    const t = e.touches?.[0];
-    if (!t) return;
-    const dx = t.clientX - touchStartRef.current.x;
-    const dy = t.clientY - touchStartRef.current.y;
-
-    if (!touchStartRef.current.lockedAxis) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      touchStartRef.current.lockedAxis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
-    }
-    if (touchStartRef.current.lockedAxis !== 'x') return;
-
-    const next = Math.max(-188, Math.min(108, touchStartRef.current.baseOffset + dx));
+  function setOffset(next) {
+    offsetRef.current = next;
     setOffsetX(next);
   }
 
-  function handleTouchEnd() {
-    setSwiping(false);
-    if (offsetX >= 68) {
+  // Use native non-passive touchmove so horizontal row swipes lock cleanly
+  // without vertical scroll jitter or stale React state closures on fast flicks.
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el) return undefined;
+
+    const gesture = {
+      active: false,
+      x: 0,
+      y: 0,
+      baseOffset: 0,
+      lockedAxis: null,
+    };
+
+    function onTouchStart(e) {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      gesture.active = true;
+      gesture.x = t.clientX;
+      gesture.y = t.clientY;
+      gesture.baseOffset = offsetRef.current;
+      gesture.lockedAxis = null;
+    }
+
+    function onTouchMove(e) {
+      if (!gesture.active || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - gesture.x;
+      const dy = t.clientY - gesture.y;
+
+      if (!gesture.lockedAxis) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+          gesture.lockedAxis = 'x';
+          setSwiping(true);
+        } else {
+          gesture.lockedAxis = 'y';
+          gesture.active = false;
+          return;
+        }
+      }
+
+      if (gesture.lockedAxis !== 'x') return;
+      if (e.cancelable) e.preventDefault();
+
+      const next = Math.max(MAX_LEFT, Math.min(MAX_RIGHT, gesture.baseOffset + dx));
+      offsetRef.current = next;
+      setOffsetX(next);
+    }
+
+    function onTouchEnd() {
+      if (!gesture.active) return;
+      gesture.active = false;
+      const wasHorizontal = gesture.lockedAxis === 'x';
+      gesture.lockedAxis = null;
+      if (!wasHorizontal) return;
+
+      setSwiping(false);
+      const cur = offsetRef.current;
+      if (cur >= REVIEW_THRESHOLD) {
+        offsetRef.current = 0;
+        setOffsetX(0);
+        if (onToggleReviewedRef.current) onToggleReviewedRef.current(txRef.current);
+        return;
+      }
+      if (cur <= OPEN_THRESHOLD) {
+        offsetRef.current = OPEN_LEFT;
+        setOffsetX(OPEN_LEFT);
+        return;
+      }
+      offsetRef.current = 0;
       setOffsetX(0);
-      if (onToggleReviewed) onToggleReviewed(tx);
-      return;
     }
-    if (offsetX <= -64) {
-      setOffsetX(-176);
-      return;
-    }
-    setOffsetX(0);
-  }
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, []);
 
   const tagList = (tx.tags || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const trayOpen = offsetX <= OPEN_THRESHOLD;
+
   return (
-    <div className="swipe-tx-row" style={{ position: 'relative', overflow: 'hidden', borderBottom: '1px solid var(--border-hairline)' }}>
-      {/* Underneath Swipe Tray (Right = Review, Left = Categorize / Split / Hide Budget) */}
-      <div
-        aria-hidden={offsetX >= -40}
-        style={{
-          position: 'absolute',
-          inset: 0,
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'stretch',
-          pointerEvents: offsetX < -40 ? 'auto' : 'none',
-        }}
-      >
-        {/* Right-swipe green Review reveal */}
+    <div
+      className="swipe-tx-row"
+      style={{
+        position: 'relative',
+        overflow: 'hidden',
+        background: 'var(--bg-paper)',
+        borderBottom: '1px solid var(--border-hairline)',
+      }}
+    >
+      {/* Right-swipe green Review reveal */}
+      {offsetX > 4 && (
         <div
+          aria-hidden="true"
           style={{
+            position: 'absolute',
+            inset: 0,
             display: 'flex',
             alignItems: 'center',
             paddingLeft: 18,
@@ -93,101 +159,104 @@ export default function SwipeableTxRow({
             color: '#ffffff',
             fontWeight: 700,
             fontSize: 12.5,
-            width: '48%',
-            opacity: offsetX > 6 ? 1 : 0,
+            pointerEvents: 'none',
           }}
         >
           <span>✓ {isReviewed ? 'Mark Unreviewed' : 'Reviewed'}</span>
         </div>
+      )}
 
-        {/* Left-swipe action buttons */}
+      {/* Left-swipe exact 204px (3 x 68px) action tray */}
+      {offsetX < -4 && (
         <div
+          aria-hidden={!trayOpen}
           style={{
-            display: 'flex',
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: Math.abs(OPEN_LEFT),
+            display: 'grid',
+            gridTemplateColumns: 'repeat(3, 68px)',
             alignItems: 'stretch',
-            marginLeft: 'auto',
-            opacity: offsetX < -6 ? 1 : 0,
+            pointerEvents: trayOpen ? 'auto' : 'none',
           }}
         >
           <button
             type="button"
-            tabIndex={offsetX < -40 ? 0 : -1}
-            style={{
-              border: 'none',
-              background: 'var(--accent-flex)',
-              color: '#fff',
-              padding: '0 13px',
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: 'pointer',
-            }}
+            className="swipe-action-btn"
+            tabIndex={trayOpen ? 0 : -1}
+            style={{ background: 'var(--accent-flex)' }}
             onClick={(e) => {
               e.stopPropagation();
-              setOffsetX(0);
+              setOffset(0);
               if (onOpenInspector) onOpenInspector(tx, 'details');
             }}
           >
-            🏷️ Cat
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M20.59 13.41l-7.17 7.17a2 2 0 01-2.83 0L2 12V2h10l8.59 8.59a2 2 0 010 2.82z" />
+              <line x1="7" y1="7" x2="7.01" y2="7" />
+            </svg>
+            <span>Cat</span>
           </button>
           <button
             type="button"
-            tabIndex={offsetX < -40 ? 0 : -1}
-            style={{
-              border: 'none',
-              background: 'var(--accent-fixed)',
-              color: '#fff',
-              padding: '0 13px',
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: 'pointer',
-            }}
+            className="swipe-action-btn"
+            tabIndex={trayOpen ? 0 : -1}
+            style={{ background: 'var(--accent-fixed)' }}
             onClick={(e) => {
               e.stopPropagation();
-              setOffsetX(0);
+              setOffset(0);
               if (onOpenInspector) onOpenInspector(tx, 'split');
             }}
           >
-            ✂️ Split
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="6" cy="6" r="3" />
+              <circle cx="6" cy="18" r="3" />
+              <line x1="20" y1="4" x2="8.12" y2="15.88" />
+              <line x1="14.47" y1="14.48" x2="20" y2="20" />
+              <line x1="8.12" y1="8.12" x2="12" y2="12" />
+            </svg>
+            <span>Split</span>
           </button>
           <button
             type="button"
-            tabIndex={offsetX < -40 ? 0 : -1}
-            style={{
-              border: 'none',
-              background: '#475569',
-              color: '#fff',
-              padding: '0 13px',
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: 'pointer',
-            }}
+            className="swipe-action-btn"
+            tabIndex={trayOpen ? 0 : -1}
+            style={{ background: '#475569' }}
             onClick={(e) => {
               e.stopPropagation();
-              setOffsetX(0);
+              setOffset(0);
               if (onQuickHideBudget) onQuickHideBudget(tx);
             }}
           >
-            🙈 {tx.exclude_from_budget ? 'Unhide' : 'Hide'}
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94" />
+              <path d="M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+            <span>{tx.exclude_from_budget ? 'Unhide' : 'Hide'}</span>
           </button>
         </div>
-      </div>
+      )}
 
       {/* Foreground Row Surface */}
       <div
+        ref={rowRef}
         role="button"
         tabIndex={0}
         className="tx-feed-row"
         style={{
+          position: 'relative',
+          zIndex: 1,
           borderBottom: 'none',
           background: 'var(--bg-paper)',
           opacity: tx.is_hidden ? 0.52 : 1,
-          transform: `translateX(${offsetX}px)`,
+          touchAction: 'pan-y',
+          transform: `translate3d(${offsetX}px, 0, 0)`,
           transition: swiping ? 'none' : 'transform 0.22s var(--ease-out)',
           willChange: swiping ? 'transform' : 'auto',
         }}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
@@ -196,8 +265,8 @@ export default function SwipeableTxRow({
           }
         }}
         onClick={() => {
-          if (offsetX !== 0) {
-            setOffsetX(0);
+          if (offsetRef.current !== 0) {
+            setOffset(0);
             return;
           }
           if (onOpenInspector) onOpenInspector(tx, 'details');
@@ -301,7 +370,12 @@ export default function SwipeableTxRow({
             </div>
 
             <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
-              {tx.category_name ? `${tx.category_group_name} › ${tx.category_name}` : 'Tap to categorize'} ·{' '}
+              {tx.category_name
+                ? `${tx.category_group_name} › ${tx.category_name}`
+                : tx.is_transfer
+                  ? 'Transfer'
+                  : 'Tap to categorize'}{' '}
+              ·{' '}
               <span style={{ color: 'var(--ink-muted)' }}>
                 {tx.account_name}{tx.account_mask ? ` ··${tx.account_mask}` : ''}
               </span>

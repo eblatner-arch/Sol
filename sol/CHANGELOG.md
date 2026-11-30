@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.20.0
+- **Transactions UI Alignment, Transfer Auto-Categorization, Swipe Fix & Graph Scrubbing Fix:**
+  - **Clean Mobile Transactions & Inspector Alignment:** Fixed iOS Safari `<input type="date">` overflow into the adjacent `Signed Amount ($)` field, upgraded `.form-grid` mobile stacking (`210px`) + dedicated `.form-grid-2` for compact Date/Amount pairs, gave `Account` and `Top Bill / Subscription Link` full width on mobile so nothing clips (`Everyda…`, `Payment To Acct…`), and cleaned up sub-tab labels to match Sol’s monochrome design language.
+  - **Linked Transfers Default Category to `Transfer`:** Auto-linked and manually linked transfer pairs now automatically default both sides’ category to **Transfer** (replacing `Uncategorized` or misclassified `Other Income` while preserving explicit transfer subcategories like `Credit Card Payment`), including an automatic startup backfill for existing linked pairs. Checking **Mark as Transfer** in the Transaction Inspector also selects `Transfer` automatically.
+  - **Fixed Transaction Swipe Bug:** Rebuilt `SwipeableTxRow` with a native non-passive axis-locked touch listener, synchronous offset tracking (eliminating stale-closure flick glitches), and an exact `204px` (`3 × 68px`) action tray with crisp monochrome `Cat`, `Split`, and `Hide` buttons so the left button is never half-clipped.
+  - **Zero Drawer Interference on Graphs:** Excluded `[data-no-drawer-swipe]` chart surfaces (`BalanceHistoryChart` & `NetWorthChart`) from the left-edge hamburger drawer swipe so dragging across Investment, Zillow, and Net Worth graphs scrubs smoothly on mobile without opening the menu.
+
 ## 1.19.2
 - **Daily-Only "Sync Daily Now" Button (No Unwanted 2FA Prompts):**
   - Updated **Sync All** (`Sync Daily Now` in **Settings → Accounts & Sync**, and `POST /api/sync/run` without `institution_id`) to only sync institutions/accounts set to **`daily`** cadence.

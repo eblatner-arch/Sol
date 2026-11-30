@@ -1,6 +1,6 @@
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 def _days_between(d1: str, d2: str) -> int:
@@ -12,11 +12,100 @@ def _days_between(d1: str, d2: str) -> int:
         return 999
 
 
+def get_default_transfer_category_id(conn: sqlite3.Connection) -> Optional[int]:
+    """
+    Returns the household's default Transfer category ID, preferring exact 'Transfer',
+    then any category with budget_bucket = 'transfer' or group_name containing 'transfer'.
+    """
+    row = conn.execute(
+        """
+        SELECT id
+        FROM categories
+        WHERE lower(trim(name)) = 'transfer'
+           OR lower(COALESCE(budget_bucket, '')) = 'transfer'
+           OR lower(COALESCE(group_name, '')) LIKE '%transfer%'
+        ORDER BY
+            CASE
+                WHEN lower(trim(name)) = 'transfer' THEN 0
+                WHEN lower(COALESCE(budget_bucket, '')) = 'transfer' AND lower(trim(name)) NOT LIKE '%credit card%' THEN 1
+                WHEN lower(COALESCE(budget_bucket, '')) = 'transfer' THEN 2
+                ELSE 3
+            END,
+            sort_order ASC,
+            id ASC
+        LIMIT 1
+        """
+    ).fetchone()
+    return int(row["id"]) if row else None
+
+
+def _apply_default_transfer_category(conn: sqlite3.Connection, tx_ids: List[int]) -> Optional[int]:
+    """
+    Defaults `category_id` on linked transfer transactions to the Transfer category whenever
+    a transaction is uncategorized or currently assigned a non-transfer category (e.g. Other Income).
+    Preserves any category that is already in the transfer bucket (e.g. Credit Card Payment).
+    """
+    if not tx_ids:
+        return None
+    transfer_cat_id = get_default_transfer_category_id(conn)
+    if transfer_cat_id is None:
+        return None
+
+    placeholders = ",".join("?" for _ in tx_ids)
+    rows = conn.execute(
+        f"""
+        SELECT t.id, t.category_id, c.budget_bucket
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+        WHERE t.id IN ({placeholders})
+        """,
+        [int(tid) for tid in tx_ids],
+    ).fetchall()
+
+    for r in rows:
+        is_already_transfer_cat = (
+            r["category_id"] is not None
+            and (r["budget_bucket"] or "").lower() == "transfer"
+        )
+        if not is_already_transfer_cat:
+            conn.execute(
+                "UPDATE transactions SET category_id = ? WHERE id = ?",
+                (transfer_cat_id, int(r["id"])),
+            )
+    return transfer_cat_id
+
+
+def normalize_linked_transfer_categories(conn: sqlite3.Connection) -> int:
+    """
+    Backfills any already-linked transfer pairs whose category is missing or non-transfer
+    so both sides default cleanly to the Transfer category.
+    """
+    transfer_cat_id = get_default_transfer_category_id(conn)
+    if transfer_cat_id is None:
+        return 0
+    rows = conn.execute(
+        """
+        SELECT t.id
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+        WHERE t.transfer_peer_tx_id IS NOT NULL
+          AND COALESCE(t.is_transfer, 0) = 1
+          AND (t.category_id IS NULL OR lower(COALESCE(c.budget_bucket, '')) != 'transfer')
+        """
+    ).fetchall()
+    if not rows:
+        return 0
+    ids = [int(r["id"]) for r in rows]
+    _apply_default_transfer_category(conn, ids)
+    return len(ids)
+
+
 def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[str, int]:
     """
     Automatically detects and links matching opposite-sign transfer pairs across distinct accounts
     (e.g., -$1,350.00 from Joint Checking and +$1,350.00 on Sapphire Credit Card within 5 days).
-    Respects `transfer_unlinked = 1` so manually unlinked pairs are never re-linked automatically!
+    Defaults both linked transactions' category to Transfer, and respects `transfer_unlinked = 1`
+    so manually unlinked pairs are never re-linked automatically!
     """
     candidates = [
         dict(r)
@@ -104,7 +193,11 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
                 "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ? WHERE id = ?",
                 (oid, iid),
             )
+            _apply_default_transfer_category(conn, [oid, iid])
             linked_pairs += 1
+
+    # Also ensure any already-linked pairs missing a transfer category default cleanly
+    normalize_linked_transfer_categories(conn)
 
     return {"linked_pairs": linked_pairs}
 
@@ -164,7 +257,8 @@ def link_transfer_pair(conn: sqlite3.Connection, tx_id: int, peer_tx_id: int) ->
         "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_unlinked = 0 WHERE id = ?",
         (tx_id, peer_tx_id),
     )
-    return {"linked": [tx_id, peer_tx_id]}
+    transfer_cat_id = _apply_default_transfer_category(conn, [int(tx_id), int(peer_tx_id)])
+    return {"linked": [tx_id, peer_tx_id], "category_id": transfer_cat_id}
 
 
 def unlink_transfer_pair(conn: sqlite3.Connection, tx_id: int) -> Dict[str, Any]:

@@ -723,7 +723,7 @@ export default function TransactionsView({
           }
         >
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div className="form-grid">
+            <div className="form-grid-2">
               <div className="field">
                 <label>From Date</label>
                 <input

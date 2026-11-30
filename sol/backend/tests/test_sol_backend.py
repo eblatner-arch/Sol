@@ -2595,6 +2595,81 @@ def test_sync_all_daily_only_skips_monthly_and_manual_2fa_institutions(tmp_path,
         assert "tok_2fa_monthly" in called_creds
 
 
+def test_linked_transfers_default_category_to_transfer(temp_db: str):
+    """
+    Verifies:
+    1. Auto-linked transfer pairs default both sides to the 'Transfer' category even if one side
+       was Uncategorized and the other side was misclassified as 'Other Income'.
+    2. Manually linked transfer pairs via link_transfer_pair also default both sides to 'Transfer'.
+    3. normalize_linked_transfer_categories backfills pre-existing linked pairs cleanly.
+    """
+    from backend.transfer_service import (
+        auto_link_transfers,
+        get_default_transfer_category_id,
+        link_transfer_pair,
+        normalize_linked_transfer_categories,
+    )
+
+    with get_db(temp_db) as conn:
+        seed_default_categories(conn)
+        xfer_cat_id = get_default_transfer_category_id(conn)
+        assert xfer_cat_id is not None
+        other_inc_id = int(
+            conn.execute("SELECT id FROM categories WHERE name = 'Other Income'").fetchone()["id"]
+        )
+
+        chk_id = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('BOA Checking', 'checking')").lastrowid)
+        cc_id = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('BOA Premium Rewards', 'credit')").lastrowid)
+
+        # Pair 1: Auto-linked pair (Uncategorized + Other Income -> both become Transfer)
+        t_out = int(
+            conn.execute(
+                "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id) VALUES (?, '2026-11-29', -4000.00, 'PAYMENT TO ACCT #8623', 'Payment To Acct #8623', NULL)",
+                (chk_id,),
+            ).lastrowid
+        )
+        t_in = int(
+            conn.execute(
+                "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id) VALUES (?, '2026-11-29', 4000.00, 'PENDING PAYMENT', 'Pending Payment', ?)",
+                (cc_id, other_inc_id),
+            ).lastrowid
+        )
+
+        res = auto_link_transfers(conn)
+        assert res["linked_pairs"] == 1
+        r_out = conn.execute("SELECT category_id, transfer_peer_tx_id FROM transactions WHERE id = ?", (t_out,)).fetchone()
+        r_in = conn.execute("SELECT category_id, transfer_peer_tx_id FROM transactions WHERE id = ?", (t_in,)).fetchone()
+        assert r_out["transfer_peer_tx_id"] == t_in
+        assert r_in["transfer_peer_tx_id"] == t_out
+        assert r_out["category_id"] == xfer_cat_id
+        assert r_in["category_id"] == xfer_cat_id
+
+        # Pair 2: Manually linked pair via link_transfer_pair
+        m_out = int(
+            conn.execute(
+                "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id) VALUES (?, '2026-11-15', -250.00, 'MANUAL XFER', 'Manual Xfer', NULL)",
+                (chk_id,),
+            ).lastrowid
+        )
+        m_in = int(
+            conn.execute(
+                "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id) VALUES (?, '2026-11-15', 250.00, 'MANUAL XFER', 'Manual Xfer', ?)",
+                (cc_id, other_inc_id),
+            ).lastrowid
+        )
+        l_res = link_transfer_pair(conn, m_out, m_in)
+        assert l_res["category_id"] == xfer_cat_id
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (m_out,)).fetchone()["category_id"] == xfer_cat_id
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (m_in,)).fetchone()["category_id"] == xfer_cat_id
+
+        # Backfill helper fixes pre-existing linked pairs that had stale non-transfer categories
+        conn.execute("UPDATE transactions SET category_id = ? WHERE id = ?", (other_inc_id, t_in))
+        fixed = normalize_linked_transfer_categories(conn)
+        assert fixed == 1
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (t_in,)).fetchone()["category_id"] == xfer_cat_id
+
+
+
 
 
 

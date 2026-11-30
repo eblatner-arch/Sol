@@ -94,6 +94,7 @@ from .transfer_service import (
     auto_link_transfers,
     find_transfer_candidates,
     link_transfer_pair,
+    normalize_linked_transfer_categories,
     unlink_transfer_pair,
 )
 from .zillow_service import (
@@ -107,6 +108,8 @@ from .zillow_service import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    with get_db() as conn:
+        normalize_linked_transfer_categories(conn)
     stop_event = asyncio.Event()
     scheduler_task = asyncio.create_task(nightly_sync_scheduler_loop(stop_event))
     try:
@@ -122,7 +125,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.19.2",
+    version="1.20.0",
     lifespan=lifespan,
 )
 

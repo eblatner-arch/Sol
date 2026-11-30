@@ -266,7 +266,7 @@ export default function TransactionInspector({
               Details &amp; Links
             </button>
             <button type="button" className={mode === 'split' ? 'active' : ''} onClick={() => setMode('split')}>
-              ✂️ Split
+              Split
             </button>
             <button
               type="button"
@@ -276,7 +276,7 @@ export default function TransactionInspector({
                 api.previewRule({ match_merchant_regex: ruleDraft.match_merchant_regex }).then(setRulePreview).catch(() => {});
               }}
             >
-              ⚡ Rule
+              Rule
             </button>
           </div>
 
@@ -286,7 +286,7 @@ export default function TransactionInspector({
               checked={draft.is_reviewed}
               onChange={(e) => setDraft({ ...draft, is_reviewed: e.target.checked })}
             />
-            ✓ Reviewed
+            Reviewed
           </label>
         </div>
 
@@ -312,7 +312,7 @@ export default function TransactionInspector({
               <div style={{ padding: '11px 14px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', fontSize: 12.5 }}>
                 <div style={{ fontWeight: 700, marginBottom: 6 }}>⇄ Matching Opposite-Sign Transfer Candidate(s):</div>
                 {transferCandidates.slice(0, 2).map((cand) => (
-                  <div key={cand.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0' }}>
+                  <div key={cand.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '4px 0', flexWrap: 'wrap' }}>
                     <span>
                       <strong>{cand.account_name}</strong> · {cand.tx_date} · <span className="num">{formatMoney(cand.amount, { signed: true })}</span>
                     </span>
@@ -381,7 +381,7 @@ export default function TransactionInspector({
               </div>
             )}
 
-            <div className="form-grid">
+            <div className="form-grid-2">
               <div className="field">
                 <label>Date</label>
                 <input
@@ -401,53 +401,55 @@ export default function TransactionInspector({
                   onChange={(e) => setDraft({ ...draft, amount: e.target.value })}
                 />
               </div>
-              <div className="field">
-                <label>Account</label>
+            </div>
+
+            <div className="field">
+              <label>Account</label>
+              <select
+                className="select"
+                value={draft.account_id}
+                onChange={(e) => setDraft({ ...draft, account_id: e.target.value })}
+              >
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label>Top Bill / Subscription Link</label>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 <select
                   className="select"
-                  value={draft.account_id}
-                  onChange={(e) => setDraft({ ...draft, account_id: e.target.value })}
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={draft.bill_mode}
+                  onChange={(e) => setDraft({ ...draft, bill_mode: e.target.value })}
                 >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
-                  ))}
+                  <option value="none">Everyday Category Transaction</option>
+                  <option value="adhoc">★ One-off Top Bill / Sub</option>
+                  {bills.length > 0 && (
+                    <optgroup label="Link Recurring Bill / Sub">
+                      {bills.map((b) => (
+                        <option key={b.id} value={`bill:${b.id}`}>★ {b.name}</option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
+                {tx.amount < 0 && draft.bill_mode === 'none' && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    style={{ flexShrink: 0 }}
+                    onClick={handleCreateRecurringBillFromTx}
+                    title="Create a recurring monthly Top Bill from this transaction"
+                  >
+                    + Recurring
+                  </button>
+                )}
               </div>
             </div>
 
             <div className="form-grid">
-              <div className="field">
-                <label>Top Bill / Subscription Link</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <select
-                    className="select"
-                    style={{ width: '100%' }}
-                    value={draft.bill_mode}
-                    onChange={(e) => setDraft({ ...draft, bill_mode: e.target.value })}
-                  >
-                    <option value="none">Everyday Category Transaction</option>
-                    <option value="adhoc">★ One-off Top Bill / Sub</option>
-                    {bills.length > 0 && (
-                      <optgroup label="Link Recurring Bill / Sub">
-                        {bills.map((b) => (
-                          <option key={b.id} value={`bill:${b.id}`}>★ {b.name}</option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
-                  {tx.amount < 0 && draft.bill_mode === 'none' && (
-                    <button
-                      type="button"
-                      className="btn btn-subtle btn-sm"
-                      onClick={handleCreateRecurringBillFromTx}
-                      title="Create a recurring monthly Top Bill from this transaction"
-                    >
-                      + Recurring
-                    </button>
-                  )}
-                </div>
-              </div>
-
               <div className="field">
                 <label>Tags (Comma-separated)</label>
                 <input
@@ -457,21 +459,21 @@ export default function TransactionInspector({
                   onChange={(e) => setDraft({ ...draft, tags: e.target.value })}
                 />
               </div>
-            </div>
 
-            <div className="field">
-              <label>Notes</label>
-              <input
-                className="input"
-                placeholder="Household memo…"
-                value={draft.notes}
-                onChange={(e) => setDraft({ ...draft, notes: e.target.value })}
-              />
+              <div className="field">
+                <label>Notes</label>
+                <input
+                  className="input"
+                  placeholder="Household memo…"
+                  value={draft.notes}
+                  onChange={(e) => setDraft({ ...draft, notes: e.target.value })}
+                />
+              </div>
             </div>
 
             {/* Granular Hide & Transfer Controls (Monarch / Simplifi style) */}
-            <div style={{ padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 8, fontSize: 12.5 }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+            <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 12px', fontSize: 12.5 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={draft.exclude_from_budget}
@@ -479,7 +481,7 @@ export default function TransactionInspector({
                 />
                 Hide from Budget
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={draft.exclude_from_reports}
@@ -487,15 +489,30 @@ export default function TransactionInspector({
                 />
                 Hide from Reports
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={draft.is_transfer}
-                  onChange={(e) => setDraft({ ...draft, is_transfer: e.target.checked })}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    let nextCatId = draft.category_id;
+                    if (checked) {
+                      const allCats = categoriesTree?.categories || [];
+                      const curCat = allCats.find((c) => String(c.id) === String(draft.category_id));
+                      const isTransferCat = curCat && String(curCat.budget_bucket || '').toLowerCase() === 'transfer';
+                      if (!isTransferCat) {
+                        const defaultXfer =
+                          allCats.find((c) => String(c.name || '').trim().toLowerCase() === 'transfer') ||
+                          allCats.find((c) => String(c.budget_bucket || '').toLowerCase() === 'transfer');
+                        if (defaultXfer) nextCatId = String(defaultXfer.id);
+                      }
+                    }
+                    setDraft({ ...draft, is_transfer: checked, category_id: nextCatId });
+                  }}
                 />
                 ⇄ Mark as Transfer
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={draft.is_hidden}

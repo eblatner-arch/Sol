@@ -38,7 +38,7 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
         // so users never have to trigger iOS Safari's back gesture!
         const inTopbar = Boolean(target?.closest?.('.topbar'));
         if (!inTopbar) {
-          if (target?.closest?.('.swipe-tx-row')) return;
+          if (target?.closest?.('.swipe-tx-row, [data-no-drawer-swipe="true"], [data-no-drawer-swipe]')) return;
           if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
           if (isHorizontallyScrollable(target)) return;
           if (t.clientX > Math.max(220, window.innerWidth * 0.72)) return;
