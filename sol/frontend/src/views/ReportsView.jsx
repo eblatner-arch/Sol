@@ -22,9 +22,6 @@ export default function ReportsView({
   const [accountId, setAccountId] = useState('');
   const [groupId, setGroupId] = useState('');
   const [selectedDonutGroup, setSelectedDonutGroup] = useState(null);
-  const [report, setReport] = useState(null);
-  const [inspectorState, setInspectorState] = useState(null);
-
   const startMonth =
     rangePreset === '1m'
       ? month
@@ -33,6 +30,19 @@ export default function ReportsView({
         : rangePreset === '6m'
           ? shiftMonth(month, -5)
           : shiftMonth(month, -11);
+
+  const [report, setReport] = useState(
+    () =>
+      api.getCachedReports({
+        start_month: startMonth,
+        end_month: month,
+        spending_filter: spendingFilter,
+        search,
+        account_id: accountId,
+        group_id: groupId,
+      }) || null
+  );
+  const [inspectorState, setInspectorState] = useState(null);
 
   function fetchReport() {
     return api

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.32.2
+
+- **Instant Background Tab Prefetching:** Added an in-memory GET prefetch cache and in-flight deduplication in `api.js` that automatically preloads **Transactions**, **Duplicates**, **Reports**, **Settings** (institutions, rules, merchants), and **Balance History** in the background right after the Home screen loads (and re-warms automatically on month switch or live SSE updates), so switching tabs renders immediately with zero blank flash.
+
 ## 1.32.1
 
 - **iOS 26/27 PWA Top-Edge Blur Fix:** Switched `.topbar` to a solid opaque background (`var(--bg-canvas)`, removing translucent `backdrop-filter`), restored `apple-mobile-web-app-status-bar-style` to `default`, and added a standalone-mode `.ios-statusbar-guard` backing strip that settles to `top: 0` on first frame to eliminate iOS's progressive blur over the header text.

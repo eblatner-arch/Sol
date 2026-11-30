@@ -1,5 +1,32 @@
 const API_BASE = './api';
 
+// In-memory prefetch cache & in-flight deduplication for instant tab switching
+const _getCache = new Map();
+const _inFlight = new Map();
+let _cacheEpoch = 0;
+
+export function clearApiCache() {
+  _cacheEpoch += 1;
+  _getCache.clear();
+  _inFlight.clear();
+}
+
+function buildQueryPath(base, params = {}) {
+  const qs = new URLSearchParams();
+  Object.keys(params)
+    .sort()
+    .forEach((k) => {
+      const v = params[k];
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return `${base}${suffix}`;
+}
+
+function getCachedPath(path) {
+  return _getCache.has(path) ? _getCache.get(path) : undefined;
+}
+
 function isIntegrationAlertPath(path) {
   return (
     path.startsWith('/plaid') ||
@@ -15,31 +42,53 @@ function isIntegrationAlertPath(path) {
 }
 
 async function request(path, options = {}) {
-  try {
-    const res = await fetch(`${API_BASE}${path}`, {
-      cache: 'no-store',
-      headers: options.body instanceof FormData
-        ? undefined
-        : { 'Content-Type': 'application/json', ...(options.headers || {}) },
-      ...options,
-    });
+  const method = (options.method || 'GET').toUpperCase();
+  const isGet = method === 'GET';
 
-    if (!res.ok) {
-      let detail = `Request failed (${res.status})`;
-      try {
-        const errJson = await res.json();
-        if (errJson?.detail) detail = errJson.detail;
-      } catch {
-        // ignore non-json error body
-      }
-      throw new Error(detail);
-    }
-    return res.json();
-  } finally {
-    if (typeof window !== 'undefined' && isIntegrationAlertPath(path)) {
-      window.dispatchEvent(new CustomEvent('sol:alerts-dirty'));
-    }
+  if (isGet && _inFlight.has(path)) {
+    return _inFlight.get(path);
   }
+
+  const reqEpoch = _cacheEpoch;
+  const promise = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}${path}`, {
+        cache: 'no-store',
+        headers: options.body instanceof FormData
+          ? undefined
+          : { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        ...options,
+      });
+
+      if (!res.ok) {
+        let detail = `Request failed (${res.status})`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.detail) detail = errJson.detail;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new Error(detail);
+      }
+      const data = await res.json();
+      if (isGet) {
+        if (_cacheEpoch === reqEpoch) {
+          _getCache.set(path, data);
+        }
+      } else {
+        clearApiCache();
+      }
+      return data;
+    } finally {
+      if (isGet) _inFlight.delete(path);
+      if (typeof window !== 'undefined' && isIntegrationAlertPath(path)) {
+        window.dispatchEvent(new CustomEvent('sol:alerts-dirty'));
+      }
+    }
+  })();
+
+  if (isGet) _inFlight.set(path, promise);
+  return promise;
 }
 
 export const api = {
@@ -94,14 +143,8 @@ export const api = {
   skipBillMonth: (id, payload) =>
     request(`/bills/${id}/skip`, { method: 'POST', body: JSON.stringify(payload) }),
 
-  getTransactions: (params = {}) => {
-    const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-    });
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request(`/transactions${suffix}`);
-  },
+  getTransactions: (params = {}) => request(buildQueryPath('/transactions', params)),
+  getCachedTransactions: (params = {}) => getCachedPath(buildQueryPath('/transactions', params)),
   createTransaction: (payload) =>
     request('/transactions', { method: 'POST', body: JSON.stringify(payload) }),
   updateTransaction: (id, payload) =>
@@ -117,14 +160,8 @@ export const api = {
   reviewAllTransactions: (month) =>
     request(`/transactions/review-all${month ? `?month=${encodeURIComponent(month)}` : ''}`, { method: 'POST' }),
 
-  findDuplicates: (params = {}) => {
-    const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-    });
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request(`/transactions/duplicates${suffix}`);
-  },
+  findDuplicates: (params = {}) => request(buildQueryPath('/transactions/duplicates', params)),
+  getCachedDuplicates: (params = {}) => getCachedPath(buildQueryPath('/transactions/duplicates', params)),
   mergeDuplicatePair: (payload) =>
     request('/transactions/duplicates/merge', { method: 'POST', body: JSON.stringify(payload) }),
   mergeAllDuplicates: (payload = {}) =>
@@ -145,10 +182,12 @@ export const api = {
     request('/transfers/sync', { method: 'POST' }),
 
   getMerchants: () => request('/merchants'),
+  getCachedMerchants: () => getCachedPath('/merchants'),
   renameMerchant: (payload) =>
     request('/merchants/rename', { method: 'POST', body: JSON.stringify(payload) }),
 
   getRules: () => request('/rules'),
+  getCachedRules: () => getCachedPath('/rules'),
   createRule: (payload) =>
     request('/rules', { method: 'POST', body: JSON.stringify(payload) }),
   updateRule: (id, payload) =>
@@ -160,13 +199,8 @@ export const api = {
   applyRules: (onlyUncategorized = false) =>
     request(`/rules/apply?only_uncategorized=${onlyUncategorized}`, { method: 'POST' }),
 
-  getReports: (params = {}) => {
-    const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-    });
-    return request(`/reports?${qs.toString()}`);
-  },
+  getReports: (params = {}) => request(buildQueryPath('/reports', params)),
+  getCachedReports: (params = {}) => getCachedPath(buildQueryPath('/reports', params)),
 
   getAccounts: () => request('/accounts'),
   createAccount: (payload) =>
@@ -191,18 +225,13 @@ export const api = {
     request(`/accounts/${id}/clear-deleted-tombstones`, { method: 'POST' }),
   submitBalanceCheckin: (payload) =>
     request('/balances/checkin', { method: 'POST', body: JSON.stringify(payload) }),
-  getBalanceHistory: (params = {}) => {
-    const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-    });
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request(`/balances/history${suffix}`);
-  },
+  getBalanceHistory: (params = {}) => request(buildQueryPath('/balances/history', params)),
+  getCachedBalanceHistory: (params = {}) => getCachedPath(buildQueryPath('/balances/history', params)),
   deleteBalanceSnapshot: (balanceId) =>
     request(`/balances/${balanceId}`, { method: 'DELETE' }),
 
   getInstitutions: () => request('/institutions'),
+  getCachedInstitutions: () => getCachedPath('/institutions'),
   savePlaidSettings: (payload) =>
     request('/settings/plaid', { method: 'PUT', body: JSON.stringify(payload) }),
   createPlaidLinkToken: (payload) =>
@@ -260,6 +289,20 @@ export const api = {
     request('/mcp/rotate-credentials', { method: 'POST', body: JSON.stringify(payload) }),
   revokeMcpTokens: (payload = {}) =>
     request('/mcp/revoke', { method: 'POST', body: JSON.stringify(payload) }),
+
+  prefetchBackground: (month) => {
+    const tasks = [
+      () => api.getTransactions({ month, include_hidden: false, limit: 500 }),
+      () => api.findDuplicates({}),
+      () => api.getReports({ start_month: month, end_month: month, spending_filter: 'all' }),
+      () => api.getInstitutions(),
+      () => api.getRules(),
+      () => api.getMerchants(),
+      () => api.getBalanceHistory({ group: 'investments' }),
+      () => api.getBalanceHistory({ group: 'zillow' }),
+    ];
+    return Promise.allSettled(tasks.map((fn) => fn().catch(() => null)));
+  },
 };
 
 export function formatMoney(value, { signed = false, decimals = 2 } = {}) {

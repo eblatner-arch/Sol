@@ -52,7 +52,24 @@ export default function TransactionsView({
   const [reviewStatus, setReviewStatus] = useState(initialFilter.review_status || '');
   const [includeHidden, setIncludeHidden] = useState(false);
 
-  const [txData, setTxData] = useState({ total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] });
+  const [txData, setTxData] = useState(() => {
+    const usingRange = Boolean(initialFilter.start_date || initialFilter.end_date);
+    const allM = Boolean(initialFilter.review_status);
+    return (
+      api.getCachedTransactions({
+        month: usingRange || allM ? '' : month,
+        start_date: initialFilter.start_date || '',
+        end_date: initialFilter.end_date || '',
+        search: initialFilter.search || '',
+        account_id: initialFilter.account_id || '',
+        category_id: initialFilter.category_id || '',
+        bucket: initialFilter.bucket || '',
+        review_status: initialFilter.review_status || '',
+        include_hidden: false,
+        limit: 500,
+      }) || { total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] }
+    );
+  });
   const [loading, setLoading] = useState(false);
 
   // Sheets & Modals
@@ -66,7 +83,9 @@ export default function TransactionsView({
   const [selectingAll, setSelectingAll] = useState(false);
 
   // Duplicates Finder Modal
-  const [dupCount, setDupCount] = useState(0);
+  const [dupCount, setDupCount] = useState(
+    () => api.getCachedDuplicates({ account_id: initialFilter.account_id || '' })?.count || 0
+  );
   const [showDupModal, setShowDupModal] = useState(false);
   const [dupPairs, setDupPairs] = useState([]);
   const [dupLoading, setDupLoading] = useState(false);

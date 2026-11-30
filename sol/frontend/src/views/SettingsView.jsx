@@ -28,9 +28,9 @@ export default function SettingsView({
 }) {
   const confirm = useConfirm();
   const [subTab, setSubTab] = useState(initialSubTab || 'categories'); // 'categories' | 'plaid' | 'rules' | 'merchants' | 'backups'
-  const [instInfo, setInstInfo] = useState(null);
-  const [rules, setRules] = useState([]);
-  const [merchants, setMerchants] = useState([]);
+  const [instInfo, setInstInfo] = useState(() => api.getCachedInstitutions() || null);
+  const [rules, setRules] = useState(() => api.getCachedRules()?.rules || []);
+  const [merchants, setMerchants] = useState(() => api.getCachedMerchants()?.merchants || []);
   const [syncing, setSyncing] = useState(false);
 
   // Collapsible Forms (Progressive Disclosure)
@@ -38,14 +38,17 @@ export default function SettingsView({
   const [showAddAcct, setShowAddAcct] = useState(false);
   const [showCsvAccountSetup, setShowCsvAccountSetup] = useState(false);
   const [showRuleForm, setShowRuleForm] = useState(false);
-  const [plaidForm, setPlaidForm] = useState({
-    plaid_client_id: '',
-    plaid_secret: '',
-    plaid_env: 'production',
-    plaid_redirect_uri: '',
-    plaid_trial_item_cap: 0,
-    sync_hour: 3,
-    sync_minute: 17,
+  const [plaidForm, setPlaidForm] = useState(() => {
+    const cached = api.getCachedInstitutions();
+    return {
+      plaid_client_id: '',
+      plaid_secret: '',
+      plaid_env: cached?.plaid_env || 'production',
+      plaid_redirect_uri: cached?.plaid_redirect_uri || '',
+      plaid_trial_item_cap: cached?.plaid_trial_item_cap ?? 0,
+      sync_hour: cached?.sync_hour ?? 3,
+      sync_minute: cached?.sync_minute ?? 17,
+    };
   });
 
   // Manual Account Form

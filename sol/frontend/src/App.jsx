@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
+import { api, clearApiCache, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
 import { openPlaidLinkModal } from './plaidLink';
 import SheetModal from './components/SheetModal';
@@ -167,6 +167,18 @@ export default function App() {
   const coreReqRef = useRef(0);
   const navHistoryRef = useRef([]);
 
+  const scheduleBackgroundPrefetch = useCallback((targetMonth) => {
+    if (typeof window === 'undefined') return;
+    const run = () => {
+      api.prefetchBackground(targetMonth);
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 600 });
+    } else {
+      setTimeout(run, 120);
+    }
+  }, []);
+
   const loadCoreData = useCallback((targetMonth = month) => {
     const reqId = ++coreReqRef.current;
     return Promise.all([
@@ -180,11 +192,12 @@ export default function App() {
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
         setAlertsOverride(null);
+        scheduleBackgroundPrefetch(targetMonth);
       })
       .catch((err) => {
         if (reqId === coreReqRef.current) notify(err.message);
       });
-  }, [month, notify]);
+  }, [month, notify, scheduleBackgroundPrefetch]);
 
   useEffect(() => {
     const reqId = ++coreReqRef.current;
@@ -198,11 +211,12 @@ export default function App() {
         setDashboard(dashRes);
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
+        scheduleBackgroundPrefetch(month);
       })
       .catch((err) => {
         if (reqId === coreReqRef.current) notify(err.message);
       });
-  }, [month, notify]);
+  }, [month, notify, scheduleBackgroundPrefetch]);
 
   // Live SSE push stream + iOS PWA wake-up refresh (so Gemini MCP edits & add-on updates appear without force-closing)
   const serverVersionRef = useRef(null);
@@ -290,6 +304,7 @@ export default function App() {
       if (liveRefreshTimerRef.current) clearTimeout(liveRefreshTimerRef.current);
       liveRefreshTimerRef.current = setTimeout(() => {
         liveRefreshTimerRef.current = null;
+        clearApiCache();
         loadCoreDataRef.current(monthRef.current);
         window.dispatchEvent(new CustomEvent('sol:data-changed', { detail }));
       }, 180);
