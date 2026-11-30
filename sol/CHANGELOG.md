@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.19.1
+- **Quicken Simplifi Export Verified & Upgraded to Official Import Specs:**
+  - **Exact 7-Column Transaction Template (Simplifi Article 4413430):** Upgraded `Accounts_Import_Template/<Account>_Simplifi_Import.csv` and `GET /api/export/simplifi.csv?mode=template` from the legacy 4-column header (`Date,Payee,Amount,Tags`) to Quicken Simplifi's exact 7-column import header (`Date,Payee,Amount,Category,Tags,Notes,Check_No`), preserving categories and notes on import.
+  - **Exact `M/D/YY` Date Format:** Updated Simplifi import templates and historical balance CSVs to output `M/D/YY` (e.g. `11/28/26`, `1/1/22`) instead of 4-digit years, matching Quicken Simplifi's required import format.
+  - **Per-Account Historical Balances in `simplifi.zip` (Simplifi Article 8912157):** Added `Balances/<Account>_Simplifi_Balances.csv` (`Date,Amount`, `M/D/YY`, plain signed decimal without `$` or commas) to the Simplifi ZIP bundle and added `GET /api/export/simplifi-balances.csv`, plus updated the Family Emergency Guide instructions.
+
 ## 1.19.0
 - **Home Account & Group Reordering + Investment & Zillow Balance History Graphs:**
   - **Reorder Directly on Home (`Overview`):** Tap **Reorder** on the Home **Accounts** panel to move entire account type groups up/down (**Cash & Banking**, **Credit Cards**, **Investments & Retirement**, **Real Estate & Loans**) and reorder accounts within each type group. Persists across devices via `POST /api/accounts/group-order` and `POST /api/accounts/reorder` while keeping **Settings → Accounts** cleanly alphabetical by institution.

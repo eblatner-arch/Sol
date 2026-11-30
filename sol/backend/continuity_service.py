@@ -656,8 +656,9 @@ def build_family_financial_guide_html(
       <ol class="steps">
         <li>Create an account at <strong>simplifi.quicken.com</strong> and connect our banks from Section 1.</li>
         <li>Open <span class="mono">{e(simplifi_zip_name)}</span> in this Google Drive folder.</li>
-        <li>Inside <span class="mono">Accounts_Import_Template/</span>, there is a ready-to-import CSV for each account formatted to Simplifi’s exact <span class="mono">Date,Payee,Amount,Tags</span> template. Open each account in Simplifi → <em>Import Transactions</em> and select its matching file.</li>
-        <li><span class="mono">All_Accounts_Simplifi_Full.csv</span> is also included for complete reference with categories and notes.</li>
+        <li>Inside <span class="mono">Accounts_Import_Template/</span>, there is a ready-to-import CSV for each account matching Simplifi’s exact 7-column template (<span class="mono">Date,Payee,Amount,Category,Tags,Notes,Check_No</span> with <span class="mono">M/D/YY</span> dates). Open each account in the Simplifi Web App → <em>⋮ → Import Transactions</em> and upload its matching file.</li>
+        <li>To restore historical Net Worth &amp; investment graphs in Simplifi, open each account → <em>⋮ → Import Transactions → Import Historical Balance</em> and upload its matching <span class="mono">Date,Amount</span> CSV from the <span class="mono">Balances/</span> folder.</li>
+        <li><span class="mono">All_Accounts_Simplifi_Full.csv</span> is also included for complete multi-account reference.</li>
       </ol>
 
       <h3>Option C — Keep Using Sol (Home Assistant)</h3>

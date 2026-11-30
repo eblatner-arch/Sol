@@ -1737,7 +1737,7 @@ export default function SettingsView({
               <div>
                 <h2 className="panel-title">Quicken Simplifi Export</h2>
                 <p className="panel-subtitle">
-                  Ready-to-import Simplifi CSVs, including both per-account manual import templates and full exports.
+                  Matches Quicken Simplifi’s official import templates: per-account transactions (<code>Date,Payee,Amount,Category,Tags,Notes,Check_No</code>, <code>M/D/YY</code>) and per-account historical balances (<code>Date,Amount</code>).
                 </p>
               </div>
             </div>
@@ -1745,11 +1745,11 @@ export default function SettingsView({
               <a className="btn btn-primary" href="./api/export/simplifi.zip" download style={{ textDecoration: 'none' }}>
                 ⬇ Simplifi Full Bundle (.zip)
               </a>
-              <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=full" download style={{ textDecoration: 'none' }}>
-                ↓ Simplifi Full (.csv)
-              </a>
               <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=template" download style={{ textDecoration: 'none' }}>
                 ↓ Import Template (.csv)
+              </a>
+              <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=full" download style={{ textDecoration: 'none' }}>
+                ↓ Simplifi Full (.csv)
               </a>
             </div>
           </section>

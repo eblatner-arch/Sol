@@ -644,9 +644,14 @@ def test_monarch_and_simplifi_csv_import_export_bundles_and_category_plan_visibi
 
         s_tmpl = export_simplifi_csv(conn, account_id=boa_id, mode="template")
         st_rows = list(csv.DictReader(io.StringIO(s_tmpl)))
-        assert list(st_rows[0].keys()) == ["Date", "Payee", "Amount", "Tags"]
-        assert st_rows[0]["Date"] == "11/28/2026"
+        assert list(st_rows[0].keys()) == ["Date", "Payee", "Amount", "Category", "Tags", "Notes", "Check_No"]
+        assert st_rows[0]["Date"] == "11/28/26"
         assert len(st_rows) == 4
+        # Verify signed amounts have no '$' or commas and expenses carry leading '-'
+        assert all("$" not in r["Amount"] and "," not in r["Amount"] for r in st_rows)
+        assert any(r["Amount"].startswith("-") for r in st_rows)
+        assert any(r["Category"] == "Fixed Phone" for r in st_rows)
+        assert any(r["Notes"] == "Salary" for r in st_rows)
 
         # Verify Monarch ZIP contains All_Accounts + per-account CSVs for both transactions & balances
         m_zip_bytes = build_export_bundle_zip(conn, fmt="monarch")
@@ -659,13 +664,20 @@ def test_monarch_and_simplifi_csv_import_export_bundles_and_category_plan_visibi
             assert "Balances/BOA_Checking_Balances.csv" in names
             assert "Balances/Joint_Savings_Balances.csv" in names
 
-        # Verify Simplifi ZIP contains All_Accounts + per-account Full & Import Template CSVs
+        # Verify Simplifi ZIP contains All_Accounts + per-account Import Template, Full, and Historical Balances CSVs
         s_zip_bytes = build_export_bundle_zip(conn, fmt="simplifi")
         with zipfile.ZipFile(io.BytesIO(s_zip_bytes), "r") as zf:
             snames = set(zf.namelist())
             assert "All_Accounts_Simplifi_Full.csv" in snames
+            assert "All_Accounts_Simplifi_Template.csv" in snames
             assert "Accounts_Import_Template/BOA_Checking_Simplifi_Import.csv" in snames
             assert "Accounts_Import_Template/Joint_Savings_Simplifi_Import.csv" in snames
+            assert "Balances/BOA_Checking_Simplifi_Balances.csv" in snames
+            assert "Balances/Joint_Savings_Simplifi_Balances.csv" in snames
+            sb_rows = list(csv.DictReader(io.StringIO(zf.read("Balances/BOA_Checking_Simplifi_Balances.csv").decode("utf-8"))))
+            assert list(sb_rows[0].keys()) == ["Date", "Amount"]
+            assert sb_rows[0]["Date"] == "11/30/23"
+            assert sb_rows[0]["Amount"] == "12471.53"
 
         # Verify Delete All Categories leaves transactions intact while clearing all categories
         del_res = delete_all_categories(conn)
@@ -2357,10 +2369,11 @@ def test_account_group_ordering_and_balance_history_graphs(tmp_path, monkeypatch
     3. DELETE /api/balances/{id} cleanly removes a single snapshot.
     """
     from fastapi.testclient import TestClient
-    from sol.backend.main import app
+    from backend.main import app
 
     db_file = tmp_path / "group_and_history.db"
-    monkeypatch.setenv("SOL_DB_PATH", str(db_file))
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(tmp_path / ".secret_key"))
     init_db(str(db_file))
 
     with TestClient(app) as client:

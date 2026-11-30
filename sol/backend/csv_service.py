@@ -275,10 +275,19 @@ def parse_flexible_date(raw_val: str) -> str:
 
 
 def format_date_mdy_no_pad(iso_date: str) -> str:
-    """Formats YYYY-MM-DD as M/D/YYYY (e.g. 11/28/2026 or 1/5/2026) per Quicken Simplifi CSV spec."""
+    """Formats YYYY-MM-DD as M/D/YYYY (e.g. 11/28/2026 or 1/5/2026)."""
     try:
         dt = datetime.strptime((iso_date or "").strip()[:10], "%Y-%m-%d")
         return f"{dt.month}/{dt.day}/{dt.year}"
+    except ValueError:
+        return iso_date or ""
+
+
+def format_date_mdy_short_year(iso_date: str) -> str:
+    """Formats YYYY-MM-DD as M/D/YY (e.g. 1/1/22 or 11/28/26) per Quicken Simplifi CSV import spec."""
+    try:
+        dt = datetime.strptime((iso_date or "").strip()[:10], "%Y-%m-%d")
+        return f"{dt.month}/{dt.day}/{dt.year % 100:02d}"
     except ValueError:
         return iso_date or ""
 
@@ -1876,24 +1885,31 @@ def export_simplifi_csv(
 ) -> str:
     """
     Exports transactions in Quicken Simplifi's CSV formats:
-    - mode == 'template': Official Quicken Simplifi Manual Import Template (`Date,Payee,Amount,Tags`, M/D/YYYY)
-    - mode == 'full': Quicken Simplifi Full Export (`Date,Account,Status,Payee,Category,Tags,Notes,Amount`, M/D/YYYY)
+    - mode == 'template': Official Quicken Simplifi Manual Import Template
+      (`Date,Payee,Amount,Category,Tags,Notes,Check_No`, dates formatted `M/D/YY`,
+      plain signed decimal amounts per Simplifi Support Article 4413430).
+    - mode == 'full': Quicken Simplifi Full Reference Export
+      (`Date,Account,Status,Payee,Category,Tags,Notes,Amount`, `M/D/YYYY`).
     """
     rows = _query_exportable_transactions(conn, account_id=account_id)
     buf = io.StringIO()
 
     if mode == "template":
-        fieldnames = ["Date", "Payee", "Amount", "Tags"]
+        fieldnames = ["Date", "Payee", "Amount", "Category", "Tags", "Notes", "Check_No"]
         writer = csv.DictWriter(buf, fieldnames=fieldnames)
         writer.writeheader()
         for r in rows:
             payee = (r["merchant"] or r["original_description"] or "Transaction").strip()
+            cat_label = (r["category"] or ("Transfer" if r["is_transfer"] else "")).strip()
             writer.writerow(
                 {
-                    "Date": format_date_mdy_no_pad(r["date"]),
+                    "Date": format_date_mdy_short_year(r["date"]),
                     "Payee": payee,
                     "Amount": f"{float(r['amount']):.2f}",
-                    "Tags": r["tags"] or "",
+                    "Category": cat_label,
+                    "Tags": (r["tags"] or "").strip(),
+                    "Notes": (r["notes"] or "").strip(),
+                    "Check_No": "",
                 }
             )
     else:
@@ -1915,6 +1931,47 @@ def export_simplifi_csv(
                     "Amount": f"{float(r['amount']):.2f}",
                 }
             )
+    return buf.getvalue()
+
+
+def export_simplifi_balances_csv(
+    conn: sqlite3.Connection,
+    account_id: Optional[int] = None,
+) -> str:
+    """
+    Exports historical account balances matching Quicken Simplifi's official
+    Import Historical Balances CSV template (`Date,Amount`, dates formatted `M/D/YY`,
+    plain signed decimal amounts without '$' or commas per Simplifi Support Article 8912157).
+    """
+    clauses = []
+    params: List[Any] = []
+    if account_id is not None:
+        clauses.append("ab.account_id = ?")
+        params.append(int(account_id))
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT
+            ab.balance_date AS date,
+            ab.current_balance AS amount
+        FROM account_balances ab
+        JOIN accounts a ON a.id = ab.account_id
+        {where_sql}
+        ORDER BY ab.balance_date ASC, ab.id ASC
+        """,
+        params,
+    ).fetchall()
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["Date", "Amount"])
+    writer.writeheader()
+    for r in rows:
+        writer.writerow(
+            {
+                "Date": format_date_mdy_short_year(r["date"]),
+                "Amount": f"{float(r['amount']):.2f}",
+            }
+        )
     return buf.getvalue()
 
 
@@ -2013,8 +2070,10 @@ def build_export_bundle_zip(
         * Balances/<Account_Name>_Balances.csv (one per account)
     - fmt == 'simplifi':
         * All_Accounts_Simplifi_Full.csv (`Date,Account,Status,Payee,Category,Tags,Notes,Amount`, M/D/YYYY)
+        * All_Accounts_Simplifi_Template.csv (`Date,Payee,Amount,Category,Tags,Notes,Check_No`, M/D/YY)
+        * Accounts_Import_Template/<Account_Name>_Simplifi_Import.csv (per-account Simplifi manual import template)
         * Accounts_Full/<Account_Name>_Simplifi_Full.csv (one per account)
-        * Accounts_Import_Template/<Account_Name>_Simplifi_Import.csv (`Date,Payee,Amount,Tags` per account for Simplifi's manual importer)
+        * Balances/<Account_Name>_Simplifi_Balances.csv (`Date,Amount`, M/D/YY per account for Simplifi Historical Balance import)
     - fmt == 'sol':
         * All_Accounts_Transactions.csv
         * Accounts/<Account_Name>_Transactions.csv (one per account)
@@ -2056,6 +2115,10 @@ def build_export_bundle_zip(
                 zf.writestr(
                     f"Accounts_Full/{slug}_Simplifi_Full.csv",
                     export_simplifi_csv(conn, account_id=aid, mode="full"),
+                )
+                zf.writestr(
+                    f"Balances/{slug}_Simplifi_Balances.csv",
+                    export_simplifi_balances_csv(conn, account_id=aid),
                 )
         else:
             zf.writestr("All_Accounts_Transactions.csv", export_transactions_csv(conn, account_id=None))
