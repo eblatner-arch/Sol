@@ -370,11 +370,13 @@ export default function SwipeableTxRow({
             </div>
 
             <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
-              {tx.category_name
-                ? `${tx.category_group_name} › ${tx.category_name}`
-                : tx.is_transfer
-                  ? 'Transfer'
-                  : 'Tap to categorize'}{' '}
+              {(tx.transfer_account_name || tx.peer_account_name)
+                ? `Transfer - ${tx.transfer_account_name || tx.peer_account_name}`
+                : tx.category_name
+                  ? `${tx.category_group_name} › ${tx.category_name}`
+                  : tx.is_transfer
+                    ? 'Transfer'
+                    : 'Tap to categorize'}{' '}
               ·{' '}
               <span style={{ color: 'var(--ink-muted)' }}>
                 {tx.account_name}{tx.account_mask ? ` ··${tx.account_mask}` : ''}

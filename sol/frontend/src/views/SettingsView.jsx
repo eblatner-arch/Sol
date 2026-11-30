@@ -1812,6 +1812,23 @@ export default function SettingsView({
                 <a className="btn btn-subtle" href="./api/export/sqlite" download style={{ textDecoration: 'none' }}>
                   ⬇ Raw SQLite (.db)
                 </a>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  onClick={async () => {
+                    try {
+                      const res = await api.syncTransfers();
+                      notify(
+                        `Synced transfers: ${res.backfilled_rows || 0} updated, ${res.linked_pairs || 0} newly linked`
+                      );
+                      await onDataChanged();
+                    } catch (err) {
+                      notify(err.message);
+                    }
+                  }}
+                >
+                  ⇄ Sync Transfers
+                </button>
               </div>
 
               <button type="button" className="btn btn-danger btn-sm" onClick={handleResetAll}>

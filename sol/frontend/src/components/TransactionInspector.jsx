@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import CategoryPicker from './CategoryPicker';
 import { useConfirm } from './ConfirmDialog';
 import SheetModal from './SheetModal';
 
@@ -32,6 +33,7 @@ export default function TransactionInspector({
     rename_all_matching: false,
     create_rename_rule: false,
     category_id: tx.category_id || '',
+    transfer_account_id: tx.transfer_account_id ? String(tx.transfer_account_id) : '',
     bill_mode: tx.bill_id ? `bill:${tx.bill_id}` : tx.is_bill ? 'adhoc' : 'none',
     is_reviewed: Boolean(tx.is_reviewed ?? 1),
     is_transfer: Boolean(tx.is_transfer),
@@ -87,7 +89,9 @@ export default function TransactionInspector({
   const allCatsFlat = categoriesTree?.categories || [];
   const selectedCatObj = allCatsFlat.find((c) => String(c.id) === String(draft.category_id));
   const isTransferTx =
-    Boolean(draft.is_transfer) || String(selectedCatObj?.budget_bucket || '').toLowerCase() === 'transfer';
+    Boolean(draft.is_transfer) ||
+    Boolean(draft.transfer_account_id) ||
+    String(selectedCatObj?.budget_bucket || '').toLowerCase() === 'transfer';
   const merchantChanged = draft.merchant_clean.trim() !== origClean;
 
   async function handleSaveDetails(e) {
@@ -100,7 +104,7 @@ export default function TransactionInspector({
       rename_all_matching: draft.rename_all_matching,
       create_rename_rule: draft.create_rename_rule,
       is_reviewed: draft.is_reviewed ? 1 : 0,
-      is_transfer: draft.is_transfer ? 1 : 0,
+      is_transfer: draft.is_transfer || Boolean(draft.transfer_account_id) ? 1 : 0,
       exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
       exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
       include_transfer_in_budget: draft.include_transfer_in_budget ? 1 : 0,
@@ -109,8 +113,14 @@ export default function TransactionInspector({
       tags: draft.tags,
       notes: draft.notes,
     };
-    if (draft.category_id === '') patch.clear_category = true;
-    else patch.category_id = Number(draft.category_id);
+    if (draft.transfer_account_id) {
+      patch.transfer_account_id = Number(draft.transfer_account_id);
+    } else if (tx.transfer_account_id) {
+      patch.clear_transfer_account = true;
+    }
+
+    if (draft.category_id === '' && !draft.transfer_account_id) patch.clear_category = true;
+    else if (draft.category_id !== '') patch.category_id = Number(draft.category_id);
 
     if (draft.bill_mode === 'none') patch.clear_bill = true;
     else if (draft.bill_mode === 'adhoc') patch.is_bill = 1;
@@ -121,11 +131,17 @@ export default function TransactionInspector({
 
     try {
       const res = await api.updateTransaction(tx.id, patch);
-      notify(
-        res.renamed_count > 1
-          ? `Saved & renamed ${res.renamed_count} matching merchant transactions`
-          : 'Transaction updated'
-      );
+      if (res.transfer?.created) {
+        notify('Transfer saved & matching transaction created in other account');
+      } else if (res.transfer?.action === 'linked') {
+        notify('Transfer saved & linked to matching transaction');
+      } else {
+        notify(
+          res.renamed_count > 1
+            ? `Saved & renamed ${res.renamed_count} matching merchant transactions`
+            : 'Transaction updated'
+        );
+      }
       if (onSaved) await onSaved();
       onClose();
     } catch (err) {
@@ -350,20 +366,25 @@ export default function TransactionInspector({
 
               <div className="field">
                 <label>Category</label>
-                <select
-                  className="select"
-                  value={draft.category_id}
-                  onChange={(e) => setDraft({ ...draft, category_id: e.target.value })}
-                >
-                  <option value="">— Uncategorized —</option>
-                  {groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.subcategories.map((sc) => (
-                        <option key={sc.id} value={sc.id}>{sc.name}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
+                <CategoryPicker
+                  categoriesTree={categoriesTree}
+                  accounts={accounts}
+                  excludeAccountId={draft.account_id}
+                  categoryId={draft.category_id}
+                  transferAccountId={draft.transfer_account_id}
+                  placeholder="— Uncategorized —"
+                  onChange={({ category_id, transfer_account_id, is_transfer }) =>
+                    setDraft({
+                      ...draft,
+                      category_id,
+                      transfer_account_id,
+                      is_transfer,
+                      ...(is_transfer
+                        ? { include_transfer_in_budget: false, include_transfer_in_reports: false }
+                        : {}),
+                    })
+                  }
+                />
               </div>
             </div>
 

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon } from '../categoryMeta';
+import CategoryPicker from '../components/CategoryPicker';
 import { useConfirm } from '../components/ConfirmDialog';
 import SheetModal from '../components/SheetModal';
 
@@ -31,6 +32,7 @@ function emptyDraft() {
     is_subscription: 0,
     category_id: '',
     account_id: '',
+    transfer_account_id: '',
     match_merchant_regex: '',
     is_transfer: false,
     exclude_from_budget: false,
@@ -59,10 +61,6 @@ export default function RecurringView({
   const wf = budget?.waterfall || {};
   const monthlyAvg = budget?.bills_section?.monthly_average_total ?? wf.planned_bills_total ?? 0;
 
-  const allExpenseCats = (categoriesTree?.groups || [])
-    .filter((g) => g.section === 'expense')
-    .flatMap((g) => (g.subcategories || []).map((sc) => ({ ...sc, groupName: g.name })));
-
   const visibleItems = allRecurring.filter((item) => {
     if (filter === 'this_month') return item.occurs_this_month || item.matched_tx_count > 0;
     if (filter === 'bills') return !item.is_subscription;
@@ -87,8 +85,9 @@ export default function RecurringView({
       is_subscription: item.is_subscription ? 1 : 0,
       category_id: item.category_id ? String(item.category_id) : '',
       account_id: item.account_id ? String(item.account_id) : '',
+      transfer_account_id: item.transfer_account_id ? String(item.transfer_account_id) : '',
       match_merchant_regex: item.match_merchant_regex || '',
-      is_transfer: Boolean(item.is_transfer_bill || item.include_transfer_in_budget || item.include_transfer_in_reports),
+      is_transfer: Boolean(item.transfer_account_id || item.is_transfer_bill || item.include_transfer_in_budget || item.include_transfer_in_reports),
       exclude_from_budget: Boolean(item.exclude_from_budget),
       exclude_from_reports: Boolean(item.exclude_from_reports),
       include_transfer_in_budget: Boolean(item.include_transfer_in_budget),
@@ -138,7 +137,11 @@ export default function RecurringView({
       custom_dates: draft.frequency === 'custom_dates' ? draft.custom_dates : [],
       is_subscription: Number(draft.is_subscription),
       category_id: draft.category_id ? Number(draft.category_id) : null,
+      clear_category: !draft.category_id,
       account_id: draft.account_id ? Number(draft.account_id) : null,
+      clear_account: !draft.account_id,
+      transfer_account_id: draft.transfer_account_id ? Number(draft.transfer_account_id) : null,
+      clear_transfer_account: !draft.transfer_account_id,
       match_merchant_regex: draft.match_merchant_regex.trim() || null,
       exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
       exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
@@ -491,17 +494,26 @@ export default function RecurringView({
                 </select>
               </div>
               <div className="field">
-                <label>Report Category</label>
-                <select
-                  className="select"
-                  value={draft.category_id}
-                  onChange={(e) => setDraft({ ...draft, category_id: e.target.value })}
-                >
-                  <option value="">None</option>
-                  {allExpenseCats.map((c) => (
-                    <option key={c.id} value={c.id}>{c.groupName} › {c.name}</option>
-                  ))}
-                </select>
+                <label>Category</label>
+                <CategoryPicker
+                  categoriesTree={categoriesTree}
+                  accounts={accounts}
+                  excludeAccountId={draft.account_id}
+                  categoryId={draft.category_id}
+                  transferAccountId={draft.transfer_account_id}
+                  placeholder="None"
+                  onChange={({ category_id, transfer_account_id, is_transfer }) =>
+                    setDraft({
+                      ...draft,
+                      category_id,
+                      transfer_account_id,
+                      is_transfer,
+                      ...(is_transfer
+                        ? { include_transfer_in_budget: false, include_transfer_in_reports: false, exclude_from_budget: false, exclude_from_reports: false }
+                        : {}),
+                    })
+                  }
+                />
               </div>
               <div className="field">
                 <label>Account</label>

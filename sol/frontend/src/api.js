@@ -131,6 +131,8 @@ export const api = {
     request(`/transactions/${txId}/unlink-transfer`, { method: 'POST' }),
   autoLinkTransfers: () =>
     request('/transfers/auto-link', { method: 'POST' }),
+  syncTransfers: () =>
+    request('/transfers/sync', { method: 'POST' }),
 
   getMerchants: () => request('/merchants'),
   renameMerchant: (payload) =>

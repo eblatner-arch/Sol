@@ -117,10 +117,13 @@ from .mcp_service import (
     verify_cf_access_jwt,
 )
 from .transfer_service import (
+    apply_transfer_to_account,
     auto_link_transfers,
+    backfill_linked_transfer_accounts,
     find_transfer_candidates,
     link_transfer_pair,
     normalize_linked_transfer_categories,
+    sync_all_linked_transfers,
     unlink_transfer_pair,
 )
 from .zillow_service import (
@@ -170,6 +173,7 @@ async def lifespan(app: FastAPI):
     init_db()
     with get_db() as conn:
         normalize_linked_transfer_categories(conn)
+        backfill_linked_transfer_accounts(conn)
     stop_event = asyncio.Event()
     scheduler_task = asyncio.create_task(nightly_sync_scheduler_loop(stop_event))
     try:
@@ -185,7 +189,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.24.1",
+    version="1.25.0",
     lifespan=lifespan,
 )
 
@@ -388,6 +392,7 @@ class BillCreatePayload(BaseModel):
     custom_dates: List[str] = Field(default_factory=list)
     category_id: Optional[int] = None
     account_id: Optional[int] = None
+    transfer_account_id: Optional[int] = None
     match_merchant_regex: Optional[str] = None
     is_autopay: int = 1
     is_subscription: int = 0
@@ -411,6 +416,8 @@ class BillUpdatePayload(BaseModel):
     clear_category: bool = False
     account_id: Optional[int] = None
     clear_account: bool = False
+    transfer_account_id: Optional[int] = None
+    clear_transfer_account: bool = False
     match_merchant_regex: Optional[str] = None
     is_autopay: Optional[int] = None
     is_subscription: Optional[int] = None
@@ -442,6 +449,7 @@ class TransactionCreatePayload(BaseModel):
     bill_id: Optional[int] = None
     is_reviewed: int = 1
     is_transfer: int = 0
+    transfer_account_id: Optional[int] = None
     is_hidden: int = 0
     exclude_from_budget: int = 0
     exclude_from_reports: int = 0
@@ -465,6 +473,8 @@ class TransactionUpdatePayload(BaseModel):
     clear_bill: bool = False
     is_reviewed: Optional[int] = None
     is_transfer: Optional[int] = None
+    transfer_account_id: Optional[int] = None
+    clear_transfer_account: bool = False
     is_hidden: Optional[int] = None
     exclude_from_budget: Optional[int] = None
     exclude_from_reports: Optional[int] = None
@@ -700,13 +710,15 @@ TX_JOINED_SELECT = """
         peer.amount AS peer_amount,
         peer.merchant_clean AS peer_merchant,
         pa.name AS peer_account_name,
-        pa.mask AS peer_account_mask
+        pa.mask AS peer_account_mask,
+        COALESCE(ta.name, pa.name) AS transfer_account_name
     FROM transactions t
     JOIN accounts a ON a.id = t.account_id
     LEFT JOIN categories c ON c.id = t.category_id
     LEFT JOIN bills b ON b.id = t.bill_id
     LEFT JOIN transactions peer ON peer.id = t.transfer_peer_tx_id
     LEFT JOIN accounts pa ON pa.id = peer.account_id
+    LEFT JOIN accounts ta ON ta.id = t.transfer_account_id
 """
 
 
@@ -2375,10 +2387,10 @@ def api_create_bill(payload: BillCreatePayload):
             """
             INSERT INTO bills (
                 name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates,
-                category_id, account_id, match_merchant_regex, is_autopay, is_subscription,
+                category_id, account_id, transfer_account_id, match_merchant_regex, is_autopay, is_subscription,
                 exclude_from_budget, exclude_from_reports, include_transfer_in_budget, include_transfer_in_reports,
                 is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -2390,6 +2402,7 @@ def api_create_bill(payload: BillCreatePayload):
                 json.dumps(custom_list),
                 payload.category_id,
                 payload.account_id,
+                payload.transfer_account_id,
                 (payload.match_merchant_regex or "").strip() or None,
                 payload.is_autopay,
                 payload.is_subscription,
@@ -2448,6 +2461,9 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
         account_id = None if payload.clear_account else (
             payload.account_id if payload.account_id is not None else existing["account_id"]
         )
+        transfer_account_id = None if payload.clear_transfer_account else (
+            payload.transfer_account_id if payload.transfer_account_id is not None else existing["transfer_account_id"]
+        )
         match_regex = (
             (payload.match_merchant_regex.strip() or None)
             if payload.match_merchant_regex is not None
@@ -2482,7 +2498,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             UPDATE bills
             SET name = ?, expected_amount = ?, due_day = ?, frequency = ?, interval_count = ?,
                 anchor_date = ?, custom_dates = ?, category_id = ?, account_id = ?,
-                match_merchant_regex = ?, is_autopay = ?, is_subscription = ?,
+                transfer_account_id = ?, match_merchant_regex = ?, is_autopay = ?, is_subscription = ?,
                 exclude_from_budget = ?, exclude_from_reports = ?,
                 include_transfer_in_budget = ?, include_transfer_in_reports = ?,
                 is_active = ?
@@ -2498,6 +2514,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 custom_dates_json,
                 category_id,
                 account_id,
+                transfer_account_id,
                 match_regex,
                 is_autopay,
                 is_subscription,
@@ -2727,8 +2744,15 @@ def api_create_transaction(payload: TransactionCreatePayload):
             ),
         )
         tx_id = int(cur.lastrowid)
-        auto_link_transfers(conn)
-        return {"id": tx_id}
+        transfer_result = None
+        if payload.transfer_account_id is not None:
+            try:
+                transfer_result = apply_transfer_to_account(conn, tx_id, int(payload.transfer_account_id))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            auto_link_transfers(conn)
+        return {"id": tx_id, "transfer": transfer_result}
 
 
 @app.patch("/api/transactions/{tx_id}")
@@ -2863,7 +2887,16 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
                 (escaped, merchant_clean, category_id),
             )
 
-        return {"updated": True, "renamed_count": renamed_count}
+        transfer_result = None
+        if payload.transfer_account_id is not None:
+            try:
+                transfer_result = apply_transfer_to_account(conn, tx_id, int(payload.transfer_account_id))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elif payload.clear_transfer_account:
+            conn.execute("UPDATE transactions SET transfer_account_id = NULL WHERE id = ?", (tx_id,))
+
+        return {"updated": True, "renamed_count": renamed_count, "transfer": transfer_result}
 
 
 @app.get("/api/transactions/{tx_id}/merchant-summary")
@@ -2926,6 +2959,12 @@ def api_unlink_transfer(tx_id: int):
 def api_auto_link_transfers():
     with get_db() as conn:
         return auto_link_transfers(conn)
+
+
+@app.post("/api/transfers/sync")
+def api_sync_linked_transfers():
+    with get_db() as conn:
+        return sync_all_linked_transfers(conn)
 
 
 @app.post("/api/transactions/review-all")

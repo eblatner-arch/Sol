@@ -362,10 +362,12 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     bill_rows = conn.execute(
         """
         SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name,
-               c.budget_bucket AS category_bucket, a.name AS account_name
+               c.budget_bucket AS category_bucket, a.name AS account_name,
+               ta.name AS transfer_account_name
         FROM bills b
         LEFT JOIN categories c ON c.id = b.category_id
         LEFT JOIN accounts a ON a.id = b.account_id
+        LEFT JOIN accounts ta ON ta.id = b.transfer_account_id
         WHERE b.is_active = 1
         ORDER BY b.due_day ASC, b.sort_order ASC, b.id ASC
         """
@@ -398,9 +400,13 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         bill_include_xfer_budget = bool(b.get("include_transfer_in_budget"))
         bill_include_xfer_reports = bool(b.get("include_transfer_in_reports"))
 
-        is_transfer_bill = (b.get("category_bucket") == "transfer") or (
-            len(matched) > 0
-            and all(bool(t.get("is_transfer")) or t.get("category_bucket") == "transfer" for t in matched)
+        is_transfer_bill = (
+            b.get("transfer_account_id") is not None
+            or (b.get("category_bucket") == "transfer")
+            or (
+                len(matched) > 0
+                and all(bool(t.get("is_transfer")) or t.get("category_bucket") == "transfer" for t in matched)
+            )
         )
         tx_opted_in_budget = any(bool(t.get("include_transfer_in_budget")) for t in matched)
         counts_in_budget = (not bill_exclude_budget) and (
@@ -434,6 +440,8 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "category_group_name": b["category_group_name"],
             "account_id": b["account_id"],
             "account_name": b["account_name"],
+            "transfer_account_id": b.get("transfer_account_id"),
+            "transfer_account_name": b.get("transfer_account_name"),
             "match_merchant_regex": b["match_merchant_regex"],
             "is_autopay": bool(b["is_autopay"]),
             "is_subscription": bool(b["is_subscription"]),

@@ -45,7 +45,7 @@ MERGE_FIELDS = (
 # ---------------------------------------------------------------------------
 def source_kind(external_tx_id: Optional[str]) -> str:
     ext = (external_tx_id or "").strip()
-    if not ext or ext.startswith("man_"):
+    if not ext or ext.startswith("man_") or ext.startswith("manual_xfer_"):
         return "manual"
     if ext.startswith("csvid_") or ext.startswith("csv_"):
         return "csv"
@@ -285,7 +285,9 @@ class TxMatcher:
             diff = _day_diff(tx_date, cand["tx_date"])
             if diff > self.window_days:
                 continue
-            similar = merchants_similar(merchants, [cand["merchant_raw"], cand["merchant_clean"]])
+            cand_ext = str(cand.get("external_tx_id") or "")
+            is_manual_xfer = cand_ext.startswith("manual_xfer_")
+            similar = True if is_manual_xfer else merchants_similar(merchants, [cand["merchant_raw"], cand["merchant_clean"]])
             sc = _score(diff, similar)
             if sc is None:
                 continue

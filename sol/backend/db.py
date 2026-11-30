@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS bills (
     custom_dates TEXT DEFAULT '[]',      -- JSON list of 'YYYY-MM-DD' dates when frequency='custom_dates'
     category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    transfer_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     match_merchant_regex TEXT,
     is_autopay INTEGER DEFAULT 1,
     is_subscription INTEGER DEFAULT 0,   -- 0 = Bill, 1 = Subscription
@@ -126,6 +127,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     is_reviewed INTEGER DEFAULT 0,       -- 0 = Needs Review, 1 = Reviewed (Monarch/Simplifi swipe workflow)
     is_transfer INTEGER DEFAULT 0,       -- Excluded from spending & income totals unless explicitly opted in
     transfer_peer_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    transfer_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     transfer_unlinked INTEGER DEFAULT 0, -- 1 = User manually unlinked; never auto-relink!
     is_hidden INTEGER DEFAULT 0,         -- Excluded from both budget & reports
     exclude_from_budget INTEGER DEFAULT 0,  -- Hide from Spending Plan / Budget only
@@ -490,11 +492,13 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "exclude_from_reports", "INTEGER DEFAULT 0")
         _ensure_column(conn, "bills", "include_transfer_in_budget", "INTEGER DEFAULT 0")
         _ensure_column(conn, "bills", "include_transfer_in_reports", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "bills", "transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")
         _ensure_column(conn, "transactions", "is_reviewed", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "transfer_peer_tx_id", "INTEGER REFERENCES transactions(id) ON DELETE SET NULL")
+        _ensure_column(conn, "transactions", "transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
         _ensure_column(conn, "transactions", "transfer_unlinked", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "exclude_from_budget", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "exclude_from_reports", "INTEGER DEFAULT 0")

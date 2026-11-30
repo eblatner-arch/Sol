@@ -3102,6 +3102,87 @@ def test_recurring_transfer_paid_and_opt_in_budget_reports(tmp_path, monkeypatch
         assert out_tx > 0
 
 
+def test_simplifi_transfer_to_account_counterpart_plaid_attach_and_sync(tmp_path, monkeypatch):
+    """
+    Verifies Simplifi-style `Transfer - <Account>`:
+    1. Categorizing a transaction as `Transfer - Chase Sapphire` when Chase has no tx yet
+       auto-creates a linked manual counterpart (`manual_xfer_*`) in Chase with `Transfer - BOA Checking`.
+    2. When Plaid later downloads the real Chase payment (even with totally different bank text),
+       Sol attaches Plaid's external_tx_id onto the manual counterpart without creating a duplicate.
+    3. `POST /api/transfers/sync` backfills `transfer_account_id` on already-linked pairs.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+    from sol.backend.providers.base import NormalizedTransaction
+    from sol.backend.sync_service import _upsert_synced_transaction
+
+    db_file = tmp_path / "sol_simplifi_xfer.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        chk = client.post("/api/accounts", json={"name": "BOA Checking", "account_type": "checking", "initial_balance": 5000}).json()["id"]
+        cc = client.post("/api/accounts", json={"name": "Chase Sapphire", "account_type": "credit", "initial_balance": -1200}).json()["id"]
+
+        # Create a single checking outflow (-$450) with no counterpart in Chase yet
+        tx_id = client.post(
+            "/api/transactions",
+            json={
+                "account_id": chk,
+                "tx_date": "2026-11-15",
+                "amount": -450.0,
+                "merchant_raw": "CHASE CREDIT CRD EPAY",
+            },
+        ).json()["id"]
+
+        # Mark as Transfer - Chase Sapphire -> auto-creates manual counterpart in Chase
+        r_upd = client.patch(f"/api/transactions/{tx_id}", json={"transfer_account_id": cc})
+        assert r_upd.status_code == 200
+        upd = r_upd.json()
+        assert upd["transfer"]["action"] == "created"
+        assert upd["transfer"]["created"] is True
+        peer_id = upd["transfer"]["peer_tx_id"]
+
+        # Both sides display Transfer - <Peer Account>
+        txs = client.get("/api/transactions?month=2026-11").json()["transactions"]
+        by_id = {t["id"]: t for t in txs}
+        assert by_id[tx_id]["transfer_account_name"] == "Chase Sapphire"
+        assert by_id[peer_id]["transfer_account_name"] == "BOA Checking"
+        assert by_id[peer_id]["amount"] == 450.0
+        assert by_id[peer_id]["transfer_peer_tx_id"] == tx_id
+
+        # Now Plaid downloads the real +$450 payment on Chase 1 day later with different bank wording
+        with get_db() as conn:
+            ntx = NormalizedTransaction(
+                external_account_id="plaid_acct_cc",
+                external_tx_id="plaid_chase_pmt_450",
+                tx_date="2026-11-16",
+                amount=450.0,
+                merchant_raw="PAYMENT THANK YOU - WEB",
+                merchant_clean="Payment Thank You",
+                is_pending=False,
+            )
+            res = _upsert_synced_transaction(conn, cc, ntx, [], [], {})
+            assert res == "matched_existing"
+            # Still only 1 transaction in Chase (no duplicate!), linked to BOA Checking, now holding Plaid's ext_id
+            chase_rows = conn.execute("SELECT * FROM transactions WHERE account_id = ?", (cc,)).fetchall()
+            assert len(chase_rows) == 1
+            assert chase_rows[0]["id"] == peer_id
+            assert chase_rows[0]["external_tx_id"] == "plaid_chase_pmt_450"
+            assert chase_rows[0]["transfer_peer_tx_id"] == tx_id
+            assert chase_rows[0]["transfer_account_id"] == chk
+
+            # Simulate an older already-linked transfer missing transfer_account_id -> POST /api/transfers/sync backfills it
+            conn.execute("UPDATE transactions SET transfer_account_id = NULL WHERE id = ?", (tx_id,))
+
+        r_sync = client.post("/api/transfers/sync")
+        assert r_sync.status_code == 200
+        assert r_sync.json()["backfilled_rows"] >= 1
+        txs2 = client.get("/api/transactions?month=2026-11").json()["transactions"]
+        assert next(t for t in txs2 if t["id"] == tx_id)["transfer_account_id"] == cc
+
+
+
 
 
 

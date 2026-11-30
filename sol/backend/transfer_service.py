@@ -186,20 +186,198 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
             used_ids.add(oid)
             used_ids.add(iid)
             conn.execute(
-                "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ? WHERE id = ?",
-                (iid, oid),
+                "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ? WHERE id = ?",
+                (iid, int(best_match["account_id"]), oid),
             )
             conn.execute(
-                "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ? WHERE id = ?",
-                (oid, iid),
+                "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ? WHERE id = ?",
+                (oid, int(out_tx["account_id"]), iid),
             )
             _apply_default_transfer_category(conn, [oid, iid])
             linked_pairs += 1
 
-    # Also ensure any already-linked pairs missing a transfer category default cleanly
-    normalize_linked_transfer_categories(conn)
+    # Also ensure any already-linked pairs missing a transfer category or transfer_account_id default cleanly
+    norm_cats = normalize_linked_transfer_categories(conn)
+    backfilled = backfill_linked_transfer_accounts(conn)
 
-    return {"linked_pairs": linked_pairs}
+    return {"linked_pairs": linked_pairs, "normalized_categories": norm_cats, "backfilled_rows": backfilled}
+
+
+def backfill_linked_transfer_accounts(conn: sqlite3.Connection) -> int:
+    """
+    Ensures every already-linked transfer transaction has `transfer_account_id` set
+    to its peer's `account_id` so it displays as `Transfer - <Peer Account>`.
+    """
+    rows = conn.execute(
+        """
+        SELECT t.id, peer.account_id AS peer_account_id
+        FROM transactions t
+        JOIN transactions peer ON peer.id = t.transfer_peer_tx_id
+        WHERE t.transfer_peer_tx_id IS NOT NULL
+          AND (t.transfer_account_id IS NULL OR t.transfer_account_id != peer.account_id)
+        """
+    ).fetchall()
+    for r in rows:
+        conn.execute(
+            "UPDATE transactions SET transfer_account_id = ?, is_transfer = 1 WHERE id = ?",
+            (int(r["peer_account_id"]), int(r["id"])),
+        )
+    return len(rows)
+
+
+def sync_all_linked_transfers(conn: sqlite3.Connection) -> Dict[str, int]:
+    """
+    One-click Maintenance action (Settings): runs auto-linking, normalizes categories
+    to Transfer, and backfills `transfer_account_id` on all already-linked transfer pairs.
+    """
+    res = auto_link_transfers(conn)
+    norm_cats = int(res.get("normalized_categories", 0)) + normalize_linked_transfer_categories(conn)
+    backfilled = int(res.get("backfilled_rows", 0)) + backfill_linked_transfer_accounts(conn)
+    return {
+        "linked_pairs": int(res.get("linked_pairs", 0)),
+        "normalized_categories": norm_cats,
+        "backfilled_rows": backfilled,
+    }
+
+
+def apply_transfer_to_account(
+    conn: sqlite3.Connection,
+    tx_id: int,
+    target_account_id: int,
+    max_day_gap: int = 5,
+) -> Dict[str, Any]:
+    """
+    Simplifi-style Linked Transfer by Target Account:
+    1. Marks `tx_id` as `Transfer - <Target Account>` (`transfer_account_id = target_account_id`, `is_transfer = 1`).
+    2. Looks for an existing unlinked opposite-sign transaction in `target_account_id` (±max_day_gap days, exact amount).
+       - If found: links both sides mutually (`Transfer - <Peer Account>`).
+       - If not found: creates a manual counterpart transaction (`manual_xfer_*`) in `target_account_id`
+         so future Plaid syncs automatically attach to it without duplicating!
+    """
+    import time as _time
+
+    tx = conn.execute(
+        """
+        SELECT t.*, a.name AS account_name
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE t.id = ?
+        """,
+        (tx_id,),
+    ).fetchone()
+    if not tx:
+        raise ValueError("Transaction not found.")
+
+    src_acct_id = int(tx["account_id"])
+    tgt_acct_id = int(target_account_id)
+    if src_acct_id == tgt_acct_id:
+        raise ValueError("Transfer target account must be different from the transaction's account.")
+
+    tgt_acct = conn.execute("SELECT id, name FROM accounts WHERE id = ?", (tgt_acct_id,)).fetchone()
+    if not tgt_acct:
+        raise ValueError("Target account not found.")
+
+    # If already linked to a peer in the SAME target account, just keep it cleanly synced
+    existing_peer_id = tx["transfer_peer_tx_id"]
+    if existing_peer_id is not None:
+        existing_peer = conn.execute("SELECT id, account_id FROM transactions WHERE id = ?", (int(existing_peer_id),)).fetchone()
+        if existing_peer and int(existing_peer["account_id"]) == tgt_acct_id:
+            conn.execute(
+                "UPDATE transactions SET is_transfer = 1, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+                (tgt_acct_id, tx_id),
+            )
+            conn.execute(
+                "UPDATE transactions SET is_transfer = 1, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+                (src_acct_id, int(existing_peer_id)),
+            )
+            _apply_default_transfer_category(conn, [int(tx_id), int(existing_peer_id)])
+            return {"action": "kept", "peer_tx_id": int(existing_peer_id), "created": False}
+        # Otherwise detach old peer (and if old peer was an auto-created manual_xfer placeholder, remove it)
+        if existing_peer:
+            old_row = conn.execute("SELECT external_tx_id FROM transactions WHERE id = ?", (int(existing_peer_id),)).fetchone()
+            if old_row and str(old_row["external_tx_id"] or "").startswith("manual_xfer_"):
+                conn.execute("DELETE FROM transactions WHERE id = ?", (int(existing_peer_id),))
+            else:
+                conn.execute(
+                    "UPDATE transactions SET transfer_peer_tx_id = NULL, transfer_account_id = NULL WHERE id = ?",
+                    (int(existing_peer_id),),
+                )
+
+    target_signed = round(-float(tx["amount"]), 2)
+    cands = conn.execute(
+        """
+        SELECT id, tx_date, amount, transfer_peer_tx_id
+        FROM transactions
+        WHERE account_id = ?
+          AND id != ?
+          AND COALESCE(is_split_parent, 0) = 0
+          AND is_hidden = 0
+          AND transfer_peer_tx_id IS NULL
+          AND ABS(amount - ?) < 0.02
+        ORDER BY ABS(julianday(tx_date) - julianday(?)) ASC
+        LIMIT 10
+        """,
+        (tgt_acct_id, tx_id, target_signed, tx["tx_date"]),
+    ).fetchall()
+
+    best_peer = None
+    for c in cands:
+        if _days_between(tx["tx_date"], c["tx_date"]) <= max_day_gap:
+            best_peer = c
+            break
+
+    default_cat_id = get_default_transfer_category_id(conn)
+
+    if best_peer is not None:
+        peer_id = int(best_peer["id"])
+        conn.execute(
+            "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+            (peer_id, tgt_acct_id, tx_id),
+        )
+        conn.execute(
+            "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+            (tx_id, src_acct_id, peer_id),
+        )
+        _apply_default_transfer_category(conn, [int(tx_id), peer_id])
+        return {"action": "linked", "peer_tx_id": peer_id, "created": False}
+
+    # No matching tx in target account yet -> create manual counterpart that Plaid will attach to later
+    direction_label = f"Transfer from {tx['account_name']}" if target_signed > 0 else f"Transfer to {tx['account_name']}"
+    merchant_clean = (tx["merchant_clean"] or "").strip() or direction_label
+    ext_id = f"manual_xfer_{tx_id}_{tgt_acct_id}_{int(_time.time() * 1000)}"
+    cur = conn.execute(
+        """
+        INSERT INTO transactions (
+            account_id, external_tx_id, tx_date, amount,
+            merchant_raw, merchant_clean, category_id,
+            is_bill, bill_id, is_pending, is_reviewed,
+            is_transfer, transfer_peer_tx_id, transfer_account_id, transfer_unlinked,
+            is_hidden, exclude_from_budget, exclude_from_reports,
+            include_transfer_in_budget, include_transfer_in_reports,
+            tags, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 1, 1, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)
+        """,
+        (
+            tgt_acct_id,
+            ext_id,
+            tx["tx_date"],
+            target_signed,
+            direction_label,
+            merchant_clean,
+            default_cat_id,
+            tx_id,
+            src_acct_id,
+            tx["tags"] or "",
+            tx["notes"] or f"Linked transfer with {tx['account_name']}",
+        ),
+    )
+    new_peer_id = int(cur.lastrowid)
+    conn.execute(
+        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+        (new_peer_id, tgt_acct_id, tx_id),
+    )
+    _apply_default_transfer_category(conn, [int(tx_id), new_peer_id])
+    return {"action": "created", "peer_tx_id": new_peer_id, "created": True}
 
 
 def find_transfer_candidates(conn: sqlite3.Connection, tx_id: int, max_day_gap: int = 10) -> List[Dict[str, Any]]:
@@ -245,17 +423,17 @@ def link_transfer_pair(conn: sqlite3.Connection, tx_id: int, peer_tx_id: int) ->
     for old_peer in (tx1["transfer_peer_tx_id"], tx2["transfer_peer_tx_id"]):
         if old_peer:
             conn.execute(
-                "UPDATE transactions SET transfer_peer_tx_id = NULL WHERE id = ?",
+                "UPDATE transactions SET transfer_peer_tx_id = NULL, transfer_account_id = NULL WHERE id = ?",
                 (old_peer,),
             )
 
     conn.execute(
-        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_unlinked = 0 WHERE id = ?",
-        (peer_tx_id, tx_id),
+        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+        (peer_tx_id, int(tx2["account_id"]), tx_id),
     )
     conn.execute(
-        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_unlinked = 0 WHERE id = ?",
-        (tx_id, peer_tx_id),
+        "UPDATE transactions SET is_transfer = 1, transfer_peer_tx_id = ?, transfer_account_id = ?, transfer_unlinked = 0 WHERE id = ?",
+        (tx_id, int(tx1["account_id"]), peer_tx_id),
     )
     transfer_cat_id = _apply_default_transfer_category(conn, [int(tx_id), int(peer_tx_id)])
     return {"linked": [tx_id, peer_tx_id], "category_id": transfer_cat_id}
@@ -274,12 +452,12 @@ def unlink_transfer_pair(conn: sqlite3.Connection, tx_id: int) -> Dict[str, Any]
     unlinked_ids = [tx_id]
 
     conn.execute(
-        "UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id = ?",
+        "UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_account_id = NULL, transfer_unlinked = 1 WHERE id = ?",
         (tx_id,),
     )
     if peer_id is not None:
         conn.execute(
-            "UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_unlinked = 1 WHERE id = ?",
+            "UPDATE transactions SET is_transfer = 0, transfer_peer_tx_id = NULL, transfer_account_id = NULL, transfer_unlinked = 1 WHERE id = ?",
             (int(peer_id),),
         )
         unlinked_ids.append(int(peer_id))

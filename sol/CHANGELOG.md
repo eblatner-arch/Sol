@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.25.0
+- **Simplifi-Style `Transfer - <Account>` Linked Transfers & Searchable Category Picker:**
+  - **Per-Account `Transfer - <Account>` Categories:** Every open account automatically appears under `⇄ Transfer to / from Account` inside the Category Picker (without cluttering **Settings → Categories**). Linked transfers display cleanly as `Transfer - <Peer Account>` on both sides.
+  - **Auto-Link or Auto-Create Counterpart + Plaid Attachment:** Selecting `Transfer - <Account>` automatically links to an existing matching opposite-sign transaction in that account (±5 days), or creates a manual counterpart (`manual_xfer_*`) immediately if the other bank hasn’t posted it yet. When Plaid later downloads the real transaction, Sol automatically attaches Plaid’s transaction onto the manual counterpart with zero duplicates.
+  - **Clean Searchable Category Picker (Transactions & Recurring):** Replaced the flat category dropdowns with a unified, searchable, section-filtered `CategoryPicker` (All / Expenses / Transfers / Income) in both **Transaction Inspector** and **Edit Recurring**.
+  - **Sync Transfers Maintenance Button:** Added a **⇄ Sync Transfers** button under **Settings → Exports & Backups** (plus automatic startup backfill) to update all already-linked transfers to `Transfer - <Account>`.
+
 ## 1.24.1
 - **Homogenized Hide Checkboxes, Fixed Edit Recurring Cursor Jump, & Prevented iOS Input Zoom:**
   - **Unified Checkboxes (Transactions & Recurring):** Both **Transaction Inspector** and **Edit Recurring** now use the exact same **Hide from Budget**, **Hide from Reports**, and **⇄ Mark as Transfer** checkboxes — transfers show **Hide from Budget** and **Hide from Reports** checked by default, and unchecking either opts that transfer in. Removed redundant Show/Hide duplicate checkboxes on Recurring.
