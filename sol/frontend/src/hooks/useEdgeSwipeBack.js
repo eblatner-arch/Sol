@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
  * Returns { pullProgress, pulling } so the UI can render a subtle back-chevron indicator.
  */
 export function useEdgeSwipeBack({ enabled, onBack }) {
-  const stateRef = useRef({ active: false, locked: false, startX: 0, startY: 0 });
+  const stateRef = useRef({ active: false, locked: false, startX: 0, startY: 0, pullPx: 0 });
   const [pullPx, setPullPx] = useState(0);
 
   useEffect(() => {
@@ -18,7 +18,7 @@ export function useEdgeSwipeBack({ enabled, onBack }) {
       const t = e.touches[0];
       // Start within 36px of left edge (slightly wider than iOS edge to work inside HAOS webview too)
       if (t.clientX > 36) return;
-      stateRef.current = { active: true, locked: false, startX: t.clientX, startY: t.clientY };
+      stateRef.current = { active: true, locked: false, startX: t.clientX, startY: t.clientY, pullPx: 0 };
     }
 
     function onTouchMove(e) {
@@ -33,23 +33,26 @@ export function useEdgeSwipeBack({ enabled, onBack }) {
           s.locked = true;
         } else {
           s.active = false;
+          s.pullPx = 0;
           setPullPx(0);
           return;
         }
       }
-      setPullPx(Math.min(120, Math.max(0, dx)));
+      const next = Math.min(120, Math.max(0, dx));
+      s.pullPx = next;
+      setPullPx(next);
     }
 
     function onTouchEnd() {
       const s = stateRef.current;
       if (!s.active) return;
       s.active = false;
-      setPullPx((prev) => {
-        if (prev >= 68) {
-          setTimeout(() => onBack(), 0);
-        }
-        return 0;
-      });
+      const pulled = s.pullPx;
+      s.pullPx = 0;
+      setPullPx(0);
+      if (pulled >= 68) {
+        onBack();
+      }
     }
 
     window.addEventListener('touchstart', onTouchStart, { passive: true });

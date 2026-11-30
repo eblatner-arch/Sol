@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.16.0
+- **UI Polish, Motion Performance, Accessibility & React Hardening (8-Skill Pass):**
+  - **Design System & Typography (`DESIGN.md` + `improve-ui` + `baseline-ui` + `frontend-design`):**
+    - Added validated `DESIGN.md` documenting Sol’s full Light & Dark token system.
+    - Fixed **19 undefined CSS variables** (`--border-subtle`, `--bg-surface`, `--accent-primary`, `--accent-primary-soft`, `--accent-positive`) and **6 unstyled `.pill` status chips** across Notifications, Google Drive Backups, Zillow Properties, CSV Account Setup, Import, and Settings so borders, accents, and badges render crisply in both Light and Dark mode.
+    - Loaded true `Plus Jakarta Sans` weight `800` (eliminating synthetic faux-bolding on headings & KPIs) and dropped the unused `Instrument Serif` font request.
+    - Upgraded layout heights to `100dvh` / `90dvh`, added iOS `env(safe-area-inset-top)` padding on mobile topbar, added `text-wrap: balance` / `pretty`, and unified z-index & easing token scales.
+  - **Motion & Compositor Performance (`fixing-motion-performance` + `improve-animations`):**
+    - Replaced all 5 `transition: all` declarations (`.filter-pill`, `.segmented`, `.inline-input`, `.dropzone`, and Category Donut slices) with explicit property transitions using shared `--ease-out` / `--ease-drawer` curves.
+    - Converted Spending Plan & Dashboard progress bars (`PaceProgressBar`) from layout-thrashing `width` transitions to GPU-composited `transform: scaleX()`.
+    - Removed static `will-change: transform` when sheets/drawers aren’t being dragged, added refined desktop modal entrance scale, subtle tap press feedback, and full `@media (prefers-reduced-motion: reduce)` support.
+  - **Accessibility (`fixing-accessibility`):**
+    - Upgraded `SheetModal` with `role="dialog"`, `aria-modal="true"`, `aria-labelledby`, keyboard `Tab`/`Shift+Tab` focus trap, initial focus handling, and automatic focus restoration on close.
+    - Added keyboard navigation (`Enter`/`Space`) and `aria-label` / `aria-pressed` on `SwipeableTxRow` while fixing focusable buttons inside hidden swipe trays (`tabIndex` + dynamic `aria-hidden`).
+    - Added `aria-label` on month stepper buttons, `aria-current="page"` on active nav items, `aria-hidden="true"` on decorative SVGs, and global `:focus-visible` outlines.
+  - **React Correctness & Performance (`improve-react`):**
+    - Fixed all 3 React 19 `no-impure-state-updater` errors (`App.jsx` `handleGoBack`, `useLeftDrawerSwipe.js`, `useEdgeSwipeBack.js`), added stale-fetch guards in `loadCoreData`, replaced index keys with stable split row IDs in `TransactionInspector.jsx`, switched bulk selection checks to `O(1)` `Set` lookups in `TransactionsView.jsx`, stabilized Google Drive device-flow polling intervals, and guarded numeric inputs when cleared.
+
 ## 1.15.0
 - **Close & Reopen Accounts:** Added a **Close** action (and **Reopen** anytime) for every account in **Settings → Accounts & Sync** (`POST /api/accounts/{id}/close`, `POST /api/accounts/{id}/reopen`):
   - **Zeroes Balance Cleanly:** Records a `$0.00` balance snapshot on the close date so current Net Worth reflects `$0` while preserving all earlier pre-close historical Net Worth points.

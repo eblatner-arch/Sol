@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { useConfirm } from './ConfirmDialog';
 import SheetModal from './SheetModal';
@@ -106,16 +106,21 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
 
   // Poll automatically while Google Device Flow sign-in is pending
   const pendingActive = Boolean(status?.pending && !status?.pending?.error && !status?.connected);
+  const pollCbRef = useRef({ fetchStatus, notify });
+  useEffect(() => {
+    pollCbRef.current = { fetchStatus, notify };
+  }, [fetchStatus, notify]);
   useEffect(() => {
     if (!pendingActive) return undefined;
     const timer = setInterval(async () => {
-      const res = await fetchStatus(false);
+      const { fetchStatus: doFetch, notify: doNotify } = pollCbRef.current;
+      const res = await doFetch(false);
       if (res?.connected) {
-        if (notify) notify(`Connected Google Drive${res.email ? ` as ${res.email}` : ''}!`);
+        if (doNotify) doNotify(`Connected Google Drive${res.email ? ` as ${res.email}` : ''}!`);
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, [pendingActive, fetchStatus, notify]);
+  }, [pendingActive]);
 
   async function handleSaveSettings(e) {
     e.preventDefault();
@@ -251,7 +256,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h2 className="panel-title">Google Drive Daily Backups</h2>
             {!loading && (
-              <span className={`pill ${connected ? 'pill-positive' : 'pill-subtle'}`}>
+              <span className={`badge ${connected ? 'badge-income' : 'badge-neutral'}`}>
                 {connected ? `Connected${status.email ? ` · ${status.email}` : ''}` : configured ? 'Ready to Connect' : 'Not Configured'}
               </span>
             )}
@@ -282,7 +287,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             padding: '10px 12px',
             borderRadius: 'var(--radius-sm)',
             background: 'var(--bg-subtle)',
-            border: '1px solid var(--border-subtle)',
+            border: '1px solid var(--border-hairline)',
             fontSize: 12.5,
           }}
         >
@@ -297,7 +302,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                     href={status.folder_url}
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: 'var(--accent-primary)', fontWeight: 600, textDecoration: 'none' }}
+                    style={{ color: 'var(--accent-sol)', fontWeight: 600, textDecoration: 'none' }}
                   >
                     Open in Drive ↗
                   </a>
@@ -315,7 +320,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                       href={status.emergency_folder_url}
                       target="_blank"
                       rel="noreferrer"
-                      style={{ color: 'var(--accent-primary)', fontWeight: 600, textDecoration: 'none' }}
+                      style={{ color: 'var(--accent-sol)', fontWeight: 600, textDecoration: 'none' }}
                     >
                       Open in Drive ↗
                     </a>
@@ -392,8 +397,8 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             style={{
               padding: 14,
               borderRadius: 'var(--radius-sm)',
-              background: 'var(--accent-primary-soft)',
-              border: '1px solid var(--border-subtle)',
+              background: 'var(--accent-sol-soft)',
+              border: '1px solid var(--border-hairline)',
               display: 'flex',
               flexDirection: 'column',
               gap: 10,
@@ -418,7 +423,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                       letterSpacing: '0.08em',
                       padding: '6px 12px',
                       borderRadius: 8,
-                      background: 'var(--bg-surface)',
+                      background: 'var(--bg-paper)',
                       border: '1px solid var(--border-strong)',
                     }}
                   >
@@ -479,7 +484,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
               flexDirection: 'column',
               gap: 12,
               paddingTop: 12,
-              borderTop: '1px solid var(--border-subtle)',
+              borderTop: '1px solid var(--border-hairline)',
             }}
           >
             <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
@@ -530,7 +535,10 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                   min={1}
                   max={90}
                   value={form.drive_retention_days}
-                  onChange={(e) => setForm({ ...form, drive_retention_days: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setForm({ ...form, drive_retention_days: raw === '' ? '' : Number(raw) });
+                  }}
                   required
                 />
               </div>
@@ -602,7 +610,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                   style={{
                     padding: 12,
                     borderRadius: 'var(--radius-sm)',
-                    border: '1px solid var(--border-subtle)',
+                    border: '1px solid var(--border-hairline)',
                     background: 'var(--bg-subtle)',
                     display: 'flex',
                     flexDirection: 'column',
@@ -618,7 +626,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                           href={snap.folder_url}
                           target="_blank"
                           rel="noreferrer"
-                          style={{ color: 'var(--accent-primary)', textDecoration: 'none' }}
+                          style={{ color: 'var(--accent-sol)', textDecoration: 'none' }}
                         >
                           Open folder ↗
                         </a>
@@ -638,7 +646,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                     {snap.files.map((f) => (
                       <span
                         key={f.id}
-                        className="pill pill-subtle"
+                        className="badge badge-neutral"
                         style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}
                       >
                         {f.name} ({formatBytes(f.size_bytes)})

@@ -687,18 +687,21 @@ export default function TransactionsView({
                   <span>{formatDayHeader(dt)}</span>
                   <span className="num">{formatMoney(dayNet, { signed: dayNet > 0 })}</span>
                 </div>
-                {list.map((tx) => (
-                  <SwipeableTxRow
-                    key={tx.id}
-                    tx={tx}
-                    selectable={selectMode}
-                    selected={selectedIds.includes(tx.id)}
-                    onToggleSelect={toggleSelectId}
-                    onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
-                    onToggleReviewed={handleToggleReviewed}
-                    onQuickHideBudget={handleQuickHideBudget}
-                  />
-                ))}
+                {(() => {
+                  const selectedIdSet = new Set(selectedIds);
+                  return list.map((tx) => (
+                    <SwipeableTxRow
+                      key={tx.id}
+                      tx={tx}
+                      selectable={selectMode}
+                      selected={selectedIdSet.has(tx.id)}
+                      onToggleSelect={toggleSelectId}
+                      onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
+                      onToggleReviewed={handleToggleReviewed}
+                      onQuickHideBudget={handleQuickHideBudget}
+                    />
+                  ));
+                })()}
               </div>
             );
           })

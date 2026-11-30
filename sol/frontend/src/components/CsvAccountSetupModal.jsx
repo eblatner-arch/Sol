@@ -177,7 +177,7 @@ export default function CsvAccountSetupModal({
                 padding: 16,
                 borderRadius: 'var(--radius-sm)',
                 background: 'var(--bg-subtle)',
-                border: '1px solid var(--border-subtle)',
+                border: '1px solid var(--border-hairline)',
                 fontSize: 13,
                 color: 'var(--ink-secondary)',
                 lineHeight: 1.5,
@@ -273,7 +273,7 @@ export default function CsvAccountSetupModal({
                       padding: '12px 14px',
                       borderRadius: 'var(--radius-sm)',
                       border: `1px solid ${d.selected ? 'var(--border-strong)' : 'var(--border-hairline)'}`,
-                      background: d.selected ? 'var(--bg-surface)' : 'var(--bg-canvas)',
+                      background: d.selected ? 'var(--bg-paper)' : 'var(--bg-canvas)',
                       opacity: d.selected ? 1 : 0.6,
                       display: 'flex',
                       flexDirection: 'column',
@@ -289,7 +289,7 @@ export default function CsvAccountSetupModal({
                         />
                         <span>{d.csv_name}</span>
                         {isRenamed && (
-                          <span className="pill pill-subtle" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                          <span className="badge badge-neutral" style={{ fontSize: 10.5, padding: '1px 6px' }}>
                             Mapped
                           </span>
                         )}

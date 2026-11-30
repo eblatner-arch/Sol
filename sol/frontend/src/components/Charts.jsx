@@ -16,7 +16,7 @@ export function PaceProgressBar({ spent = 0, planned = 0, color = 'var(--accent-
       <div
         className="progress-fill"
         style={{
-          width: `${pct}%`,
+          transform: `scaleX(${(pct / 100).toFixed(4)})`,
           background: isOver ? 'var(--accent-danger)' : color,
         }}
       />
@@ -269,7 +269,7 @@ export function CategoryDonutChart({ groups = [], totalSpending = 0, selectedGro
               style={{
                 opacity: dimmed ? 0.3 : 1,
                 cursor: 'pointer',
-                transition: 'all 0.2s ease',
+                transition: 'opacity 0.18s ease, stroke-width 0.18s var(--ease-out)',
               }}
               onClick={() => onSelectGroup && onSelectGroup(active?.group_name === g.group_name ? null : g.group_name)}
             />

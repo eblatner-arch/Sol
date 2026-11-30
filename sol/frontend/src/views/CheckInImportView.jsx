@@ -704,7 +704,7 @@ export default function CheckInImportView({
                       fontSize: 12.5,
                       color: 'var(--ink-secondary)',
                       background: 'var(--bg-subtle)',
-                      border: '1px solid var(--border-subtle)',
+                      border: '1px solid var(--border-hairline)',
                       padding: '10px 12px',
                       borderRadius: 8,
                       display: 'flex',
@@ -911,7 +911,7 @@ export default function CheckInImportView({
                 <div
                   style={{
                     background: 'var(--bg-subtle)',
-                    border: '1px solid var(--border-subtle)',
+                    border: '1px solid var(--border-hairline)',
                     padding: '9px 12px',
                     borderRadius: 8,
                     display: 'flex',

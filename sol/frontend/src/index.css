@@ -40,6 +40,16 @@
   --radius-sm: 11px;
   --radius-md: 18px;
   --radius-lg: 24px;
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --z-topbar: 25;
+  --z-modal: 60;
+  --z-drawer: 70;
+  --z-edge: 75;
+  --z-toast: 80;
+  --z-confirm: 95;
 }
 
 /* Deep Layered Charcoal Dark Theme (Zero purple!) */
@@ -105,6 +115,19 @@ h1, h2, h3, h4, p {
   margin: 0;
 }
 
+h1, h2, h3 {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-sol);
+  outline-offset: 2px;
+}
+
 button,
 input,
 select,
@@ -144,7 +167,7 @@ textarea {
 .app-shell {
   display: grid;
   grid-template-columns: 244px minmax(0, 1fr);
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .sidebar {
@@ -156,7 +179,7 @@ textarea {
   gap: 20px;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: 100dvh;
   overflow-y: auto;
 }
 
@@ -248,7 +271,7 @@ textarea {
 .topbar {
   position: sticky;
   top: 0;
-  z-index: 25;
+  z-index: var(--z-topbar);
   background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -280,7 +303,7 @@ textarea {
   color: var(--ink-primary);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 0.14s ease, transform 0.12s ease;
+  transition: background-color 0.14s ease, transform 0.14s var(--ease-out);
 }
 
 .back-icon-btn:hover {
@@ -288,7 +311,7 @@ textarea {
 }
 
 .back-icon-btn:active {
-  transform: scale(0.94);
+  transform: scale(0.95);
 }
 
 .page-heading {
@@ -336,11 +359,16 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.14s var(--ease-out);
 }
 
 .month-stepper button:hover {
   background: var(--bg-subtle);
   color: var(--ink-primary);
+}
+
+.month-stepper button:active {
+  transform: scale(0.94);
 }
 
 .month-stepper .month-label {
@@ -363,12 +391,16 @@ textarea {
   background: var(--bg-paper);
   color: var(--ink-secondary);
   cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.14s var(--ease-out);
 }
 
 .theme-icon-btn:hover {
   background: var(--bg-subtle);
   color: var(--ink-primary);
+}
+
+.theme-icon-btn:active {
+  transform: scale(0.95);
 }
 
 .notif-bell-btn {
@@ -384,12 +416,16 @@ textarea {
   color: var(--ink-secondary);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.14s var(--ease-out);
 }
 
 .notif-bell-btn:hover {
   background: var(--bg-subtle);
   color: var(--ink-primary);
+}
+
+.notif-bell-btn:active {
+  transform: scale(0.95);
 }
 
 .notif-bell-btn.has-alerts {
@@ -452,7 +488,7 @@ textarea {
 
 .panel-title {
   font-size: 15.5px;
-  font-weight: 750;
+  font-weight: 700;
   letter-spacing: -0.02em;
 }
 
@@ -495,7 +531,11 @@ textarea {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s var(--ease-out);
+}
+
+.filter-pill:active {
+  transform: scale(0.96);
 }
 
 .filter-pill:hover {
@@ -790,7 +830,7 @@ textarea {
   color: var(--ink-secondary);
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.15s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .segmented button.active {
@@ -799,7 +839,7 @@ textarea {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
 }
 
-/* Progress Bars with Today Pace Marker */
+/* Progress Bars with Today Pace Marker (compositor scaleX — zero layout thrash) */
 .progress-track {
   position: relative;
   width: 100%;
@@ -810,9 +850,11 @@ textarea {
 }
 
 .progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
-  transition: width 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: left center;
+  transition: transform 0.24s var(--ease-out);
 }
 
 .progress-fill.flex { background: var(--accent-flex); }
@@ -868,7 +910,7 @@ textarea {
   border-radius: 9px;
   background: transparent;
   width: 100%;
-  transition: all 0.12s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
 .inline-input:hover {
@@ -880,6 +922,7 @@ textarea {
   outline: none;
   border-color: var(--accent-sol);
   background: var(--bg-paper);
+  box-shadow: 0 0 0 2px var(--accent-sol-soft);
 }
 
 .form-grid {
@@ -1067,7 +1110,7 @@ textarea {
   padding: 28px 20px;
   text-align: center;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
 .dropzone:hover,
@@ -1081,15 +1124,20 @@ textarea {
   to { opacity: 1; }
 }
 
+@keyframes modalEnterDesktop {
+  from { transform: translate3d(0, 10px, 0) scale(0.97); opacity: 0; }
+  to { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+}
+
 @keyframes sheetSlideUp {
-  from { transform: translate3d(0, 36px, 0); opacity: 0.6; }
+  from { transform: translate3d(0, 32px, 0); opacity: 0.7; }
   to { transform: translate3d(0, 0, 0); opacity: 1; }
 }
 
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: var(--z-modal);
   background: rgba(8, 11, 18, 0.56);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
@@ -1097,13 +1145,13 @@ textarea {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  animation: sheetFadeIn 0.18s ease-out;
+  animation: sheetFadeIn 0.18s var(--ease-out);
 }
 
 .modal-card {
   width: 100%;
   max-width: 560px;
-  max-height: 90vh;
+  max-height: 90dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1111,8 +1159,11 @@ textarea {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-modal);
-  animation: sheetSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
+  animation: modalEnterDesktop 0.22s var(--ease-out);
+}
+
+.modal-card:focus {
+  outline: none;
 }
 
 .sheet-drag-zone {
@@ -1154,7 +1205,7 @@ textarea {
   position: fixed;
   left: 0;
   top: 50%;
-  z-index: 75;
+  z-index: var(--z-edge);
   width: 44px;
   height: 44px;
   border-radius: 999px;
@@ -1192,7 +1243,7 @@ textarea {
   position: fixed;
   bottom: 24px;
   right: 24px;
-  z-index: 80;
+  z-index: var(--z-toast);
   background: var(--ink-primary);
   color: var(--bg-paper);
   padding: 12px 18px;
@@ -1200,7 +1251,7 @@ textarea {
   box-shadow: var(--shadow-modal);
   font-size: 13px;
   font-weight: 600;
-  animation: sheetSlideUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: sheetSlideUp 0.2s var(--ease-out);
 }
 
 /* Compact Spending Plan Styles */
@@ -1241,12 +1292,13 @@ textarea {
   border-radius: 9px;
   padding: 3px 7px;
   font-size: 13px;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .budget-pill-input:focus-within {
   border-color: var(--accent-sol);
   background: var(--bg-paper);
+  box-shadow: 0 0 0 2px var(--accent-sol-soft);
 }
 
 .budget-pill-input span {
@@ -1278,16 +1330,17 @@ textarea {
   color: var(--ink-primary);
   cursor: pointer;
   flex-shrink: 0;
+  transition: background-color 0.14s ease, transform 0.14s var(--ease-out);
 }
 
 .menu-icon-btn:active {
-  transform: scale(0.94);
+  transform: scale(0.95);
 }
 
 .drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 70;
+  z-index: var(--z-drawer);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
 }
@@ -1305,7 +1358,6 @@ textarea {
   flex-direction: column;
   gap: 18px;
   overflow-y: auto;
-  will-change: transform;
 }
 
 @media (max-width: 920px) {
@@ -1329,7 +1381,7 @@ textarea {
     display: inline-flex;
   }
   .topbar {
-    padding: 10px 14px;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
     min-height: 54px;
   }
   .page-heading {
@@ -1385,11 +1437,35 @@ textarea {
     max-width: 100%;
     max-height: 92dvh;
     padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: sheetSlideUp 0.24s var(--ease-drawer);
   }
   .toast {
     bottom: calc(20px + env(safe-area-inset-bottom, 0px));
     left: 14px;
     right: 14px;
     text-align: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body {
+    transition: none;
+  }
+  .modal-backdrop,
+  .modal-card,
+  .toast {
+    animation: sheetFadeIn 0.14s ease !important;
+  }
+  .progress-fill,
+  .btn,
+  .filter-pill,
+  .nav-btn,
+  .back-icon-btn,
+  .theme-icon-btn,
+  .notif-bell-btn,
+  .menu-icon-btn,
+  .month-stepper button {
+    transition-duration: 0.01ms !important;
   }
 }

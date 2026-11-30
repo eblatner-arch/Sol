@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
- * Native-feeling modal / bottom sheet with touch gestures:
+ * Native-feeling modal / bottom sheet with touch gestures & full dialog accessibility:
  * - Swipe down on the grab handle, header, or when scrolled to top to dismiss interactively
  * - Swipe right from the left edge of the sheet to dismiss
  * - Tap backdrop or press Escape to dismiss
+ * - Traps keyboard focus while open and restores focus to the trigger on close
  */
 export default function SheetModal({
   onClose,
@@ -15,6 +19,7 @@ export default function SheetModal({
   headerRight,
   children,
 }) {
+  const titleId = useId();
   const cardRef = useRef(null);
   const bodyRef = useRef(null);
   const gestureRef = useRef({ active: false, mode: null, startX: 0, startY: 0, startTime: 0 });
@@ -24,14 +29,54 @@ export default function SheetModal({
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.style.overflow = 'hidden';
+
+    // Move focus inside dialog if focus isn't already on an autofocused child
+    const cardEl = cardRef.current;
+    if (cardEl && !cardEl.contains(document.activeElement)) {
+      const autoEl = cardEl.querySelector('[autofocus]');
+      if (autoEl instanceof HTMLElement) {
+        autoEl.focus();
+      } else {
+        cardEl.focus();
+      }
+    }
+
     function onKey(e) {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && cardRef.current) {
+        const focusables = Array.from(cardRef.current.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+          (el) => el instanceof HTMLElement && el.offsetParent !== null
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          cardRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || document.activeElement === cardRef.current) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     }
     window.addEventListener('keydown', onKey);
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
+      if (prevFocused && document.contains(prevFocused)) {
+        prevFocused.focus();
+      }
     };
   }, [onClose]);
 
@@ -128,11 +173,17 @@ export default function SheetModal({
     >
       <div
         ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={title ? titleId : undefined}
+        aria-label={title ? undefined : 'Dialog'}
+        tabIndex={-1}
         className="modal-card sheet-card"
         style={{
           maxWidth,
           transform: transformStyle,
-          transition: dragging ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
+          transition: dragging ? 'none' : 'transform 0.24s var(--ease-drawer)',
+          willChange: dragging ? 'transform' : 'auto',
         }}
         onClick={(e) => e.stopPropagation()}
         onTouchStart={handleTouchStart}
@@ -147,7 +198,7 @@ export default function SheetModal({
           {(title || headerRight) && (
             <div className="sheet-header">
               <div style={{ minWidth: 0, flex: 1 }}>
-                {title && <h2 className="panel-title">{title}</h2>}
+                {title && <h2 id={titleId} className="panel-title">{title}</h2>}
                 {subtitle && <p className="panel-subtitle">{subtitle}</p>}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
@@ -158,7 +209,7 @@ export default function SheetModal({
                   onClick={onClose}
                   aria-label="Close"
                 >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
                     <path d="M18 6L6 18M6 6l12 12" />
                   </svg>
                 </button>

@@ -46,8 +46,8 @@ export default function TransactionInspector({
   const half1 = Number((tx.amount / 2).toFixed(2));
   const half2 = Number((tx.amount - half1).toFixed(2));
   const [splits, setSplits] = useState([
-    { amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: 'Part 1', is_bill: 0 },
-    { amount: String(half2), category_id: '', merchant_clean: origClean, notes: 'Part 2', is_bill: 0 },
+    { id: 'sp-1', amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: 'Part 1', is_bill: 0 },
+    { id: 'sp-2', amount: String(half2), category_id: '', merchant_clean: origClean, notes: 'Part 2', is_bill: 0 },
   ]);
 
   // Rule draft state
@@ -562,7 +562,7 @@ export default function TransactionInspector({
                 </p>
 
                 {splits.map((sp, idx) => (
-                  <div key={idx} style={{ padding: 12, borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: '110px 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
+                  <div key={sp.id} style={{ padding: 12, borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: '110px 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
                     <input
                       type="number"
                       step="0.01"
@@ -607,7 +607,8 @@ export default function TransactionInspector({
                       <button
                         type="button"
                         className="btn btn-subtle btn-sm"
-                        onClick={() => setSplits(splits.filter((_, i) => i !== idx))}
+                        aria-label="Remove split line"
+                        onClick={() => setSplits(splits.filter((item) => item.id !== sp.id))}
                       >
                         ✕
                       </button>
@@ -620,7 +621,10 @@ export default function TransactionInspector({
                     type="button"
                     className="btn btn-subtle btn-sm"
                     onClick={() =>
-                      setSplits([...splits, { amount: String(splitDiff), category_id: '', merchant_clean: origClean, notes: '', is_bill: 0 }])
+                      setSplits([
+                        ...splits,
+                        { id: `sp-${Date.now()}-${splits.length + 1}`, amount: String(splitDiff), category_id: '', merchant_clean: origClean, notes: '', is_bill: 0 },
+                      ])
                     }
                   >
                     + Add Split Line

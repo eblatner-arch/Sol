@@ -72,7 +72,7 @@ export default function SwipeableTxRow({
     <div className="swipe-tx-row" style={{ position: 'relative', overflow: 'hidden', borderBottom: '1px solid var(--border-hairline)' }}>
       {/* Underneath Swipe Tray (Right = Review, Left = Categorize / Split / Hide Budget) */}
       <div
-        aria-hidden="true"
+        aria-hidden={offsetX >= -40}
         style={{
           position: 'absolute',
           inset: 0,
@@ -111,6 +111,7 @@ export default function SwipeableTxRow({
         >
           <button
             type="button"
+            tabIndex={offsetX < -40 ? 0 : -1}
             style={{
               border: 'none',
               background: 'var(--accent-flex)',
@@ -130,6 +131,7 @@ export default function SwipeableTxRow({
           </button>
           <button
             type="button"
+            tabIndex={offsetX < -40 ? 0 : -1}
             style={{
               border: 'none',
               background: 'var(--accent-fixed)',
@@ -149,6 +151,7 @@ export default function SwipeableTxRow({
           </button>
           <button
             type="button"
+            tabIndex={offsetX < -40 ? 0 : -1}
             style={{
               border: 'none',
               background: '#475569',
@@ -171,17 +174,27 @@ export default function SwipeableTxRow({
 
       {/* Foreground Row Surface */}
       <div
+        role="button"
+        tabIndex={0}
         className="tx-feed-row"
         style={{
           borderBottom: 'none',
           background: 'var(--bg-paper)',
           opacity: tx.is_hidden ? 0.52 : 1,
           transform: `translateX(${offsetX}px)`,
-          transition: swiping ? 'none' : 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)',
+          transition: swiping ? 'none' : 'transform 0.22s var(--ease-out)',
+          willChange: swiping ? 'transform' : 'auto',
         }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (onOpenInspector) onOpenInspector(tx, 'details');
+          }
+        }}
         onClick={() => {
           if (offsetX !== 0) {
             setOffsetX(0);
@@ -309,6 +322,8 @@ export default function SwipeableTxRow({
                 e.stopPropagation();
                 onToggleReviewed(tx);
               }}
+              aria-label={isReviewed ? `Mark ${tx.merchant_clean || tx.merchant_raw} unreviewed` : `Mark ${tx.merchant_clean || tx.merchant_raw} reviewed`}
+              aria-pressed={isReviewed}
               title={isReviewed ? 'Reviewed (click to mark Needs Review)' : 'Mark Reviewed'}
               style={{
                 width: 26,

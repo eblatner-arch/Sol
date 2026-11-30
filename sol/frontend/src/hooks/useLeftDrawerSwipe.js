@@ -22,7 +22,7 @@ function isHorizontallyScrollable(el) {
  * - Uses non-passive touchmove with preventDefault() once locked horizontally to prevent Safari bounce/back hijack.
  */
 export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
-  const ref = useRef({ active: false, locked: false, mode: null, startX: 0, startY: 0, startTime: 0 });
+  const ref = useRef({ active: false, locked: false, mode: null, startX: 0, startY: 0, startTime: 0, offset: null });
   const [dragOffset, setDragOffset] = useState(null);
 
   useEffect(() => {
@@ -52,6 +52,7 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
         startX: t.clientX,
         startY: t.clientY,
         startTime: Date.now(),
+        offset: null,
       };
     }
 
@@ -69,6 +70,7 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
           s.locked = true;
         } else {
           s.active = false;
+          s.offset = null;
           setDragOffset(null);
           return;
         }
@@ -76,30 +78,31 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
 
       if (e.cancelable) e.preventDefault();
 
-      if (s.mode === 'opening') {
-        setDragOffset(Math.min(DRAWER_WIDTH, Math.max(0, dx)));
-      } else {
-        setDragOffset(Math.min(DRAWER_WIDTH, Math.max(0, DRAWER_WIDTH + dx)));
-      }
+      const nextOffset =
+        s.mode === 'opening'
+          ? Math.min(DRAWER_WIDTH, Math.max(0, dx))
+          : Math.min(DRAWER_WIDTH, Math.max(0, DRAWER_WIDTH + dx));
+      s.offset = nextOffset;
+      setDragOffset(nextOffset);
     }
 
     function onTouchEnd() {
       const s = ref.current;
       if (!s.active) return;
       s.active = false;
+      const prev = s.offset;
+      s.offset = null;
       const elapsed = Math.max(1, Date.now() - s.startTime);
 
-      setDragOffset((prev) => {
-        if (prev === null) return null;
-        if (s.mode === 'opening') {
-          if (prev > DRAWER_WIDTH * 0.3 || (prev > 44 && prev / elapsed > 0.38)) {
-            setTimeout(() => onOpen(), 0);
-          }
-        } else if (prev < DRAWER_WIDTH * 0.7 || (DRAWER_WIDTH - prev > 44 && (DRAWER_WIDTH - prev) / elapsed > 0.38)) {
-          setTimeout(() => onClose(), 0);
+      setDragOffset(null);
+      if (prev === null) return;
+      if (s.mode === 'opening') {
+        if (prev > DRAWER_WIDTH * 0.3 || (prev > 44 && prev / elapsed > 0.38)) {
+          onOpen();
         }
-        return null;
-      });
+      } else if (prev < DRAWER_WIDTH * 0.7 || (DRAWER_WIDTH - prev > 44 && (DRAWER_WIDTH - prev) / elapsed > 0.38)) {
+        onClose();
+      }
     }
 
     window.addEventListener('touchstart', onTouchStart, { passive: true });

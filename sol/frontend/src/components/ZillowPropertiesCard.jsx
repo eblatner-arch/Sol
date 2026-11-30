@@ -146,7 +146,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h2 className="panel-title">Zillow Properties</h2>
-            <span className={`pill ${zSettings.configured ? 'pill-positive' : 'pill-subtle'}`}>
+            <span className={`badge ${zSettings.configured ? 'badge-income' : 'badge-neutral'}`}>
               {zSettings.configured ? 'API Key Saved' : 'API Key Needed'}
             </span>
           </div>
@@ -257,7 +257,10 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                   min={1}
                   max={28}
                   value={propForm.sync_day}
-                  onChange={(e) => setPropForm({ ...propForm, sync_day: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setPropForm({ ...propForm, sync_day: raw === '' ? '' : Number(raw) });
+                  }}
                 />
               </div>
             )}
@@ -304,7 +307,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                 style={{
                   padding: 14,
                   borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--border-subtle)',
+                  border: '1px solid var(--border-hairline)',
                   background: 'var(--bg-subtle)',
                   display: 'flex',
                   flexDirection: 'column',
@@ -315,7 +318,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span style={{ fontWeight: 750, fontSize: 15 }}>{acct.name}</span>
-                      <span className="pill pill-subtle mono" style={{ fontSize: 11 }}>
+                      <span className="badge badge-neutral mono" style={{ fontSize: 11 }}>
                         ZPID {acct.zillow_zpid}
                       </span>
                       {acct.zillow_url && (
@@ -323,7 +326,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                           href={acct.zillow_url}
                           target="_blank"
                           rel="noreferrer"
-                          style={{ fontSize: 12, color: 'var(--accent-primary)', fontWeight: 600, textDecoration: 'none' }}
+                          style={{ fontSize: 12, color: 'var(--accent-sol)', fontWeight: 600, textDecoration: 'none' }}
                         >
                           Zillow ↗
                         </a>
@@ -362,7 +365,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                           className="num"
                           style={{
                             fontWeight: 700,
-                            color: gain >= 0 ? 'var(--accent-positive)' : 'var(--accent-danger)',
+                            color: gain >= 0 ? 'var(--accent-income)' : 'var(--accent-danger)',
                           }}
                         >
                           ({gain >= 0 ? '+' : ''}{formatMoney(gain, { decimals: 0 })} / {gain >= 0 ? '+' : ''}{gainPct.toFixed(1)}%)

@@ -1084,7 +1084,7 @@ export default function SettingsView({
 
                       {isClosed ? (
                         <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 4, paddingLeft: 4 }}>
-                          Closed{a.closed_at ? ` on ${a.closed_at}` : ''} · Balance zeroed · Syncs paused · Transaction history kept for Reports &amp; Spending Plan · Excluded from Emergency Guide.
+                          Closed{a.closed_at ? ` on ${a.closed_at}` : ''}. Balance zeroed, syncs paused, and omitted from your Emergency Guide; past transactions stay in Reports &amp; Spending Plan.
                         </div>
                       ) : (
                         <>
@@ -1791,7 +1791,7 @@ export default function SettingsView({
                   padding: '10px 12px',
                   borderRadius: 'var(--radius-sm)',
                   background: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-subtle)',
+                  border: '1px solid var(--border-hairline)',
                   fontSize: 12,
                   color: 'var(--ink-secondary)',
                   lineHeight: 1.5,

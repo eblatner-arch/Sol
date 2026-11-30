@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, formatMonthLabel, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
 import SheetModal from './components/SheetModal';
@@ -19,7 +19,7 @@ const NAV_ITEMS = [
     label: 'Home',
     title: 'Overview',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6h-5v6H4a1 1 0 01-1-1v-9.5z" strokeLinejoin="round" />
       </svg>
     ),
@@ -29,7 +29,7 @@ const NAV_ITEMS = [
     label: 'Spending Plan',
     title: 'Spending Plan',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <rect x="3" y="4" width="18" height="16" rx="3" />
         <path d="M7 9h10M7 13h6M7 17h8" strokeLinecap="round" />
       </svg>
@@ -40,7 +40,7 @@ const NAV_ITEMS = [
     label: 'Recurring',
     title: 'Recurring',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <path d="M17 2l4 4-4 4" />
         <path d="M3 11v-1a4 4 0 014-4h14" />
         <path d="M7 22l-4-4 4-4" />
@@ -53,7 +53,7 @@ const NAV_ITEMS = [
     label: 'Transactions',
     title: 'Transactions',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M4 7h16M4 12h16M4 17h12" strokeLinecap="round" />
       </svg>
     ),
@@ -63,7 +63,7 @@ const NAV_ITEMS = [
     label: 'Reports',
     title: 'Reports',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055z" />
         <path d="M20.488 9H15V3.512A9.025 9.025 0 0120.488 9z" />
       </svg>
@@ -74,7 +74,7 @@ const NAV_ITEMS = [
     label: 'Import & Export',
     title: 'Import & Export',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     ),
@@ -84,7 +84,7 @@ const NAV_ITEMS = [
     label: 'Settings',
     title: 'Settings',
     icon: (
-      <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <circle cx="12" cy="12" r="3" />
         <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33h.09a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v.09a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z" />
       </svg>
@@ -138,40 +138,44 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastMsg]);
 
+  const coreReqRef = useRef(0);
+  const navHistoryRef = useRef([]);
+
   const loadCoreData = useCallback((targetMonth = month) => {
+    const reqId = ++coreReqRef.current;
     return Promise.all([
       api.getDashboard(targetMonth),
       api.getCategories(),
       api.getBills(),
     ])
       .then(([dashRes, catRes, billsRes]) => {
+        if (reqId !== coreReqRef.current) return;
         setDashboard(dashRes);
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
         setAlertsOverride(null);
       })
-      .catch((err) => notify(err.message));
+      .catch((err) => {
+        if (reqId === coreReqRef.current) notify(err.message);
+      });
   }, [month, notify]);
 
   useEffect(() => {
-    let active = true;
+    const reqId = ++coreReqRef.current;
     Promise.all([
       api.getDashboard(month),
       api.getCategories(),
       api.getBills(),
     ])
       .then(([dashRes, catRes, billsRes]) => {
-        if (!active) return;
+        if (reqId !== coreReqRef.current) return;
         setDashboard(dashRes);
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
       })
       .catch((err) => {
-        if (active) notify(err.message);
+        if (reqId === coreReqRef.current) notify(err.message);
       });
-    return () => {
-      active = false;
-    };
   }, [month, notify]);
 
   const activeMeta = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
@@ -193,7 +197,9 @@ export default function App() {
         setActiveTab(e.state.solTab);
         setTxFilter(e.state.solFilter || {});
         setNavCounter((c) => c + 1);
-        setNavHistory((prev) => prev.slice(0, -1));
+        const nextHist = navHistoryRef.current.slice(0, -1);
+        navHistoryRef.current = nextHist;
+        setNavHistory(nextHist);
       }
     }
     window.addEventListener('popstate', onPopState);
@@ -216,10 +222,11 @@ export default function App() {
 
   const handleNavigate = useCallback((tabId, filter = {}) => {
     setDrawerOpen(false);
-    setNavHistory((prev) => {
-      if (tabId === activeTab && Object.keys(filter).length === 0) return prev;
-      return [...prev.slice(-14), { tab: activeTab, filter: txFilter }];
-    });
+    if (!(tabId === activeTab && Object.keys(filter).length === 0)) {
+      const nextHist = [...navHistoryRef.current.slice(-14), { tab: activeTab, filter: txFilter }];
+      navHistoryRef.current = nextHist;
+      setNavHistory(nextHist);
+    }
     setTxFilter(filter);
     setNavCounter((c) => c + 1);
     setActiveTab(tabId);
@@ -233,15 +240,16 @@ export default function App() {
 
   const handleGoBack = useCallback(() => {
     setDrawerOpen(false);
-    setNavHistory((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setActiveTab(last.tab);
-      setTxFilter(last.filter || {});
-      setNavCounter((c) => c + 1);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return prev.slice(0, -1);
-    });
+    const prev = navHistoryRef.current;
+    if (prev.length === 0) return;
+    const last = prev[prev.length - 1];
+    const nextHist = prev.slice(0, -1);
+    navHistoryRef.current = nextHist;
+    setNavHistory(nextHist);
+    setActiveTab(last.tab);
+    setTxFilter(last.filter || {});
+    setNavCounter((c) => c + 1);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   const { dragOffset, drawerWidth } = useLeftDrawerSwipe({
@@ -336,7 +344,7 @@ export default function App() {
               onClick={() => setDrawerOpen(false)}
               aria-label="Close menu"
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
                 <path d="M18 6L6 18M6 6l12 12" />
               </svg>
             </button>
@@ -360,6 +368,7 @@ export default function App() {
               id={isDrawer ? undefined : `nav-${item.id}`}
               type="button"
               className={`nav-btn ${activeTab === item.id ? 'active' : ''}`}
+              aria-current={activeTab === item.id ? 'page' : undefined}
               onClick={() => handleNavigate(item.id)}
             >
               {item.icon}
@@ -401,7 +410,7 @@ export default function App() {
           className="drawer-backdrop"
           style={{
             backgroundColor: `rgba(8, 11, 18, ${(0.54 * drawerProgress).toFixed(3)})`,
-            transition: dragOffset !== null ? 'none' : 'background-color 0.24s ease',
+            transition: dragOffset !== null ? 'none' : 'background-color 0.24s var(--ease-drawer)',
           }}
           onClick={() => setDrawerOpen(false)}
         >
@@ -411,7 +420,8 @@ export default function App() {
             style={{
               width: drawerWidth,
               transform: `translate3d(${openPx - drawerWidth}px, 0, 0)`,
-              transition: dragOffset !== null ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
+              transition: dragOffset !== null ? 'none' : 'transform 0.24s var(--ease-drawer)',
+              willChange: dragOffset !== null ? 'transform' : 'auto',
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -430,7 +440,7 @@ export default function App() {
               aria-label="Open menu"
               title="Open menu (or swipe from left edge)"
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
                 <path d="M4 7h16M4 12h16M4 17h16" />
               </svg>
             </button>
@@ -443,7 +453,7 @@ export default function App() {
                 aria-label="Go back"
                 title="Back"
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M15 18l-6-6 6-6" />
                 </svg>
               </button>
@@ -459,6 +469,7 @@ export default function App() {
                   type="button"
                   onClick={() => setMonth((m) => shiftMonth(m, -1))}
                   title="Previous month"
+                  aria-label="Previous month"
                 >
                   ‹
                 </button>
@@ -468,6 +479,7 @@ export default function App() {
                   type="button"
                   onClick={() => setMonth((m) => shiftMonth(m, 1))}
                   title="Next month"
+                  aria-label="Next month"
                 >
                   ›
                 </button>
@@ -491,7 +503,7 @@ export default function App() {
               title={alertsCount > 0 ? `${alertsCount} alert(s) need attention` : 'Notifications — All clear'}
               aria-label={alertsCount > 0 ? `${alertsCount} notifications` : 'Notifications'}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9" />
                 <path d="M13.73 21a2 2 0 01-3.46 0" />
               </svg>
@@ -528,7 +540,7 @@ export default function App() {
                 className="btn btn-danger btn-sm"
                 onClick={() => handleNavigate('settings', { subTab: 'plaid' })}
               >
-                Reconnect →
+                Reconnect
               </button>
             </section>
           )}
@@ -642,7 +654,7 @@ export default function App() {
                   gap: 6,
                 }}
               >
-                <span style={{ fontSize: 22, color: 'var(--accent-positive)' }}>✓</span>
+                <span aria-hidden="true" style={{ fontSize: 22, color: 'var(--accent-income)' }}>✓</span>
                 <div style={{ fontWeight: 700, fontSize: 14 }}>All systems healthy</div>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
                   Plaid bank connections, RapidAPI (Zillow), and Google Drive backups have no active errors.
@@ -655,7 +667,7 @@ export default function App() {
                   style={{
                     padding: 13,
                     borderRadius: 'var(--radius-sm)',
-                    border: '1px solid var(--border-subtle)',
+                    border: '1px solid var(--border-hairline)',
                     background: 'var(--accent-danger-soft)',
                     display: 'flex',
                     flexDirection: 'column',
@@ -664,7 +676,7 @@ export default function App() {
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <span
-                      className="pill"
+                      className="badge"
                       style={{
                         background: 'var(--accent-danger)',
                         color: '#ffffff',
@@ -685,7 +697,7 @@ export default function App() {
                       </button>
                     )}
                   </div>
-                  <div style={{ fontWeight: 750, fontSize: 14, color: 'var(--ink-primary)' }}>
+                  <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--ink-primary)' }}>
                     {alert.title}
                   </div>
                   {alert.detail && (
@@ -704,7 +716,7 @@ export default function App() {
                         });
                       }}
                     >
-                      {alert.action_label || 'Open Settings'} →
+                      {alert.action_label || 'Open Settings'}
                     </button>
                   </div>
                 </div>
