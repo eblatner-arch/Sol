@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.21.0
+- **Built-in Sol MCP Server (Gemini Web & Mobile) + OAuth 2.1:**
+  - Added a Streamable HTTP MCP Server at `/mcp` with **44 full CRUD tools** covering the entire Sol financial model: **Transactions** (create, edit every field, split/unsplit, bulk update, link/unlink transfers, review all, delete), **Spending Plan & Budget** (set/update monthly targets), **Categories & Category Groups** (create, edit, reorder, budget visibility, delete), **Recurring Bills & Subscriptions** (create, edit every field, delete), **Rules** (create, edit, apply, delete), **Accounts & Balances** (create, edit, close/reopen, reorder, log balance snapshots), and **Reports & Balance History**.
+  - Added complete **OAuth 2.1** authorization (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize` with brute-force-protected Sol passcode consent screen, and `/oauth/token` with PKCE `S256` + rotating refresh tokens).
+  - Added **Settings → AI & MCP** (`McpServerCard`) with an instant Enable/Disable kill switch, **Full Read & Write vs. Read-Only** toggle, optional Dynamic Client Registration toggle (defaults OFF for strict static credentials), 1-click Copy for MCP URL / Client ID / Client Secret / Passcode, credential rotation, session revocation, and a live Recent MCP Activity audit log.
+  - Hard-blocks destructive or secret endpoints (`reset_data`, Plaid/Google/RapidAPI keys, raw SQLite export) from MCP access.
+
 ## 1.20.1
 - **Clean, Deduplicated Quicken Simplifi Export Bundle & Mobile Viewport Zoom Fix:**
   - Removed the duplicate `Accounts_Full/` folder, duplicate `All_Accounts_Simplifi_Full.csv`, and mismatched extra columns (`Status`, `Account`) from the Simplifi export.

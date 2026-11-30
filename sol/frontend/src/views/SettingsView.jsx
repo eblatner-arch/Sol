@@ -4,6 +4,7 @@ import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
 import { useConfirm } from '../components/ConfirmDialog';
 import CsvAccountSetupModal from '../components/CsvAccountSetupModal';
 import GoogleDriveBackupCard from '../components/GoogleDriveBackupCard';
+import McpServerCard from '../components/McpServerCard';
 import SheetModal from '../components/SheetModal';
 import ZillowPropertiesCard from '../components/ZillowPropertiesCard';
 import { openPlaidLinkModal } from '../plaidLink';
@@ -592,6 +593,9 @@ export default function SettingsView({
         </button>
         <button type="button" className={`filter-pill ${subTab === 'backups' ? 'active' : ''}`} onClick={() => setSubTab('backups')}>
           Exports &amp; Backups
+        </button>
+        <button type="button" className={`filter-pill ${subTab === 'mcp' ? 'active' : ''}`} onClick={() => setSubTab('mcp')}>
+          AI &amp; MCP
         </button>
       </div>
 
@@ -1817,6 +1821,9 @@ export default function SettingsView({
           </section>
         </div>
       )}
+
+      {/* SUBTAB 5: AI & MCP SERVER (GEMINI WEB) */}
+      {subTab === 'mcp' && <McpServerCard notify={notify} />}
 
       {/* Attach Plaid Account -> Take Over Manual Account Modal */}
       {attachModal && (

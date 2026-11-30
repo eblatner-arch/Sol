@@ -9,10 +9,11 @@ from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -90,6 +91,21 @@ from .sync_service import (
     takeover_manual_account_with_plaid,
     utc_now_iso,
 )
+from .mcp_service import (
+    build_authorization_server_metadata,
+    build_protected_resource_metadata,
+    create_authorization_code,
+    exchange_oauth_token,
+    get_mcp_status,
+    handle_mcp_rpc,
+    register_dynamic_client,
+    render_authorize_html,
+    resolve_public_origin,
+    revoke_mcp_tokens,
+    rotate_mcp_credentials,
+    save_mcp_settings,
+    verify_bearer_token,
+)
 from .transfer_service import (
     auto_link_transfers,
     find_transfer_candidates,
@@ -125,7 +141,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.20.1",
+    version="1.21.0",
     lifespan=lifespan,
 )
 
@@ -3753,6 +3769,422 @@ def api_gdrive_restore_backup(payload: GoogleDriveRestorePayload):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Restore from Google Drive failed: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Sol MCP Server (Gemini Web / Streamable HTTP) & OAuth 2.1
+# ---------------------------------------------------------------------------
+class McpSettingsPayload(BaseModel):
+    enabled: Optional[bool] = None
+    allow_writes: Optional[bool] = None
+    allow_dcr: Optional[bool] = None
+    public_url: Optional[str] = None
+    passcode: Optional[str] = None
+
+
+class McpRotatePayload(BaseModel):
+    rotate_passcode: bool = False
+
+
+class McpRevokePayload(BaseModel):
+    session_id: Optional[str] = None
+
+
+@app.get("/api/mcp/status")
+def api_mcp_status(request: Request):
+    with get_db() as conn:
+        origin = resolve_public_origin(conn, request.headers, request.url)
+        return get_mcp_status(conn, request_origin=origin)
+
+
+@app.put("/api/mcp/settings")
+def api_mcp_save_settings(payload: McpSettingsPayload, request: Request):
+    with get_db() as conn:
+        try:
+            save_mcp_settings(
+                conn,
+                enabled=payload.enabled,
+                allow_writes=payload.allow_writes,
+                allow_dcr=payload.allow_dcr,
+                public_url=payload.public_url,
+                passcode=payload.passcode,
+            )
+            origin = resolve_public_origin(conn, request.headers, request.url)
+            return get_mcp_status(conn, request_origin=origin)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/mcp/rotate-credentials")
+def api_mcp_rotate_credentials(payload: McpRotatePayload, request: Request):
+    with get_db() as conn:
+        rotate_mcp_credentials(conn, rotate_passcode=payload.rotate_passcode)
+        origin = resolve_public_origin(conn, request.headers, request.url)
+        return get_mcp_status(conn, request_origin=origin)
+
+
+@app.post("/api/mcp/revoke")
+def api_mcp_revoke(payload: McpRevokePayload, request: Request):
+    with get_db() as conn:
+        revoked = revoke_mcp_tokens(conn, session_id=payload.session_id)
+        origin = resolve_public_origin(conn, request.headers, request.url)
+        status = get_mcp_status(conn, request_origin=origin)
+        return {"revoked": revoked, **status}
+
+
+@app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/mcp")
+def oauth_protected_resource_metadata(request: Request):
+    with get_db() as conn:
+        origin = resolve_public_origin(conn, request.headers, request.url)
+        return build_protected_resource_metadata(origin)
+
+
+@app.get("/.well-known/oauth-authorization-server")
+def oauth_authorization_server_metadata(request: Request):
+    with get_db() as conn:
+        origin = resolve_public_origin(conn, request.headers, request.url)
+        return build_authorization_server_metadata(conn, origin)
+
+
+@app.post("/oauth/register")
+async def oauth_dynamic_register(request: Request):
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    with get_db() as conn:
+        try:
+            reg = register_dynamic_client(conn, body if isinstance(body, dict) else {})
+            return JSONResponse(content=reg, status_code=201)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/oauth/authorize")
+def oauth_authorize_get(
+    client_id: str = Query(default=""),
+    redirect_uri: str = Query(default=""),
+    response_type: str = Query(default="code"),
+    state: str = Query(default=""),
+    scope: str = Query(default="sol:read sol:write"),
+    code_challenge: str = Query(default=""),
+    code_challenge_method: str = Query(default="S256"),
+):
+    if response_type != "code":
+        raise HTTPException(status_code=400, detail="Unsupported response_type (expected 'code')")
+    with get_db() as conn:
+        status = get_mcp_status(conn)
+        if not status["enabled"]:
+            return HTMLResponse(
+                "<h3>Sol MCP Server is disabled.</h3><p>Enable it in Sol Settings &rarr; AI &amp; MCP first.</p>",
+                status_code=403,
+            )
+        html_doc = render_authorize_html(
+            client_name=client_id or "Gemini Custom App",
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            allow_writes=bool(status["allow_writes"]),
+        )
+        return HTMLResponse(content=html_doc)
+
+
+@app.post("/oauth/authorize")
+async def oauth_authorize_post(request: Request):
+    form = await request.form()
+    decision = str(form.get("decision") or "deny")
+    client_id = str(form.get("client_id") or "")
+    redirect_uri = str(form.get("redirect_uri") or "")
+    state = str(form.get("state") or "")
+    scope = str(form.get("scope") or "sol:read sol:write")
+    code_challenge = str(form.get("code_challenge") or "")
+    code_challenge_method = str(form.get("code_challenge_method") or "S256")
+    passcode = str(form.get("passcode") or "")
+
+    sep = "&" if "?" in redirect_uri else "?"
+    if decision != "approve":
+        params = {"error": "access_denied"}
+        if state:
+            params["state"] = state
+        return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+
+    remote_ip = (
+        (request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or "")
+        .split(",")[0]
+        .strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    with get_db() as conn:
+        status = get_mcp_status(conn)
+        code, err = create_authorization_code(
+            conn,
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            passcode=passcode,
+            remote_ip=remote_ip,
+        )
+        if err or not code:
+            html_doc = render_authorize_html(
+                client_name=client_id or "Gemini Custom App",
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                state=state,
+                scope=scope,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                allow_writes=bool(status["allow_writes"]),
+                error_message=err or "Authorization failed.",
+            )
+            return HTMLResponse(content=html_doc, status_code=400)
+
+    params = {"code": code}
+    if state:
+        params["state"] = state
+    return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+
+
+@app.post("/oauth/token")
+async def oauth_token_endpoint(request: Request):
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        data = await request.json()
+    else:
+        form = await request.form()
+        data = dict(form)
+
+    client_id = str(data.get("client_id") or "")
+    client_secret = str(data.get("client_secret") or "")
+
+    # Support HTTP Basic client auth (RFC 6749 client_secret_basic)
+    auth_hdr = request.headers.get("authorization") or ""
+    if auth_hdr.lower().startswith("basic ") and (not client_id or not client_secret):
+        try:
+            import base64 as _b64
+
+            decoded = _b64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
+            if ":" in decoded:
+                b_id, b_sec = decoded.split(":", 1)
+                client_id = client_id or b_id
+                client_secret = client_secret or b_sec
+        except Exception:
+            pass
+
+    with get_db() as conn:
+        try:
+            tok = exchange_oauth_token(
+                conn,
+                grant_type=str(data.get("grant_type") or ""),
+                code=str(data.get("code") or ""),
+                redirect_uri=str(data.get("redirect_uri") or ""),
+                client_id=client_id,
+                client_secret=client_secret,
+                code_verifier=str(data.get("code_verifier") or ""),
+                refresh_token=str(data.get("refresh_token") or ""),
+            )
+            return JSONResponse(
+                content=tok,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+        except PermissionError as exc:
+            return JSONResponse(content={"error": "access_denied", "error_description": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse(content={"error": "invalid_grant", "error_description": str(exc)}, status_code=400)
+
+
+def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
+    """Dispatches MCP tool calls directly to Sol's own validated API handlers."""
+    # --- Read Tools ---
+    if tool_name == "get_dashboard":
+        return api_dashboard(month=args.get("month"))
+    if tool_name == "get_spending_plan":
+        return api_get_budget(month=args.get("month"))
+    if tool_name == "run_report":
+        return api_reports(
+            start_month=args.get("start_month"),
+            end_month=args.get("end_month"),
+            spending_filter="all",
+            search=args.get("search"),
+            account_id=args.get("account_id"),
+            group_id=None,
+            category_id=args.get("category_id"),
+            include_hidden=bool(args.get("include_hidden", False)),
+        )
+    if tool_name == "list_accounts":
+        return api_list_accounts()
+    if tool_name == "get_balance_history":
+        return api_balance_history(
+            account_id=args.get("account_id"),
+            account_ids=None,
+            group=args.get("group"),
+            include_closed=bool(args.get("include_closed", False)),
+        )
+    if tool_name == "list_transactions":
+        return api_list_transactions(
+            month=args.get("month"),
+            start_date=args.get("start_date"),
+            end_date=args.get("end_date"),
+            search=args.get("search"),
+            account_id=args.get("account_id"),
+            category_id=args.get("category_id"),
+            bucket=args.get("bucket"),
+            review_status=args.get("review_status"),
+            include_hidden=bool(args.get("include_hidden", False)),
+            include_ids=False,
+            limit=min(500, max(1, int(args.get("limit") or 100))),
+        )
+    if tool_name == "list_categories":
+        return api_list_categories()
+    if tool_name == "list_recurring_bills":
+        return api_list_bills()
+    if tool_name == "list_rules":
+        return api_list_rules()
+    if tool_name == "list_merchants":
+        return api_list_merchants()
+    if tool_name == "find_transfer_candidates":
+        return api_transfer_candidates(int(args["tx_id"]))
+
+    # --- Transactions Write Tools ---
+    if tool_name == "create_transaction":
+        return api_create_transaction(TransactionCreatePayload(**args))
+    if tool_name == "update_transaction":
+        tx_id = int(args["tx_id"])
+        patch_args = {k: v for k, v in args.items() if k != "tx_id"}
+        return api_update_transaction(tx_id, TransactionUpdatePayload(**patch_args))
+    if tool_name == "delete_transaction":
+        return api_delete_transaction(int(args["tx_id"]))
+    if tool_name == "split_transaction":
+        return api_split_transaction(int(args["tx_id"]), TransactionSplitPayload(splits=args["splits"]))
+    if tool_name == "unsplit_transaction":
+        return api_unsplit_transaction(int(args["tx_id"]))
+    if tool_name == "bulk_update_transactions":
+        return api_bulk_update_transactions(TransactionBulkPayload(**args))
+    if tool_name == "review_all_transactions":
+        return api_review_all_transactions(month=args.get("month"))
+    if tool_name == "link_transfer_pair":
+        return api_link_transfer(int(args["tx_id"]), TransferLinkPayload(peer_tx_id=int(args["peer_tx_id"])))
+    if tool_name == "unlink_transfer_pair":
+        return api_unlink_transfer(int(args["tx_id"]))
+    if tool_name == "auto_link_transfers":
+        return api_auto_link_transfers()
+    if tool_name == "rename_merchant":
+        return api_rename_merchant(MerchantRenamePayload(**args))
+
+    # --- Budget & Categories / Groups Write Tools ---
+    if tool_name == "set_budget_target":
+        return api_put_budget_target(BudgetTargetPayload(**args))
+    if tool_name == "create_category_group":
+        return api_create_category_group(CategoryGroupCreatePayload(**args))
+    if tool_name == "update_category_group":
+        gid = int(args["group_id"])
+        patch_args = {k: v for k, v in args.items() if k != "group_id"}
+        return api_update_category_group(gid, CategoryGroupUpdatePayload(**patch_args))
+    if tool_name == "delete_category_group":
+        return api_delete_category_group(int(args["group_id"]))
+    if tool_name == "create_category":
+        return api_create_category(CategoryCreatePayload(**args))
+    if tool_name == "update_category":
+        cid = int(args["category_id"])
+        patch_args = {k: v for k, v in args.items() if k != "category_id"}
+        return api_update_category(cid, CategoryUpdatePayload(**patch_args))
+    if tool_name == "delete_category":
+        return api_delete_category(int(args["category_id"]))
+    if tool_name == "bulk_category_budget_visibility":
+        return api_bulk_category_budget_visibility(CategoryBulkVisibilityPayload(**args))
+
+    # --- Recurring Bills & Subscriptions Write Tools ---
+    if tool_name == "create_recurring_bill":
+        return api_create_bill(BillCreatePayload(**args))
+    if tool_name == "update_recurring_bill":
+        bid = int(args["bill_id"])
+        patch_args = {k: v for k, v in args.items() if k != "bill_id"}
+        return api_update_bill(bid, BillUpdatePayload(**patch_args))
+    if tool_name == "delete_recurring_bill":
+        return api_delete_bill(int(args["bill_id"]))
+
+    # --- Rules Write Tools ---
+    if tool_name == "create_rule":
+        return api_create_rule(RulePayload(**args))
+    if tool_name == "update_rule":
+        rid = int(args["rule_id"])
+        patch_args = {k: v for k, v in args.items() if k != "rule_id"}
+        return api_update_rule(rid, RulePayload(**patch_args))
+    if tool_name == "delete_rule":
+        return api_delete_rule(int(args["rule_id"]))
+    if tool_name == "apply_rules":
+        return api_apply_rules(only_uncategorized=bool(args.get("only_uncategorized", False)))
+
+    # --- Accounts & Balances Write Tools ---
+    if tool_name == "create_account":
+        return api_create_account(AccountCreatePayload(**args))
+    if tool_name == "update_account":
+        aid = int(args["account_id"])
+        patch_args = {k: v for k, v in args.items() if k != "account_id"}
+        return api_update_account(aid, AccountUpdatePayload(**patch_args))
+    if tool_name == "close_account":
+        aid = int(args["account_id"])
+        return api_close_account(aid, AccountClosePayload(closed_at=args.get("closed_at")))
+    if tool_name == "reopen_account":
+        return api_reopen_account(int(args["account_id"]))
+    if tool_name == "reorder_accounts":
+        return api_reorder_accounts(AccountReorderPayload(ordered_ids=args["ordered_ids"]))
+    if tool_name == "save_account_group_order":
+        return api_save_account_group_order(AccountGroupOrderPayload(group_order=args["group_order"]))
+    if tool_name == "log_balance_snapshot":
+        return api_balance_checkin(BalanceCheckinPayload(**args))
+
+    raise ValueError(f"Unsupported MCP tool: {tool_name}")
+
+
+@app.post("/mcp")
+async def mcp_streamable_http_post(request: Request):
+    with get_db() as conn:
+        origin = resolve_public_origin(conn, request.headers, request.url)
+        session = verify_bearer_token(conn, request.headers.get("authorization") or "")
+    if not session:
+        return JSONResponse(
+            content={"error": "unauthorized", "error_description": "Valid OAuth 2.1 Bearer token required."},
+            status_code=401,
+            headers={
+                "WWW-Authenticate": f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp"'
+            },
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+            status_code=400,
+        )
+
+    status_code, resp_payload = handle_mcp_rpc(
+        get_db,
+        body,
+        dispatcher=_dispatch_mcp_tool,
+        app_version=app.version,
+        client_name=session.get("client_name") or "Gemini",
+    )
+    if status_code == 202 or resp_payload is None:
+        return Response(status_code=202)
+    return JSONResponse(content=resp_payload, status_code=status_code)
+
+
+@app.get("/mcp")
+def mcp_streamable_http_get():
+    return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+
+@app.delete("/mcp")
+def mcp_streamable_http_delete():
+    return Response(status_code=200)
 
 
 # ---------------------------------------------------------------------------

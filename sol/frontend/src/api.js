@@ -237,6 +237,14 @@ export const api = {
     request('/zillow/properties', { method: 'POST', body: JSON.stringify(payload) }),
   refreshZillowAccount: (accountId) =>
     request(`/accounts/${accountId}/zillow-refresh`, { method: 'POST' }),
+
+  getMcpStatus: () => request('/mcp/status'),
+  saveMcpSettings: (payload) =>
+    request('/mcp/settings', { method: 'PUT', body: JSON.stringify(payload) }),
+  rotateMcpCredentials: (payload = {}) =>
+    request('/mcp/rotate-credentials', { method: 'POST', body: JSON.stringify(payload) }),
+  revokeMcpTokens: (payload = {}) =>
+    request('/mcp/revoke', { method: 'POST', body: JSON.stringify(payload) }),
 };
 
 export function formatMoney(value, { signed = false, decimals = 2 } = {}) {

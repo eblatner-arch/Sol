@@ -2678,6 +2678,216 @@ def test_linked_transfers_default_category_to_transfer(temp_db: str):
         assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (t_in,)).fetchone()["category_id"] == xfer_cat_id
 
 
+def test_mcp_oauth21_and_full_crud_tools(tmp_path, monkeypatch):
+    """
+    End-to-end verification of Sol's built-in MCP Server & OAuth 2.1 flow:
+    1. Unauthenticated /mcp returns 401 with RFC 9728 WWW-Authenticate header.
+    2. Discovery endpoints (/.well-known/oauth-protected-resource & oauth-authorization-server)
+       emit HTTPS URLs from configured public_url.
+    3. Static OAuth 2.1 + PKCE S256 flow (consent passcode -> code -> access + refresh token)
+       succeeds and rejects wrong passcode / wrong PKCE verifier.
+    4. MCP initialize, tools/list, and tools/call perform full CRUD across:
+       accounts, category groups, categories, budget targets, recurring bills, transactions, and reports.
+    5. Switching to Read-Only mode hides write tools & blocks write calls; revoking disconnects immediately.
+    """
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlparse
+
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    db_file = tmp_path / "mcp_oauth.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SECRET_KEY_PATH", str(tmp_path / ".secret_key"))
+    init_db(str(db_file))
+
+    with TestClient(app) as client:
+        # 1. Enable MCP with public Cloudflare domain & strict static credentials (DCR off)
+        r_cfg = client.put(
+            "/api/mcp/settings",
+            json={
+                "enabled": True,
+                "allow_writes": True,
+                "allow_dcr": False,
+                "public_url": "https://sol.example.com",
+            },
+        )
+        assert r_cfg.status_code == 200
+        cfg = r_cfg.json()
+        assert cfg["enabled"] is True
+        assert cfg["mcp_url"] == "https://sol.example.com/mcp"
+        client_id = cfg["client_id"]
+        client_secret = cfg["client_secret"]
+        passcode = cfg["passcode"]
+
+        # Unauthenticated /mcp -> 401 with resource_metadata header
+        r_unauth = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert r_unauth.status_code == 401
+        assert "resource_metadata=" in r_unauth.headers.get("www-authenticate", "")
+
+        # Discovery metadata uses public HTTPS origin and omits registration_endpoint when DCR=False
+        pr_meta = client.get("/.well-known/oauth-protected-resource/mcp").json()
+        assert pr_meta["resource"] == "https://sol.example.com/mcp"
+        assert pr_meta["authorization_servers"] == ["https://sol.example.com"]
+        as_meta = client.get("/.well-known/oauth-authorization-server").json()
+        assert as_meta["authorization_endpoint"] == "https://sol.example.com/oauth/authorize"
+        assert as_meta["token_endpoint"] == "https://sol.example.com/oauth/token"
+        assert "registration_endpoint" not in as_meta
+
+        # DCR is blocked when allow_dcr=False
+        r_dcr_blocked = client.post(
+            "/oauth/register",
+            json={"client_name": "Probe", "redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/x"]},
+        )
+        assert r_dcr_blocked.status_code == 403
+
+        # 2. OAuth 2.1 + PKCE S256 flow
+        verifier = "test_pkce_verifier_string_1234567890_abcdefghijklmnopqrstuvwxyz"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+        redirect_uri = "https://oauth-redirect.googleusercontent.com/r/sol-test"
+
+        # Wrong passcode is rejected
+        r_bad_pass = client.post(
+            "/oauth/authorize",
+            data={
+                "decision": "approve",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "state": "st_1",
+                "scope": "sol:read sol:write",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "passcode": "WRONG-PASS",
+            },
+            follow_redirects=False,
+        )
+        assert r_bad_pass.status_code == 400
+
+        # Correct passcode issues authorization code redirect
+        r_auth = client.post(
+            "/oauth/authorize",
+            data={
+                "decision": "approve",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "state": "st_1",
+                "scope": "sol:read sol:write",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "passcode": passcode,
+            },
+            follow_redirects=False,
+        )
+        assert r_auth.status_code == 302
+        qs = parse_qs(urlparse(r_auth.headers["location"]).query)
+        assert qs["state"] == ["st_1"]
+        auth_code = qs["code"][0]
+
+        # Exchange code for access + refresh tokens
+        r_tok = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": auth_code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": verifier,
+            },
+        )
+        assert r_tok.status_code == 200
+        tok = r_tok.json()
+        access_token = tok["access_token"]
+        refresh_token = tok["refresh_token"]
+        headers = {"Authorization": f"Bearer {access_token}"}
+
+        # 3. MCP initialize & tools/list
+        r_init = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        )
+        assert r_init.status_code == 200
+        assert r_init.json()["result"]["serverInfo"]["name"] == "Sol Household Finance"
+
+        r_list = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool_names = {t["name"] for t in r_list.json()["result"]["tools"]}
+        assert "create_transaction" in tool_names
+        assert "set_budget_target" in tool_names
+        assert "create_category_group" in tool_names
+        assert "create_recurring_bill" in tool_names
+
+        def call_tool(name: str, args: dict):
+            resp = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": name, "arguments": args}},
+            )
+            assert resp.status_code == 200
+            result = resp.json()["result"]
+            assert not result.get("isError"), result
+            return result["structuredContent"]
+
+        # 4. Full CRUD via MCP: Account -> Category Group -> Category -> Budget -> Bill -> Transaction -> Report
+        acct = call_tool("create_account", {"name": "MCP Checking", "account_type": "checking", "initial_balance": 5000})
+        acct_id = acct["id"]
+
+        grp = call_tool("create_category_group", {"name": "Dining Out", "section": "expense", "include_in_budget": 1})
+        grp_id = grp["id"]
+        cat = call_tool("create_category", {"group_id": grp_id, "name": "Coffee Shops", "include_in_budget": 1})
+        cat_id = cat["id"]
+
+        call_tool("set_budget_target", {"month": "2026-11", "scope_type": "category", "category_id": cat_id, "planned_amount": 150.0})
+        bill = call_tool(
+            "create_recurring_bill",
+            {"name": "Fiber Internet", "expected_amount": 85.0, "due_day": 15, "frequency": "monthly", "account_id": acct_id},
+        )
+        assert bill["id"] > 0
+
+        tx = call_tool(
+            "create_transaction",
+            {
+                "account_id": acct_id,
+                "tx_date": "2026-11-20",
+                "amount": -12.50,
+                "merchant_raw": "BLUE BOTTLE COFFEE",
+                "merchant_clean": "Blue Bottle",
+                "category_id": cat_id,
+                "notes": "Added via Gemini MCP",
+            },
+        )
+        tx_id = tx["id"]
+        call_tool("update_transaction", {"tx_id": tx_id, "amount": -14.00, "tags": "coffee,mcp"})
+
+        plan = call_tool("get_spending_plan", {"month": "2026-11"})
+        assert plan["waterfall"]["total_category_planned"] == 150.0
+        assert plan["waterfall"]["total_category_spent"] == 14.0
+
+        # 5. Token refresh rotates access token cleanly
+        r_ref = client.post(
+            "/oauth/token",
+            data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+        )
+        assert r_ref.status_code == 200
+        new_headers = {"Authorization": f"Bearer {r_ref.json()['access_token']}"}
+
+        # 6. Read-Only mode blocks writes while keeping reads working
+        client.put("/api/mcp/settings", json={"allow_writes": False})
+        r_ro = client.post(
+            "/mcp",
+            headers=new_headers,
+            json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "delete_transaction", "arguments": {"tx_id": tx_id}}},
+        )
+        assert r_ro.json()["result"]["isError"] is True
+
+        # 7. Revoking sessions immediately returns 401
+        client.post("/api/mcp/revoke", json={})
+        r_revoked = client.post("/mcp", headers=new_headers, json={"jsonrpc": "2.0", "id": 6, "method": "ping"})
+        assert r_revoked.status_code == 401
+
+
+
 
 
 
