@@ -664,17 +664,23 @@ def test_monarch_and_simplifi_csv_import_export_bundles_and_category_plan_visibi
             assert "Balances/BOA_Checking_Balances.csv" in names
             assert "Balances/Joint_Savings_Balances.csv" in names
 
-        # Verify Simplifi ZIP contains All_Accounts + per-account Import Template, Full, and Historical Balances CSVs
+        # Verify Simplifi ZIP contains clean deduplicated All_Accounts + per-account Accounts/ & Balances/ CSVs
         s_zip_bytes = build_export_bundle_zip(conn, fmt="simplifi")
         with zipfile.ZipFile(io.BytesIO(s_zip_bytes), "r") as zf:
             snames = set(zf.namelist())
-            assert "All_Accounts_Simplifi_Full.csv" in snames
-            assert "All_Accounts_Simplifi_Template.csv" in snames
-            assert "Accounts_Import_Template/BOA_Checking_Simplifi_Import.csv" in snames
-            assert "Accounts_Import_Template/Joint_Savings_Simplifi_Import.csv" in snames
-            assert "Balances/BOA_Checking_Simplifi_Balances.csv" in snames
-            assert "Balances/Joint_Savings_Simplifi_Balances.csv" in snames
-            sb_rows = list(csv.DictReader(io.StringIO(zf.read("Balances/BOA_Checking_Simplifi_Balances.csv").decode("utf-8"))))
+            assert snames == {
+                "All_Accounts_Transactions.csv",
+                "Accounts/BOA_Checking_Transactions.csv",
+                "Accounts/Joint_Savings_Transactions.csv",
+                "Balances/BOA_Checking_Balances.csv",
+                "Balances/Joint_Savings_Balances.csv",
+            }
+            all_rows = list(csv.DictReader(io.StringIO(zf.read("All_Accounts_Transactions.csv").decode("utf-8"))))
+            assert list(all_rows[0].keys()) == ["Date", "Payee", "Amount", "Category", "Tags", "Notes", "Check_No"]
+            boa_rows = list(csv.DictReader(io.StringIO(zf.read("Accounts/BOA_Checking_Transactions.csv").decode("utf-8"))))
+            assert list(boa_rows[0].keys()) == ["Date", "Payee", "Amount", "Category", "Tags", "Notes", "Check_No"]
+            assert boa_rows[0]["Date"] == "11/28/26"
+            sb_rows = list(csv.DictReader(io.StringIO(zf.read("Balances/BOA_Checking_Balances.csv").decode("utf-8"))))
             assert list(sb_rows[0].keys()) == ["Date", "Amount"]
             assert sb_rows[0]["Date"] == "11/30/23"
             assert sb_rows[0]["Amount"] == "12471.53"
@@ -1234,8 +1240,11 @@ def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypa
             assert "All_Accounts_Transactions.csv" in zf.namelist()
             assert "Accounts/Primary_Checking_Transactions.csv" in zf.namelist()
         with zipfile.ZipFile(io.BytesIO(by_name["sol-simplifi-2026-11-29.zip"]["content"]), "r") as zf:
-            assert "All_Accounts_Simplifi_Full.csv" in zf.namelist()
-            assert "Accounts_Import_Template/Primary_Checking_Simplifi_Import.csv" in zf.namelist()
+            assert set(zf.namelist()) == {
+                "All_Accounts_Transactions.csv",
+                "Accounts/Primary_Checking_Transactions.csv",
+                "Balances/Primary_Checking_Balances.csv",
+            }
 
         # Verify exactly 7 snapshots survive (2026-11-23..2026-11-29) and oldest 2 were trashed
         listed = gdrive_service.list_drive_backups(settings, http_fn=fake_http)

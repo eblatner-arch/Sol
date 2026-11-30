@@ -125,7 +125,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.20.0",
+    version="1.20.1",
     lifespan=lifespan,
 )
 
@@ -3514,12 +3514,11 @@ def api_export_monarch_balances_csv(account_id: Optional[int] = Query(default=No
 @app.get("/api/export/simplifi.csv")
 def api_export_simplifi_csv(
     account_id: Optional[int] = Query(default=None),
-    mode: str = Query(default="full"),
+    mode: str = Query(default="template"),
 ):
     with get_db() as conn:
         csv_data = export_simplifi_csv(conn, account_id=account_id, mode=mode)
-    suffix = "template" if mode == "template" else "full"
-    filename = f"simplifi-transactions-{suffix}-{date.today().isoformat()}.csv"
+    filename = f"simplifi-transactions-{date.today().isoformat()}.csv"
     return PlainTextResponse(
         content=csv_data,
         media_type="text/csv; charset=utf-8",

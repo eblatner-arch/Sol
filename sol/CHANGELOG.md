@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.20.1
+- **Clean, Deduplicated Quicken Simplifi Export Bundle & Mobile Viewport Zoom Fix:**
+  - Removed the duplicate `Accounts_Full/` folder, duplicate `All_Accounts_Simplifi_Full.csv`, and mismatched extra columns (`Status`, `Account`) from the Simplifi export.
+  - Every Simplifi transaction CSV (`All_Accounts_Transactions.csv`, `Accounts/<Account>_Transactions.csv`, `/api/export/simplifi.csv`, and Google Drive's `sol-simplifi-transactions-*.csv`) now uses the exact official 7-column Quicken Simplifi import template (`Date,Payee,Amount,Category,Tags,Notes,Check_No`, `M/D/YY`).
+  - `simplifi.zip` now mirrors Monarch's clean layout with one file per account: `All_Accounts_Transactions.csv`, `Accounts/<Account>_Transactions.csv`, and `Balances/<Account>_Balances.csv` (`Date,Amount`, `M/D/YY`).
+  - **Fixed Intermittent Mobile Zoom-Out on iOS Safari:** Replaced bare `1fr` CSS grid tracks (`minmax(auto, 1fr)`) with `minmax(0, 1fr)` on `.app-shell`, `.two-col-grid`, `.budget-sub-row`, and `.kpi-strip`, added `min-width: 0` on panels/grid children, and set `overflow-x: clip` on `html, body` so long transaction rows in `Transactions to Review` can never stretch the document width and force iOS Safari to zoom out.
+
 ## 1.20.0
 - **Transactions UI Alignment, Transfer Auto-Categorization, Swipe Fix & Graph Scrubbing Fix:**
   - **Clean Mobile Transactions & Inspector Alignment:** Fixed iOS Safari `<input type="date">` overflow into the adjacent `Signed Amount ($)` field, upgraded `.form-grid` mobile stacking (`210px`) + dedicated `.form-grid-2` for compact Date/Amount pairs, gave `Account` and `Top Bill / Subscription Link` full width on mobile so nothing clips (`Everyda…`, `Payment To Acct…`), and cleaned up sub-tab labels to match Sol’s monochrome design language.

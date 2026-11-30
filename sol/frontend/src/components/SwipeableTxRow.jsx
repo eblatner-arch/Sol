@@ -272,7 +272,7 @@ export default function SwipeableTxRow({
           if (onOpenInspector) onOpenInspector(tx, 'details');
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: 1 }}>
           {selectable && (
             <input
               type="checkbox"

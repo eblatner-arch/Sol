@@ -1764,11 +1764,11 @@ export default function SettingsView({
               <a className="btn btn-primary" href="./api/export/simplifi.zip" download style={{ textDecoration: 'none' }}>
                 ⬇ Simplifi Full Bundle (.zip)
               </a>
-              <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=template" download style={{ textDecoration: 'none' }}>
-                ↓ Import Template (.csv)
+              <a className="btn btn-subtle" href="./api/export/simplifi.csv" download style={{ textDecoration: 'none' }}>
+                ↓ All Transactions (.csv)
               </a>
-              <a className="btn btn-subtle" href="./api/export/simplifi.csv?mode=full" download style={{ textDecoration: 'none' }}>
-                ↓ Simplifi Full (.csv)
+              <a className="btn btn-subtle" href="./api/export/simplifi-balances.csv" download style={{ textDecoration: 'none' }}>
+                ↓ All Balances (.csv)
               </a>
             </div>
           </section>

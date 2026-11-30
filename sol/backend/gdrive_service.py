@@ -791,7 +791,7 @@ def build_daily_backup_artifacts(
         monarch_zip = build_export_bundle_zip(conn, fmt="monarch")
         monarch_csv = export_monarch_csv(conn, account_id=None).encode("utf-8")
         simplifi_zip = build_export_bundle_zip(conn, fmt="simplifi")
-        simplifi_csv = export_simplifi_csv(conn, account_id=None, mode="full").encode("utf-8")
+        simplifi_csv = export_simplifi_csv(conn, account_id=None).encode("utf-8")
     finally:
         conn.close()
 

@@ -1881,56 +1881,34 @@ def export_monarch_balances_csv(
 def export_simplifi_csv(
     conn: sqlite3.Connection,
     account_id: Optional[int] = None,
-    mode: str = "full",
+    mode: str = "template",
 ) -> str:
     """
-    Exports transactions in Quicken Simplifi's CSV formats:
-    - mode == 'template': Official Quicken Simplifi Manual Import Template
-      (`Date,Payee,Amount,Category,Tags,Notes,Check_No`, dates formatted `M/D/YY`,
-      plain signed decimal amounts per Simplifi Support Article 4413430).
-    - mode == 'full': Quicken Simplifi Full Reference Export
-      (`Date,Account,Status,Payee,Category,Tags,Notes,Amount`, `M/D/YYYY`).
+    Exports transactions strictly matching Quicken Simplifi's official manual CSV
+    import template (Simplifi Support Article 4413430):
+    `Date,Payee,Amount,Category,Tags,Notes,Check_No` with `M/D/YY` dates and
+    plain signed decimal amounts (negative for expenses, no '$' or commas).
     """
+    del mode  # Kept for backwards compatibility; all Simplifi exports use the official 7-column template
     rows = _query_exportable_transactions(conn, account_id=account_id)
     buf = io.StringIO()
-
-    if mode == "template":
-        fieldnames = ["Date", "Payee", "Amount", "Category", "Tags", "Notes", "Check_No"]
-        writer = csv.DictWriter(buf, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in rows:
-            payee = (r["merchant"] or r["original_description"] or "Transaction").strip()
-            cat_label = (r["category"] or ("Transfer" if r["is_transfer"] else "")).strip()
-            writer.writerow(
-                {
-                    "Date": format_date_mdy_short_year(r["date"]),
-                    "Payee": payee,
-                    "Amount": f"{float(r['amount']):.2f}",
-                    "Category": cat_label,
-                    "Tags": (r["tags"] or "").strip(),
-                    "Notes": (r["notes"] or "").strip(),
-                    "Check_No": "",
-                }
-            )
-    else:
-        fieldnames = ["Date", "Account", "Status", "Payee", "Category", "Tags", "Notes", "Amount"]
-        writer = csv.DictWriter(buf, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in rows:
-            payee = (r["merchant"] or r["original_description"] or "Transaction").strip()
-            cat_label = r["category"] or ("Transfer" if r["is_transfer"] else "Uncategorized")
-            writer.writerow(
-                {
-                    "Date": format_date_mdy_no_pad(r["date"]),
-                    "Account": r["account"],
-                    "Status": "Pending" if r["is_pending"] else "Cleared",
-                    "Payee": payee,
-                    "Category": cat_label,
-                    "Tags": r["tags"] or "",
-                    "Notes": r["notes"] or "",
-                    "Amount": f"{float(r['amount']):.2f}",
-                }
-            )
+    fieldnames = ["Date", "Payee", "Amount", "Category", "Tags", "Notes", "Check_No"]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for r in rows:
+        payee = (r["merchant"] or r["original_description"] or "Transaction").strip()
+        cat_label = (r["category"] or ("Transfer" if r["is_transfer"] else "")).strip()
+        writer.writerow(
+            {
+                "Date": format_date_mdy_short_year(r["date"]),
+                "Payee": payee,
+                "Amount": f"{float(r['amount']):.2f}",
+                "Category": cat_label,
+                "Tags": (r["tags"] or "").strip(),
+                "Notes": (r["notes"] or "").strip(),
+                "Check_No": "",
+            }
+        )
     return buf.getvalue()
 
 
@@ -2069,11 +2047,9 @@ def build_export_bundle_zip(
         * All_Accounts_Balances.csv (Monarch `Date,Balance,Account` format)
         * Balances/<Account_Name>_Balances.csv (one per account)
     - fmt == 'simplifi':
-        * All_Accounts_Simplifi_Full.csv (`Date,Account,Status,Payee,Category,Tags,Notes,Amount`, M/D/YYYY)
-        * All_Accounts_Simplifi_Template.csv (`Date,Payee,Amount,Category,Tags,Notes,Check_No`, M/D/YY)
-        * Accounts_Import_Template/<Account_Name>_Simplifi_Import.csv (per-account Simplifi manual import template)
-        * Accounts_Full/<Account_Name>_Simplifi_Full.csv (one per account)
-        * Balances/<Account_Name>_Simplifi_Balances.csv (`Date,Amount`, M/D/YY per account for Simplifi Historical Balance import)
+        * All_Accounts_Transactions.csv (official 7-col `Date,Payee,Amount,Category,Tags,Notes,Check_No`, M/D/YY)
+        * Accounts/<Account_Name>_Transactions.csv (one ready-to-import CSV per account)
+        * Balances/<Account_Name>_Balances.csv (one `Date,Amount`, M/D/YY historical balances CSV per account)
     - fmt == 'sol':
         * All_Accounts_Transactions.csv
         * Accounts/<Account_Name>_Transactions.csv (one per account)
@@ -2103,21 +2079,16 @@ def build_export_bundle_zip(
                 zf.writestr(f"Balances/{slug}_Balances.csv", export_monarch_balances_csv(conn, account_id=aid))
 
         elif fmt == "simplifi":
-            zf.writestr("All_Accounts_Simplifi_Full.csv", export_simplifi_csv(conn, account_id=None, mode="full"))
-            zf.writestr("All_Accounts_Simplifi_Template.csv", export_simplifi_csv(conn, account_id=None, mode="template"))
+            zf.writestr("All_Accounts_Transactions.csv", export_simplifi_csv(conn, account_id=None))
             for acct in accounts:
                 slug = unique_slug(acct["name"])
                 aid = int(acct["id"])
                 zf.writestr(
-                    f"Accounts_Import_Template/{slug}_Simplifi_Import.csv",
-                    export_simplifi_csv(conn, account_id=aid, mode="template"),
+                    f"Accounts/{slug}_Transactions.csv",
+                    export_simplifi_csv(conn, account_id=aid),
                 )
                 zf.writestr(
-                    f"Accounts_Full/{slug}_Simplifi_Full.csv",
-                    export_simplifi_csv(conn, account_id=aid, mode="full"),
-                )
-                zf.writestr(
-                    f"Balances/{slug}_Simplifi_Balances.csv",
+                    f"Balances/{slug}_Balances.csv",
                     export_simplifi_balances_csv(conn, account_id=aid),
                 )
         else:
