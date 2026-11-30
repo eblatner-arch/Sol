@@ -113,3 +113,14 @@ export function getDaysRemainingInMonth(monthStr) {
   const daysInMonth = new Date(y, m, 0).getDate();
   return Math.max(1, daysInMonth - now.getDate() + 1);
 }
+
+export const BALANCE_SERIES_COLORS = [
+  '#ea580c', // Sol ember
+  '#10b981', // Emerald
+  '#0ea5e9', // Sky
+  '#f59e0b', // Amber
+  '#14b8a6', // Teal
+  '#3b82f6', // Blue
+  '#ec4899', // Rose
+  '#84cc16', // Lime
+];

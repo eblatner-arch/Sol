@@ -3,6 +3,7 @@ import { api, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
 import SheetModal from './components/SheetModal';
 import { useLeftDrawerSwipe } from './hooks/useLeftDrawerSwipe';
+import AccountHistoryView from './views/AccountHistoryView';
 import BudgetView from './views/BudgetView';
 import CheckInImportView from './views/CheckInImportView';
 import DashboardView from './views/DashboardView';
@@ -12,6 +13,11 @@ import SettingsView from './views/SettingsView';
 import TransactionsView from './views/TransactionsView';
 
 const MONTH_TABS = new Set(['dashboard', 'budget', 'recurring', 'transactions', 'reports']);
+const ACCOUNT_HISTORY_META = {
+  id: 'account_history',
+  label: 'Balance History',
+  title: 'Balance History',
+};
 
 const NAV_ITEMS = [
   {
@@ -178,7 +184,10 @@ export default function App() {
       });
   }, [month, notify]);
 
-  const activeMeta = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+  const activeMeta =
+    activeTab === 'account_history'
+      ? ACCOUNT_HISTORY_META
+      : NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
 
   useEffect(() => {
     document.title = `${activeMeta.label} · Sol`;
@@ -610,6 +619,17 @@ export default function App() {
                 accounts={accounts}
                 categoriesTree={categoriesTree}
                 bills={billsList}
+                initialFilter={txFilter}
+                onDataChanged={() => loadCoreData(month)}
+                onNavigate={handleNavigate}
+                notify={notify}
+              />
+            )}
+
+            {activeTab === 'account_history' && (
+              <AccountHistoryView
+                key={`hist-${navCounter}`}
+                accounts={accounts}
                 initialFilter={txFilter}
                 onDataChanged={() => loadCoreData(month)}
                 onNavigate={handleNavigate}

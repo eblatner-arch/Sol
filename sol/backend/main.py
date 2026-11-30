@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from .budget_service import (
     current_month_str,
     enrich_bill_metadata,
+    get_balance_history,
     get_monthly_budget_view,
     get_net_worth_history,
     get_reports_view,
@@ -120,7 +121,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.18.0",
+    version="1.19.0",
     lifespan=lifespan,
 )
 
@@ -184,6 +185,10 @@ class AccountUpdatePayload(BaseModel):
 
 class AccountReorderPayload(BaseModel):
     ordered_ids: List[int]
+
+
+class AccountGroupOrderPayload(BaseModel):
+    group_order: List[str]
 
 
 class AccountAttachPlaidPayload(BaseModel):
@@ -510,6 +515,41 @@ def _get_app_setting(conn: sqlite3.Connection, key: str) -> str:
     return str(row["value"]) if row and row["value"] is not None else ""
 
 
+DEFAULT_ACCOUNT_GROUP_ORDER = [
+    "Cash & Banking",
+    "Credit Cards",
+    "Investments & Retirement",
+    "Real Estate & Loans",
+    "Other Accounts",
+]
+
+
+def _sanitize_account_group_order(raw_order: Optional[List[str]]) -> List[str]:
+    allowed = set(DEFAULT_ACCOUNT_GROUP_ORDER)
+    cleaned: List[str] = []
+    for item in raw_order or []:
+        label = str(item or "").strip()
+        if label in allowed and label not in cleaned:
+            cleaned.append(label)
+    for fallback in DEFAULT_ACCOUNT_GROUP_ORDER:
+        if fallback not in cleaned:
+            cleaned.append(fallback)
+    return cleaned
+
+
+def _get_account_group_order(conn: sqlite3.Connection) -> List[str]:
+    raw = _get_app_setting(conn, "account_group_order")
+    if not raw:
+        return list(DEFAULT_ACCOUNT_GROUP_ORDER)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return _sanitize_account_group_order(parsed)
+    except Exception:
+        pass
+    return list(DEFAULT_ACCOUNT_GROUP_ORDER)
+
+
 def _set_service_error(key: str, message: Optional[str]) -> None:
     """Persists or clears a service-level error in its own committed transaction (never rolled back by HTTPException)."""
     with get_db() as conn:
@@ -820,6 +860,7 @@ def api_dashboard(month: Optional[str] = Query(default=None)):
         budget = get_monthly_budget_view(conn, month=month)
         net_worth = get_net_worth_history(conn)
         accounts = _list_accounts_with_latest_balance(conn)
+        account_group_order = _get_account_group_order(conn)
         recent_rows = conn.execute(
             f"""
             {TX_JOINED_SELECT}
@@ -858,6 +899,7 @@ def api_dashboard(month: Optional[str] = Query(default=None)):
         "budget": budget,
         "net_worth": net_worth,
         "accounts": accounts,
+        "account_group_order": account_group_order,
         "recent_transactions": [_attach_tx_brand(dict(r)) for r in recent_rows],
         "needs_review_transactions": [_attach_tx_brand(dict(r)) for r in needs_review_rows],
         "needs_review_count": int(needs_review_total),
@@ -1195,7 +1237,10 @@ def api_run_sync(payload: SyncRunRequest):
 @app.get("/api/accounts")
 def api_list_accounts():
     with get_db() as conn:
-        return {"accounts": _list_accounts_with_latest_balance(conn)}
+        return {
+            "accounts": _list_accounts_with_latest_balance(conn),
+            "account_group_order": _get_account_group_order(conn),
+        }
 
 
 @app.post("/api/accounts")
@@ -1388,6 +1433,14 @@ def api_reorder_accounts(payload: AccountReorderPayload):
                 (idx * 10, int(aid)),
             )
     return {"reordered": len(payload.ordered_ids)}
+
+
+@app.post("/api/accounts/group-order")
+def api_save_account_group_order(payload: AccountGroupOrderPayload):
+    cleaned = _sanitize_account_group_order(payload.group_order)
+    with get_db() as conn:
+        _upsert_app_setting(conn, "account_group_order", json.dumps(cleaned))
+    return {"group_order": cleaned}
 
 
 @app.post("/api/accounts/{manual_account_id}/attach-plaid")
@@ -1869,6 +1922,44 @@ def api_balance_checkin(payload: BalanceCheckinPayload):
             )
             saved += 1
     return {"saved": saved, "balance_date": snap_date}
+
+
+@app.get("/api/balances/history")
+def api_balance_history(
+    account_id: Optional[int] = Query(default=None),
+    account_ids: Optional[str] = Query(default=None),
+    group: Optional[str] = Query(default=None),
+    include_closed: bool = Query(default=False),
+):
+    parsed_ids: Optional[List[int]] = None
+    if account_id is not None:
+        parsed_ids = [int(account_id)]
+    elif account_ids:
+        parsed_ids = []
+        for raw in account_ids.split(","):
+            raw = raw.strip()
+            if raw:
+                try:
+                    parsed_ids.append(int(raw))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid account_id '{raw}'") from exc
+
+    with get_db() as conn:
+        return get_balance_history(
+            conn,
+            account_ids=parsed_ids,
+            group=group,
+            include_closed=include_closed,
+        )
+
+
+@app.delete("/api/balances/{balance_id}")
+def api_delete_balance_snapshot(balance_id: int):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM account_balances WHERE id = ?", (int(balance_id),))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Balance snapshot not found")
+    return {"deleted": True, "id": int(balance_id)}
 
 
 # ---------------------------------------------------------------------------

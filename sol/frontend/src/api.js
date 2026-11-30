@@ -164,6 +164,8 @@ export const api = {
     request(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   reorderAccounts: (orderedIds) =>
     request('/accounts/reorder', { method: 'POST', body: JSON.stringify({ ordered_ids: orderedIds }) }),
+  saveAccountGroupOrder: (groupOrder) =>
+    request('/accounts/group-order', { method: 'POST', body: JSON.stringify({ group_order: groupOrder }) }),
   attachPlaidToManualAccount: (manualAccountId, payload) =>
     request(`/accounts/${manualAccountId}/attach-plaid`, { method: 'POST', body: JSON.stringify(payload) }),
   closeAccount: (id, payload = {}) =>
@@ -176,6 +178,16 @@ export const api = {
     request(`/accounts/${id}/clear-deleted-tombstones`, { method: 'POST' }),
   submitBalanceCheckin: (payload) =>
     request('/balances/checkin', { method: 'POST', body: JSON.stringify(payload) }),
+  getBalanceHistory: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/balances/history${suffix}`);
+  },
+  deleteBalanceSnapshot: (balanceId) =>
+    request(`/balances/${balanceId}`, { method: 'DELETE' }),
 
   getInstitutions: () => request('/institutions'),
   savePlaidSettings: (payload) =>

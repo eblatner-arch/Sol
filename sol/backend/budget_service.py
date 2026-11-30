@@ -996,3 +996,191 @@ def get_net_worth_history(conn: sqlite3.Connection) -> Dict[str, Any]:
         "current_liabilities": latest["liabilities"],
         "current_net_worth": latest["net_worth"],
     }
+
+
+def get_balance_history(
+    conn: sqlite3.Connection,
+    account_ids: Optional[List[int]] = None,
+    group: Optional[str] = None,
+    include_closed: bool = False,
+) -> Dict[str, Any]:
+    """
+    Returns chronological balance history (with forward-fill across dates) for
+    either a single account or a combined set of accounts (e.g., all investments
+    or all Zillow / real estate properties), plus individual recorded snapshots
+    and summary metrics.
+    """
+    from .zillow_service import parse_property_meta
+
+    rows = conn.execute(
+        """
+        SELECT
+            a.*,
+            i.name AS institution_name,
+            i.provider AS institution_provider,
+            ab.current_balance AS current_balance,
+            ab.balance_date AS latest_balance_date,
+            ab.source AS latest_balance_source,
+            (SELECT COUNT(*) FROM account_balances ab_c WHERE ab_c.account_id = a.id) AS snapshot_count
+        FROM accounts a
+        LEFT JOIN institutions i ON i.id = a.institution_id
+        LEFT JOIN account_balances ab ON ab.id = (
+            SELECT ab2.id
+            FROM account_balances ab2
+            WHERE ab2.account_id = a.id
+            ORDER BY ab2.balance_date DESC, ab2.id DESC
+            LIMIT 1
+        )
+        ORDER BY COALESCE(a.is_closed, 0) ASC, a.sort_order ASC, a.name ASC
+        """
+    ).fetchall()
+
+    all_accounts: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["property_meta"] = parse_property_meta(item.get("property_meta"))
+        all_accounts.append(item)
+
+    selected: List[Dict[str, Any]] = []
+    if account_ids:
+        wanted = {int(aid) for aid in account_ids}
+        selected = [a for a in all_accounts if int(a["id"]) in wanted]
+    else:
+        g = (group or "all").strip().lower()
+        for a in all_accounts:
+            if a.get("is_hidden"):
+                continue
+            if not include_closed and a.get("is_closed"):
+                continue
+            atype = (a.get("account_type") or "").lower()
+            has_zillow = bool((a.get("zillow_zpid") or "").strip())
+            if g in ("investments", "investment"):
+                if atype == "investment":
+                    selected.append(a)
+            elif g in ("zillow", "properties", "real_estate", "property"):
+                if has_zillow or atype == "asset":
+                    selected.append(a)
+            elif g in ("real_estate_and_loans", "property_and_loans"):
+                if has_zillow or atype in ("asset", "loan"):
+                    selected.append(a)
+            elif g in ("loans", "loan"):
+                if atype == "loan":
+                    selected.append(a)
+            elif g in ("cash", "banking"):
+                if atype in ("checking", "savings"):
+                    selected.append(a)
+            elif g in ("credit", "credit_cards"):
+                if atype == "credit":
+                    selected.append(a)
+            else:
+                selected.append(a)
+
+    mode = "single" if (account_ids and len(account_ids) == 1) else "combined"
+    if not selected:
+        return {
+            "mode": mode,
+            "accounts": [],
+            "points": [],
+            "snapshots": [],
+            "summary": {
+                "current_value": 0.0,
+                "start_value": 0.0,
+                "change_amount": 0.0,
+                "change_pct": 0.0,
+                "high_value": 0.0,
+                "high_date": None,
+                "low_value": 0.0,
+                "low_date": None,
+                "latest_date": None,
+                "snapshot_count": 0,
+            },
+        }
+
+    sel_ids = [int(a["id"]) for a in selected]
+    acct_name_map = {int(a["id"]): a["name"] for a in selected}
+    placeholders = ",".join("?" for _ in sel_ids)
+    bal_rows = conn.execute(
+        f"""
+        SELECT id, account_id, balance_date, current_balance, source
+        FROM account_balances
+        WHERE account_id IN ({placeholders})
+        ORDER BY balance_date ASC, id ASC
+        """,
+        sel_ids,
+    ).fetchall()
+
+    dates_sorted = sorted({r["balance_date"] for r in bal_rows})
+    updates_by_date: Dict[str, List[Tuple[int, float]]] = {}
+    snapshots: List[Dict[str, Any]] = []
+    for r in bal_rows:
+        aid = int(r["account_id"])
+        bal = round(float(r["current_balance"]), 2)
+        updates_by_date.setdefault(r["balance_date"], []).append((aid, bal))
+        snapshots.append(
+            {
+                "id": int(r["id"]),
+                "account_id": aid,
+                "account_name": acct_name_map.get(aid, "Account"),
+                "balance_date": r["balance_date"],
+                "current_balance": bal,
+                "source": r["source"] or "sync",
+            }
+        )
+
+    running: Dict[int, float] = {}
+    points: List[Dict[str, Any]] = []
+    for d in dates_sorted:
+        for aid, bal in updates_by_date.get(d, []):
+            running[aid] = bal
+        total = round(sum(running.values()), 2)
+        points.append(
+            {
+                "date": d,
+                "total": total,
+                "by_account": {str(aid): round(val, 2) for aid, val in running.items()},
+            }
+        )
+
+    if points:
+        start_val = points[0]["total"]
+        cur_val = points[-1]["total"]
+        change_amt = round(cur_val - start_val, 2)
+        change_pct = round((change_amt / abs(start_val)) * 100, 2) if start_val != 0 else 0.0
+        high_pt = max(points, key=lambda p: p["total"])
+        low_pt = min(points, key=lambda p: p["total"])
+        summary = {
+            "current_value": cur_val,
+            "start_value": start_val,
+            "change_amount": change_amt,
+            "change_pct": change_pct,
+            "high_value": high_pt["total"],
+            "high_date": high_pt["date"],
+            "low_value": low_pt["total"],
+            "low_date": low_pt["date"],
+            "latest_date": points[-1]["date"],
+            "snapshot_count": len(snapshots),
+        }
+    else:
+        summary = {
+            "current_value": 0.0,
+            "start_value": 0.0,
+            "change_amount": 0.0,
+            "change_pct": 0.0,
+            "high_value": 0.0,
+            "high_date": None,
+            "low_value": 0.0,
+            "low_date": None,
+            "latest_date": None,
+            "snapshot_count": 0,
+        }
+
+    snapshots.reverse()
+
+    return {
+        "mode": mode,
+        "accounts": selected,
+        "points": points,
+        "snapshots": snapshots[:400],
+        "summary": summary,
+    }
+

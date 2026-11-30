@@ -2348,6 +2348,129 @@ def test_close_and_reopen_account_lifecycle(tmp_path, monkeypatch):
             assert sync_after["tx_added"] == 1
 
 
+def test_account_group_ordering_and_balance_history_graphs(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. POST /api/accounts/group-order persists custom Overview type-group order in GET /api/dashboard & GET /api/accounts.
+    2. GET /api/balances/history returns single-account and forward-filled combined series for
+       Investments and Zillow / Real Estate properties, excluding closed accounts from combined groups.
+    3. DELETE /api/balances/{id} cleanly removes a single snapshot.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = tmp_path / "group_and_history.db"
+    monkeypatch.setenv("SOL_DB_PATH", str(db_file))
+    init_db(str(db_file))
+
+    with TestClient(app) as client:
+        # 1. Custom Overview group order
+        custom_order = [
+            "Investments & Retirement",
+            "Cash & Banking",
+            "Real Estate & Loans",
+            "Credit Cards",
+        ]
+        r_ord = client.post("/api/accounts/group-order", json={"group_order": custom_order})
+        assert r_ord.status_code == 200
+        saved_order = r_ord.json()["group_order"]
+        assert saved_order[:4] == custom_order
+        assert saved_order[4] == "Other Accounts"
+
+        dash = client.get("/api/dashboard").json()
+        assert dash["account_group_order"] == saved_order
+        accts_resp = client.get("/api/accounts").json()
+        assert accts_resp["account_group_order"] == saved_order
+
+        # 2. Create two investment accounts, one closed investment, and two properties (one Zillow)
+        inv1 = client.post(
+            "/api/accounts",
+            json={"name": "Fidelity 401k", "account_type": "investment", "tracking_mode": "balance_only"},
+        ).json()["id"]
+        inv2 = client.post(
+            "/api/accounts",
+            json={"name": "Vanguard IRA", "account_type": "investment", "tracking_mode": "balance_only"},
+        ).json()["id"]
+        inv_closed = client.post(
+            "/api/accounts",
+            json={"name": "Old Brokerage", "account_type": "investment", "tracking_mode": "balance_only"},
+        ).json()["id"]
+        prop1 = client.post(
+            "/api/accounts",
+            json={
+                "name": "3 Park Gate Dr",
+                "account_type": "asset",
+                "tracking_mode": "balance_only",
+                "zillow_zpid": "12345678",
+            },
+        ).json()["id"]
+        prop2 = client.post(
+            "/api/accounts",
+            json={"name": "Lake Cabin", "account_type": "asset", "tracking_mode": "balance_only"},
+        ).json()["id"]
+
+        # Record staggered daily snapshots to verify forward-fill on combined graph
+        client.post(
+            "/api/balances/checkin",
+            json={"balance_date": "2026-11-01", "entries": [{"account_id": inv1, "current_balance": 100000}, {"account_id": inv2, "current_balance": 50000}, {"account_id": inv_closed, "current_balance": 10000}]},
+        )
+        client.post(
+            "/api/balances/checkin",
+            json={"balance_date": "2026-11-02", "entries": [{"account_id": inv1, "current_balance": 102500}]},
+        )
+        client.post(
+            "/api/balances/checkin",
+            json={"balance_date": "2026-11-03", "entries": [{"account_id": inv2, "current_balance": 51500}]},
+        )
+        client.post(f"/api/accounts/{inv_closed}/close", json={"closed_at": "2026-11-02"})
+
+        client.post(
+            "/api/balances/checkin",
+            json={"balance_date": "2026-10-01", "entries": [{"account_id": prop1, "current_balance": 650000}, {"account_id": prop2, "current_balance": 200000}]},
+        )
+        client.post(
+            "/api/balances/checkin",
+            json={"balance_date": "2026-11-01", "entries": [{"account_id": prop1, "current_balance": 662000}]},
+        )
+
+        # Single investment history
+        h_single = client.get(f"/api/balances/history?account_id={inv1}").json()
+        assert h_single["mode"] == "single"
+        assert len(h_single["accounts"]) == 1
+        assert [p["total"] for p in h_single["points"]] == [100000.0, 102500.0]
+        assert h_single["summary"]["change_amount"] == 2500.0
+
+        # Combined investments history (excludes closed account, forward-fills inv2 on 11-02 & inv1 on 11-03)
+        h_inv = client.get("/api/balances/history?group=investments").json()
+        assert h_inv["mode"] == "combined"
+        assert {a["id"] for a in h_inv["accounts"]} == {inv1, inv2}
+        pts = {p["date"]: p for p in h_inv["points"]}
+        assert pts["2026-11-01"]["total"] == 150000.0
+        assert pts["2026-11-02"]["total"] == 152500.0
+        assert pts["2026-11-03"]["total"] == 154000.0
+        assert pts["2026-11-03"]["by_account"][str(inv1)] == 102500.0
+        assert pts["2026-11-03"]["by_account"][str(inv2)] == 51500.0
+        assert h_inv["summary"]["current_value"] == 154000.0
+        assert h_inv["summary"]["change_amount"] == 4000.0
+
+        # Combined Zillow / properties history
+        h_prop = client.get("/api/balances/history?group=zillow").json()
+        assert {a["id"] for a in h_prop["accounts"]} == {prop1, prop2}
+        p_pts = {p["date"]: p["total"] for p in h_prop["points"]}
+        assert p_pts["2026-10-01"] == 850000.0
+        assert p_pts["2026-11-01"] == 862000.0
+
+        # Delete a snapshot cleanly
+        snap_to_del = next(s["id"] for s in h_single["snapshots"] if s["balance_date"] == "2026-11-02")
+        r_del = client.delete(f"/api/balances/{snap_to_del}")
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] is True
+        h_after = client.get(f"/api/balances/history?account_id={inv1}").json()
+        assert len(h_after["points"]) == 1
+        assert h_after["points"][0]["date"] == "2026-11-01"
+
+
+
 
 
 

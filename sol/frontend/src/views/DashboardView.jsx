@@ -10,6 +10,23 @@ import { NetWorthChart, PaceProgressBar } from '../components/Charts';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
 
+const DEFAULT_ACCOUNT_GROUP_ORDER = [
+  'Cash & Banking',
+  'Credit Cards',
+  'Investments & Retirement',
+  'Real Estate & Loans',
+  'Other Accounts',
+];
+
+function opensBalanceHistory(acct) {
+  return (
+    acct.account_type === 'investment' ||
+    acct.account_type === 'asset' ||
+    Boolean((acct.zillow_zpid || '').trim()) ||
+    acct.tracking_mode === 'balance_only'
+  );
+}
+
 export default function DashboardView({
   dashboard,
   categoriesTree,
@@ -21,6 +38,10 @@ export default function DashboardView({
   notify,
 }) {
   const [inspectorState, setInspectorState] = useState(null);
+  const [reorderMode, setReorderMode] = useState(false);
+  const [optimisticGroupOrder, setOptimisticGroupOrder] = useState(null);
+  const [optimisticAccountIds, setOptimisticAccountIds] = useState(null);
+  const [savingOrder, setSavingOrder] = useState(false);
 
   if (!dashboard) return null;
 
@@ -29,6 +50,7 @@ export default function DashboardView({
     budget,
     net_worth: netWorth,
     accounts = [],
+    account_group_order: serverGroupOrder = DEFAULT_ACCOUNT_GROUP_ORDER,
     recent_transactions: recentTxs = [],
     needs_review_transactions: reviewQueue = [],
     needs_review_count: reviewCount = 0,
@@ -49,32 +71,103 @@ export default function DashboardView({
   const expectedByToday = ((pacePct || 0) / 100) * catPlanned;
   const paceDelta = Math.round(expectedByToday - catSpent);
 
-  const ACCOUNT_GROUP_ORDER = [
-    'Cash & Banking',
-    'Credit Cards',
-    'Investments & Retirement',
-    'Real Estate & Loans',
-    'Other Accounts',
-  ];
+  const effectiveGroupOrder =
+    optimisticGroupOrder ||
+    (Array.isArray(serverGroupOrder) && serverGroupOrder.length > 0
+      ? serverGroupOrder
+      : DEFAULT_ACCOUNT_GROUP_ORDER);
+
+  const orderedActiveAccounts = optimisticAccountIds
+    ? [...activeAccounts].sort((a, b) => {
+        const ia = optimisticAccountIds.indexOf(a.id);
+        const ib = optimisticAccountIds.indexOf(b.id);
+        if (ia === -1 && ib === -1) return (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id - b.id;
+        if (ia === -1) return 1;
+        if (ib === -1) return -1;
+        return ia - ib;
+      })
+    : [...activeAccounts].sort(
+        (a, b) =>
+          (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+          (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' })
+      );
+
   const groupedMap = {};
-  activeAccounts.forEach((a) => {
+  orderedActiveAccounts.forEach((a) => {
     const label = getAccountGroupLabel(a.account_type);
     if (!groupedMap[label]) groupedMap[label] = [];
     groupedMap[label].push(a);
   });
-  const groupedAccounts = {};
-  ACCOUNT_GROUP_ORDER.forEach((label) => {
+
+  const fullGroupOrder = [...effectiveGroupOrder];
+  DEFAULT_ACCOUNT_GROUP_ORDER.forEach((lbl) => {
+    if (!fullGroupOrder.includes(lbl)) fullGroupOrder.push(lbl);
+  });
+
+  const groupedEntries = [];
+  fullGroupOrder.forEach((label) => {
     if (groupedMap[label]?.length) {
-      groupedAccounts[label] = [...groupedMap[label]].sort((a, b) => {
-        const instA = (a.institution_name || (a.zillow_zpid ? 'Zillow' : 'zzz')).toLowerCase();
-        const instB = (b.institution_name || (b.zillow_zpid ? 'Zillow' : 'zzz')).toLowerCase();
-        if (instA !== instB) return instA.localeCompare(instB);
-        return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
-      });
+      groupedEntries.push([label, groupedMap[label]]);
     }
   });
 
   const paidBillsCount = billItems.filter((b) => b.is_paid).length;
+
+  async function handleMoveGroup(groupTitle, delta) {
+    const visibleKeys = groupedEntries.map(([title]) => title);
+    const curVisIdx = visibleKeys.indexOf(groupTitle);
+    const targetVisIdx = curVisIdx + delta;
+    if (curVisIdx < 0 || targetVisIdx < 0 || targetVisIdx >= visibleKeys.length) return;
+
+    const targetTitle = visibleKeys[targetVisIdx];
+    const nextOrder = [...fullGroupOrder];
+    const iA = nextOrder.indexOf(groupTitle);
+    const iB = nextOrder.indexOf(targetTitle);
+    if (iA < 0 || iB < 0) return;
+    [nextOrder[iA], nextOrder[iB]] = [nextOrder[iB], nextOrder[iA]];
+
+    setOptimisticGroupOrder(nextOrder);
+    setSavingOrder(true);
+    try {
+      await api.saveAccountGroupOrder(nextOrder);
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setOptimisticGroupOrder(null);
+      setSavingOrder(false);
+    }
+  }
+
+  async function handleMoveAccountInGroup(groupTitle, idx, delta) {
+    const entry = groupedEntries.find(([title]) => title === groupTitle);
+    if (!entry) return;
+    const list = [...entry[1]];
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= list.length) return;
+    [list[idx], list[targetIdx]] = [list[targetIdx], list[idx]];
+
+    const nextActiveIds = [];
+    groupedEntries.forEach(([title, items]) => {
+      const source = title === groupTitle ? list : items;
+      source.forEach((a) => nextActiveIds.push(a.id));
+    });
+    const activeSet = new Set(nextActiveIds);
+    const remainingIds = accounts.filter((a) => !activeSet.has(a.id)).map((a) => a.id);
+    const fullOrderedIds = [...nextActiveIds, ...remainingIds];
+
+    setOptimisticAccountIds(fullOrderedIds);
+    setSavingOrder(true);
+    try {
+      await api.reorderAccounts(fullOrderedIds);
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setOptimisticAccountIds(null);
+      setSavingOrder(false);
+    }
+  }
 
   async function handleToggleReviewed(tx) {
     try {
@@ -296,53 +389,179 @@ export default function DashboardView({
             </div>
           </section>
 
-          {Object.keys(groupedAccounts).length > 0 && (
+          {groupedEntries.length > 0 && (
             <section className="panel">
               <div className="panel-header">
-                <h2 className="panel-title">Accounts</h2>
-                <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('settings', { subTab: 'plaid' })}>
-                  Manage
-                </button>
+                <div>
+                  <h2 className="panel-title">Accounts</h2>
+                  {reorderMode && (
+                    <p className="panel-subtitle">
+                      Move groups or reorder accounts inside each group
+                    </p>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${reorderMode ? 'btn-primary' : 'btn-subtle'}`}
+                    onClick={() => setReorderMode((v) => !v)}
+                  >
+                    {reorderMode ? 'Done' : 'Reorder'}
+                  </button>
+                  {!reorderMode && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      onClick={() => onNavigate('settings', { subTab: 'plaid' })}
+                    >
+                      Manage
+                    </button>
+                  )}
+                </div>
               </div>
               <div>
-                {Object.entries(groupedAccounts).map(([groupTitle, list]) => {
+                {groupedEntries.map(([groupTitle, list], groupIdx) => {
                   const sum = list.reduce((acc, a) => acc + Number(a.current_balance || 0), 0);
+                  const isInvestmentGroup = groupTitle === 'Investments & Retirement';
+                  const propertyAccountsInGroup = list.filter(
+                    (a) => Boolean((a.zillow_zpid || '').trim()) || a.account_type === 'asset'
+                  );
+                  const showGroupGraph =
+                    !reorderMode &&
+                    (isInvestmentGroup ||
+                      (groupTitle === 'Real Estate & Loans' && propertyAccountsInGroup.length > 0));
+
+                  const openGroupGraph = () => {
+                    if (isInvestmentGroup) {
+                      if (list.length === 1) {
+                        onNavigate('account_history', { account_id: list[0].id });
+                      } else {
+                        onNavigate('account_history', { group: 'investments' });
+                      }
+                    } else if (propertyAccountsInGroup.length === 1) {
+                      onNavigate('account_history', { account_id: propertyAccountsInGroup[0].id });
+                    } else {
+                      onNavigate('account_history', { group: 'zillow' });
+                    }
+                  };
+
                   return (
                     <div key={groupTitle}>
                       <div className="date-group-header">
-                        <span>{groupTitle}</span>
-                        <span className="num" style={{ color: 'var(--ink-primary)' }}>{formatMoney(sum, { decimals: 0 })}</span>
-                      </div>
-                      {list.map((acct) => (
-                        <div
-                          key={acct.id}
-                          role="button"
-                          tabIndex={0}
-                          className="tx-feed-row"
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              onNavigate('transactions', { account_id: acct.id });
-                            }
-                          }}
-                          onClick={() => onNavigate('transactions', { account_id: acct.id })}
-                        >
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontWeight: 700, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {acct.name}
-                              {acct.mask && <span className="mono" style={{ color: 'var(--ink-muted)', fontSize: 12 }}> ··{acct.mask}</span>}
-                            </div>
-                            <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                              {acct.institution_name || 'Manual'} · {acct.sync_cadence}
-                            </div>
-                          </div>
-                          <span className={`num ${Number(acct.current_balance || 0) >= 0 ? 'amt-positive' : ''}`} style={{ fontWeight: 700, flexShrink: 0 }}>
-                            {acct.current_balance !== null && acct.current_balance !== undefined
-                              ? formatMoney(acct.current_balance, { decimals: 0 })
-                              : '—'}
-                          </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                          <span>{groupTitle}</span>
+                          {showGroupGraph && (
+                            <button
+                              type="button"
+                              className="group-graph-btn"
+                              onClick={openGroupGraph}
+                              title={`View combined ${groupTitle} balance graph`}
+                            >
+                              Graph ›
+                            </button>
+                          )}
                         </div>
-                      ))}
+                        {reorderMode ? (
+                          <div className="overview-reorder-pair">
+                            <button
+                              type="button"
+                              className="overview-reorder-btn"
+                              disabled={savingOrder || groupIdx === 0}
+                              aria-label={`Move ${groupTitle} group up`}
+                              title="Move group up"
+                              onClick={() => handleMoveGroup(groupTitle, -1)}
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              className="overview-reorder-btn"
+                              disabled={savingOrder || groupIdx === groupedEntries.length - 1}
+                              aria-label={`Move ${groupTitle} group down`}
+                              title="Move group down"
+                              onClick={() => handleMoveGroup(groupTitle, 1)}
+                            >
+                              ↓
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="num" style={{ color: 'var(--ink-primary)' }}>
+                            {formatMoney(sum, { decimals: 0 })}
+                          </span>
+                        )}
+                      </div>
+                      {list.map((acct, acctIdx) => {
+                        const goToAccount = () => {
+                          if (reorderMode) return;
+                          if (opensBalanceHistory(acct)) {
+                            onNavigate('account_history', { account_id: acct.id });
+                          } else {
+                            onNavigate('transactions', { account_id: acct.id });
+                          }
+                        };
+
+                        return (
+                          <div
+                            key={acct.id}
+                            role={reorderMode ? undefined : 'button'}
+                            tabIndex={reorderMode ? undefined : 0}
+                            className="tx-feed-row"
+                            style={reorderMode ? { cursor: 'default' } : undefined}
+                            onKeyDown={(e) => {
+                              if (!reorderMode && (e.key === 'Enter' || e.key === ' ')) {
+                                e.preventDefault();
+                                goToAccount();
+                              }
+                            }}
+                            onClick={goToAccount}
+                          >
+                            {reorderMode && (
+                              <div className="overview-reorder-pair" style={{ marginRight: 4 }}>
+                                <button
+                                  type="button"
+                                  className="overview-reorder-btn"
+                                  disabled={savingOrder || acctIdx === 0}
+                                  aria-label={`Move ${acct.name} up`}
+                                  title="Move account up"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMoveAccountInGroup(groupTitle, acctIdx, -1);
+                                  }}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  className="overview-reorder-btn"
+                                  disabled={savingOrder || acctIdx === list.length - 1}
+                                  aria-label={`Move ${acct.name} down`}
+                                  title="Move account down"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMoveAccountInGroup(groupTitle, acctIdx, 1);
+                                  }}
+                                >
+                                  ↓
+                                </button>
+                              </div>
+                            )}
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontWeight: 700, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {acct.name}
+                                {acct.mask && <span className="mono" style={{ color: 'var(--ink-muted)', fontSize: 12 }}> ··{acct.mask}</span>}
+                              </div>
+                              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                                {acct.zillow_zpid ? 'Zillow' : acct.institution_name || 'Manual'} · {acct.sync_cadence}
+                              </div>
+                            </div>
+                            <span className={`num ${Number(acct.current_balance || 0) >= 0 ? 'amt-positive' : ''}`} style={{ fontWeight: 700, flexShrink: 0 }}>
+                              {acct.current_balance !== null && acct.current_balance !== undefined
+                                ? formatMoney(acct.current_balance, { decimals: 0 })
+                                : '—'}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   );
                 })}

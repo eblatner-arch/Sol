@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.19.0
+- **Home Account & Group Reordering + Investment & Zillow Balance History Graphs:**
+  - **Reorder Directly on Home (`Overview`):** Tap **Reorder** on the Home **Accounts** panel to move entire account type groups up/down (**Cash & Banking**, **Credit Cards**, **Investments & Retirement**, **Real Estate & Loans**) and reorder accounts within each type group. Persists across devices via `POST /api/accounts/group-order` and `POST /api/accounts/reorder` while keeping **Settings → Accounts** cleanly alphabetical by institution.
+  - **Interactive Balance History Line Graphs (`Investments` & `Zillow`):** Tapping any Investment account, Zillow property, Real Estate/Asset account, or Balance-Only account from Home now opens a dedicated **Balance History** screen with a touch-and-mouse scrubbable line graph (`1M`, `3M`, `6M`, `YTD`, `1Y`, `ALL`), All-Time High/Low stats, recorded snapshots log, `+ Log Balance`, and Zillow `Refresh Zestimate` / property details.
+  - **Combined Portfolio & Property Graphs:** Switch seamlessly between **All Investments (Combined)** (with a **Combined** total curve or **By Account** multi-line comparison) and individual investment accounts, plus **All Properties (Combined)** and individual Zillow property value graphs — also reachable directly via the `Graph ›` chip on Home group headers.
+  - **1-Tap Daily Sync Upgrade:** If a Plaid-linked investment account is still set to `Monthly` sync, the Balance History screen offers a 1-tap **Enable Daily Sync** button so daily market balances are recorded automatically ($0 extra via Plaid).
+
 ## 1.18.0
 - **Clean Account Organization (Home vs. Settings) & Mobile Header Fix:**
   - **Settings Grouped Alphabetically by Institution:** **Settings → Accounts & Sync** now groups connected accounts (Plaid & Zillow) alphabetically by institution (`Ally Bank`, `Bank of America`, `Chase`, `Zillow`, …) with accounts sorted A–Z inside each bank, followed by **Manual Accounts** and **Closed Accounts** cleanly separated at the bottom. Removed the conflicting flat `↑/↓` reorder arrows from Settings.
