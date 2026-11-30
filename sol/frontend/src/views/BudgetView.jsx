@@ -45,6 +45,26 @@ export default function BudgetView({
   const pctSavings = Math.max(0, 100 - pctBills - pctCats);
   const paidBillsCount = bills.filter((b) => b.is_paid).length;
 
+  const recurringIncomeHeaderTotal =
+    wf.effective_recurring_income != null
+      ? wf.effective_recurring_income
+      : (wf.actual_recurring_income || 0) > 0
+        ? (wf.actual_recurring_income || 0) + (wf.remaining_recurring_income || 0)
+        : (wf.planned_recurring_income || 0);
+  const totalSpendingActual =
+    wf.total_non_recurring_spent != null
+      ? wf.total_non_recurring_spent
+      : (wf.total_category_spent || 0) + (otherSpend.total_spent || 0);
+  const actualIncome = wf.actual_income || 0;
+  const totalActualSpend =
+    wf.total_all_spent != null
+      ? wf.total_all_spent
+      : (wf.actual_bills_paid || 0) + totalSpendingActual;
+  const netCashFlow =
+    wf.net_cash_flow_actual != null
+      ? wf.net_cash_flow_actual
+      : actualIncome - totalActualSpend;
+
   async function saveTarget(scopeType, amountStr, extra = {}) {
     const val = parseFloat(amountStr);
     if (Number.isNaN(val) || val < 0) return;
@@ -230,6 +250,35 @@ export default function BudgetView({
           <div style={{ width: `${pctCats}%`, background: 'var(--accent-sol)', borderRadius: 999 }} title="Category Budgets" />
           <div style={{ width: `${pctSavings}%`, background: 'var(--accent-income)', borderRadius: 999 }} title="Unallocated / Savings" />
         </div>
+
+        <div className="plan-cashflow-strip" aria-label="Actual income versus spending">
+          <div className="plan-cashflow-cell">
+            <span className="kpi-label">Actual Income</span>
+            <span className="num amt-positive" style={{ fontSize: 14, fontWeight: 750 }}>
+              +{formatMoney(actualIncome, { decimals: 0 })}
+            </span>
+          </div>
+          <div
+            className="plan-cashflow-cell"
+            title={`Recurring paid ${formatMoney(wf.actual_bills_paid || 0, { decimals: 0 })} + Categories & Not in Plan ${formatMoney(totalSpendingActual, { decimals: 0 })}`}
+          >
+            <span className="kpi-label">Actual Spend</span>
+            <span className="num" style={{ fontSize: 14, fontWeight: 750 }}>
+              {formatMoney(totalActualSpend, { decimals: 0 })}
+            </span>
+          </div>
+          <div className="plan-cashflow-cell" style={{ textAlign: 'right', alignItems: 'flex-end' }}>
+            <span className="kpi-label">
+              {netCashFlow >= 0 ? 'Net Cash Flow' : 'Net Deficit'}
+            </span>
+            <span
+              className={`badge ${netCashFlow >= 0 ? 'badge-income' : 'badge-danger'} num`}
+              style={{ fontSize: 12.5, fontWeight: 750, padding: '2px 8px' }}
+            >
+              {formatMoney(netCashFlow, { signed: true, decimals: 0 })}
+            </span>
+          </div>
+        </div>
       </section>
 
       {/* 1b. Collapsible Recurring Income Strip */}
@@ -255,7 +304,7 @@ export default function BudgetView({
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span className="num amt-positive" style={{ fontWeight: 750, fontSize: 14 }}>
-                +{formatMoney(wf.planned_recurring_income || 0, { decimals: 0 })}
+                +{formatMoney(recurringIncomeHeaderTotal, { decimals: 0 })}
               </span>
               <button
                 type="button"
@@ -377,8 +426,8 @@ export default function BudgetView({
 
       {/* 3. Compact Category Budgets Section */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '2px 4px', gap: 8 }}>
-        <span style={{ fontSize: 12.5, fontWeight: 750, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ink-muted)' }}>
-          Categories · {formatMoney(wf.total_category_spent || 0, { decimals: 0 })} of {formatMoney(wf.total_category_planned || 0, { decimals: 0 })}
+        <span style={{ fontSize: 13, fontWeight: 750, letterSpacing: '0.01em', color: 'var(--ink-secondary)' }}>
+          Spending · <span className="num">{formatMoney(totalSpendingActual, { decimals: 0 })}</span> of <span className="num">{formatMoney(wf.total_category_planned || 0, { decimals: 0 })}</span>
         </span>
         <div style={{ display: 'flex', gap: 6 }}>
           <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowNewGroupSheet(true)}>

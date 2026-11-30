@@ -172,6 +172,7 @@ textarea {
   display: grid;
   grid-template-columns: 244px minmax(0, 1fr);
   min-height: 100dvh;
+  overscroll-behavior-x: none;
 }
 
 .sidebar {
@@ -1567,6 +1568,23 @@ input[type='month'].input {
   min-width: 0;
 }
 
+.plan-cashflow-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.plan-cashflow-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .compact-sub-row {
   display: flex;
   align-items: center;
@@ -1641,6 +1659,12 @@ input[type='month'].input {
   z-index: var(--z-drawer);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
+}
+
+@media (min-width: 781px) {
+  .drawer-backdrop {
+    display: none;
+  }
 }
 
 .mobile-drawer {
@@ -1914,4 +1938,3 @@ input[type='month'].input {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
