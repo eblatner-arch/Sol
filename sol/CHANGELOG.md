@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.27.1
+- **Removed Auto-Generated Transfer Notes:** Auto-created transfer counterpart transactions (`manual_xfer_*`) no longer populate `"Linked transfer with <Account>"` in the Notes field (leaving Notes blank unless the source transaction already had a note).
+
 ## 1.27.0
 - **Recurring Calendar View, Skip-This-Month, Horizontal Recurring Strip in Transactions, & Backup-Safe MCP Settings:**
   - **MCP & Cloudflare Settings Excluded from Backups & Preserved on Restore:** `build_full_backup_archive` now strips `mcp_%` keys from backup snapshots so Cloudflare Access AUD, team domain, public URL, and OAuth tokens are never stored in backups, while `restore_from_backup_bytes` snapshots and re-applies live `mcp_%` settings across restores so restoring an older backup never disconnects MCP / Cloudflare Access.

@@ -368,7 +368,7 @@ def apply_transfer_to_account(
             tx_id,
             src_acct_id,
             tx["tags"] or "",
-            tx["notes"] or f"Linked transfer with {tx['account_name']}",
+            tx["notes"] or "",
         ),
     )
     new_peer_id = int(cur.lastrowid)
