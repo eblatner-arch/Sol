@@ -12,6 +12,14 @@ import ReportsView from './views/ReportsView';
 import SettingsView from './views/SettingsView';
 import TransactionsView from './views/TransactionsView';
 
+function isStandalonePwa() {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.navigator?.standalone === true ||
+    window.matchMedia?.('(display-mode: standalone)')?.matches
+  );
+}
+
 const MONTH_TABS = new Set(['dashboard', 'budget', 'recurring', 'transactions', 'reports']);
 const ACCOUNT_HISTORY_META = {
   id: 'account_history',
@@ -333,6 +341,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    function onResize() {
+      if (window.innerWidth > 780) setDrawerOpen(false);
+    }
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [activeTab, navCounter]);
+
+  useEffect(() => {
     if (!drawerOpen) return undefined;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -357,7 +377,13 @@ export default function App() {
     setNavCounter((c) => c + 1);
     setActiveTab(tabId);
     try {
-      window.history.pushState({ solTab: tabId, solFilter: filter }, '');
+      // In standalone iOS PWA mode, avoid pushing history entries so native edge-swipe-back
+      // cannot render a stale cached page/drawer snapshot on top of the current view.
+      if (isStandalonePwa()) {
+        window.history.replaceState({ solTab: tabId, solFilter: filter }, '');
+      } else {
+        window.history.pushState({ solTab: tabId, solFilter: filter }, '');
+      }
     } catch {
       // ignore
     }
@@ -378,10 +404,14 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const handleOpenDrawer = useCallback(() => setDrawerOpen(true), []);
+  const handleCloseDrawer = useCallback(() => setDrawerOpen(false), []);
+
   const { dragOffset, drawerWidth } = useLeftDrawerSwipe({
     isOpen: drawerOpen,
-    onOpen: () => setDrawerOpen(true),
-    onClose: () => setDrawerOpen(false),
+    onOpen: handleOpenDrawer,
+    onClose: handleCloseDrawer,
+    resetKey: `${activeTab}-${navCounter}`,
   });
 
   async function handleSeedDemo() {

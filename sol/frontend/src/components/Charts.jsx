@@ -31,6 +31,171 @@ export function PaceProgressBar({ spent = 0, planned = 0, color = 'var(--accent-
   );
 }
 
+function parseIsoDateLocal(isoDate) {
+  if (!isoDate || !isoDate.includes('-')) return null;
+  const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d);
+}
+
+function subtractCalendarMonths(dt, months) {
+  const targetMonthIndex = dt.getMonth() - months;
+  const year = dt.getFullYear() + Math.floor(targetMonthIndex / 12);
+  const month = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDay = new Date(year, month + 1, 0).getDate();
+  return new Date(year, month, Math.min(dt.getDate(), lastDay));
+}
+
+function formatShortDateLabel(isoDate) {
+  const dt = parseIsoDateLocal(isoDate);
+  if (!dt) return isoDate || '';
+  return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatAxisDate(isoDate, spanDays) {
+  const dt = parseIsoDateLocal(isoDate);
+  if (!dt) return isoDate || '';
+  if (spanDays <= 120) {
+    return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+  return dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+}
+
+function formatCompactMoney(val) {
+  const num = Number(val || 0);
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(abs >= 10_000_000 ? 1 : 2)}M`;
+  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(abs >= 100_000 ? 0 : 1)}k`;
+  return `${sign}$${Math.round(abs)}`;
+}
+
+function filterPointsByRange(points, range) {
+  if (!points || points.length === 0 || range === 'ALL') return points || [];
+  const latestDt = parseIsoDateLocal(points[points.length - 1].date);
+  if (!latestDt) return points;
+  let cutoffDt;
+  if (range === '1M') {
+    cutoffDt = subtractCalendarMonths(latestDt, 1);
+  } else if (range === '3M') {
+    cutoffDt = subtractCalendarMonths(latestDt, 3);
+  } else if (range === '6M') {
+    cutoffDt = subtractCalendarMonths(latestDt, 6);
+  } else if (range === 'YTD') {
+    cutoffDt = new Date(latestDt.getFullYear(), 0, 1);
+  } else if (range === '1Y') {
+    cutoffDt = subtractCalendarMonths(latestDt, 12);
+  } else {
+    return points;
+  }
+  const cutoffIso = `${cutoffDt.getFullYear()}-${String(cutoffDt.getMonth() + 1).padStart(2, '0')}-${String(cutoffDt.getDate()).padStart(2, '0')}`;
+  const filtered = points.filter((p) => p.date >= cutoffIso);
+  return filtered.length > 0 ? filtered : points.slice(-1);
+}
+
+function downsampleNetWorthPoints(points, range) {
+  if (!points || points.length <= 2) return points || [];
+  const firstDt = parseIsoDateLocal(points[0].date);
+  const lastDt = parseIsoDateLocal(points[points.length - 1].date);
+  const spanDays =
+    firstDt && lastDt ? Math.max(1, Math.round((lastDt - firstDt) / 86400000)) : points.length;
+
+  let mode = null;
+  if (range === 'ALL' && spanDays > 400 && points.length > 36) {
+    mode = 'month';
+  } else if ((range === 'ALL' || range === '1Y' || range === '6M') && points.length > 48) {
+    mode = 'week';
+  }
+  if (!mode) return points;
+
+  const buckets = new Map();
+  for (const pt of points) {
+    let key;
+    if (mode === 'month') {
+      key = pt.date.slice(0, 7);
+    } else {
+      const dt = parseIsoDateLocal(pt.date);
+      const dayOffset = dt && firstDt ? Math.floor((dt - firstDt) / 86400000) : 0;
+      key = `w${Math.floor(dayOffset / 7)}`;
+    }
+    // Keep the latest snapshot within each bucket
+    buckets.set(key, pt);
+  }
+
+  const sampled = Array.from(buckets.values());
+  const firstPt = points[0];
+  const lastPt = points[points.length - 1];
+  if (sampled[0]?.date !== firstPt.date) {
+    sampled.unshift(firstPt);
+  }
+  if (sampled[sampled.length - 1]?.date !== lastPt.date) {
+    sampled.push(lastPt);
+  } else {
+    sampled[sampled.length - 1] = lastPt;
+  }
+  return sampled;
+}
+
+/**
+ * Fritsch-Carlson monotone cubic Hermite spline converted to SVG cubic Bezier segments.
+ * Produces smooth curves without horizontal stair-stepping or overshoot at peaks/valleys.
+ */
+function buildSmoothMonotonePath(pts) {
+  const n = pts.length;
+  if (n === 0) return '';
+  if (n === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  if (n === 2) {
+    return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
+  }
+
+  const dx = new Array(n - 1);
+  const s = new Array(n - 1);
+  for (let i = 0; i < n - 1; i += 1) {
+    dx[i] = pts[i + 1].x - pts[i].x;
+    s[i] = dx[i] > 0 ? (pts[i + 1].y - pts[i].y) / dx[i] : 0;
+  }
+
+  const m = new Array(n);
+  m[0] = s[0];
+  m[n - 1] = s[n - 2];
+  for (let i = 1; i < n - 1; i += 1) {
+    if (s[i - 1] * s[i] <= 0) {
+      m[i] = 0;
+    } else {
+      m[i] = (s[i - 1] + s[i]) / 2;
+    }
+  }
+
+  for (let i = 0; i < n - 1; i += 1) {
+    if (s[i] === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+    } else {
+      const a = m[i] / s[i];
+      const b = m[i + 1] / s[i];
+      const mag = a * a + b * b;
+      if (mag > 9) {
+        const tau = 3 / Math.sqrt(mag);
+        m[i] = tau * a * s[i];
+        m[i + 1] = tau * b * s[i];
+      }
+    }
+  }
+
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < n - 1; i += 1) {
+    const p0 = pts[i];
+    const p1 = pts[i + 1];
+    const step = dx[i] / 3;
+    const c1x = p0.x + step;
+    const c1y = p0.y + m[i] * step;
+    const c2x = p1.x - step;
+    const c2y = p1.y - m[i + 1] * step;
+    d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+  }
+  return d;
+}
+
 export function NetWorthChart({ points = [] }) {
   const [hoverIdx, setHoverIdx] = useState(null);
   const [range, setRange] = useState('ALL');
@@ -43,8 +208,8 @@ export function NetWorthChart({ points = [] }) {
     );
   }
 
-  const limitMap = { '3M': 3, '6M': 6, '1Y': 12, ALL: points.length };
-  const visible = points.slice(-Math.max(1, limitMap[range] || points.length));
+  const filtered = filterPointsByRange(points, range);
+  const visible = downsampleNetWorthPoints(filtered, range);
 
   const width = 620;
   const height = 205;
@@ -62,31 +227,78 @@ export function NetWorthChart({ points = [] }) {
   const yMin = minVal - span * 0.16;
   const yMax = maxVal + span * 0.14;
 
-  const getX = (i) =>
-    visible.length === 1 ? padL + plotW / 2 : padL + (i / (visible.length - 1)) * plotW;
+  const firstDt = parseIsoDateLocal(visible[0].date);
+  const lastDt = parseIsoDateLocal(visible[visible.length - 1].date);
+  const firstTs = firstDt ? firstDt.getTime() : 0;
+  const lastTs = lastDt ? lastDt.getTime() : 0;
+  const timeSpanMs = lastTs - firstTs;
+  const spanDays =
+    firstDt && lastDt ? Math.max(1, Math.round(timeSpanMs / 86400000)) : Math.max(1, visible.length);
+
+  const getX = (dateStr, i) => {
+    if (visible.length === 1) return padL + plotW / 2;
+    if (timeSpanMs > 0) {
+      const dt = parseIsoDateLocal(dateStr);
+      if (dt) {
+        return padL + ((dt.getTime() - firstTs) / timeSpanMs) * plotW;
+      }
+    }
+    return padL + (i / (visible.length - 1)) * plotW;
+  };
   const getY = (val) => padT + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
 
-  const coords = visible.map((p, i) => ({ x: getX(i), y: getY(p.net_worth), data: p }));
+  const coords = visible.map((p, i) => ({ x: getX(p.date, i), y: getY(Number(p.net_worth || 0)), data: p }));
 
-  // Smooth cubic bezier curve (Monarch style)
-  let bezierPath = `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
-  for (let i = 0; i < coords.length - 1; i += 1) {
-    const p0 = coords[i];
-    const p1 = coords[i + 1];
-    const cx = ((p0.x + p1.x) / 2).toFixed(1);
-    bezierPath += ` C ${cx} ${p0.y.toFixed(1)}, ${cx} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
-  }
-
+  const bezierPath = buildSmoothMonotonePath(coords);
   const areaPath =
     coords.length > 1
       ? `${bezierPath} L ${coords[coords.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`
       : '';
 
-  const activePoint = hoverIdx !== null && coords[hoverIdx] ? coords[hoverIdx] : coords[coords.length - 1];
+  const activeIdx = hoverIdx !== null && coords[hoverIdx] ? hoverIdx : coords.length - 1;
+  const activePoint = coords[activeIdx];
   const firstVal = Number(visible[0]?.net_worth || 0);
   const activeVal = Number(activePoint.data.net_worth || 0);
   const delta = activeVal - firstVal;
   const deltaPct = firstVal !== 0 ? ((delta / Math.abs(firstVal)) * 100).toFixed(1) : '0.0';
+
+  const showAllDots = coords.length <= 16;
+
+  function updateScrubFromClientX(clientX, svgEl) {
+    if (!svgEl || coords.length <= 1) return;
+    const rect = svgEl.getBoundingClientRect();
+    if (!rect.width) return;
+    const relX = ((clientX - rect.left) / rect.width) * width;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < coords.length; i += 1) {
+      const dist = Math.abs(coords[i].x - relX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    setHoverIdx(bestIdx);
+  }
+
+  // Pick up to 4 non-overlapping x-axis labels
+  const labelIndices = [];
+  if (coords.length <= 4) {
+    for (let i = 0; i < coords.length; i += 1) labelIndices.push(i);
+  } else {
+    const candidates = [0, Math.round((coords.length - 1) / 3), Math.round(((coords.length - 1) * 2) / 3), coords.length - 1];
+    let lastX = -Infinity;
+    for (const idx of candidates) {
+      const x = coords[idx].x;
+      if (idx === 0 || idx === coords.length - 1 || x - lastX >= 110) {
+        if (idx === coords.length - 1 && labelIndices.length > 1 && x - coords[labelIndices[labelIndices.length - 1]].x < 80) {
+          labelIndices.pop();
+        }
+        labelIndices.push(idx);
+        lastX = x;
+      }
+    }
+  }
 
   return (
     <div>
@@ -102,12 +314,12 @@ export function NetWorthChart({ points = [] }) {
               </span>
             )}
             <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-              Snapshot {activePoint.data.date}
+              {formatShortDateLabel(activePoint.data.date)}
             </span>
           </div>
         </div>
 
-        <div className="segmented">
+        <div className="segmented" role="group" aria-label="Net worth time range">
           {['3M', '6M', '1Y', 'ALL'].map((r) => (
             <button
               key={r}
@@ -127,25 +339,14 @@ export function NetWorthChart({ points = [] }) {
       <div data-no-drawer-swipe="true" style={{ position: 'relative' }}>
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
+          style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', touchAction: 'none', cursor: coords.length > 1 ? 'crosshair' : 'default', userSelect: 'none', WebkitUserSelect: 'none' }}
+          onMouseMove={(e) => updateScrubFromClientX(e.clientX, e.currentTarget)}
           onMouseLeave={() => setHoverIdx(null)}
           onTouchStart={(e) => {
-            const touch = e.touches?.[0];
-            if (!touch || visible.length <= 1) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (!rect.width) return;
-            const relX = ((touch.clientX - rect.left) / rect.width) * width;
-            const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
-            setHoverIdx(Math.round(frac * (visible.length - 1)));
+            if (e.touches?.[0]) updateScrubFromClientX(e.touches[0].clientX, e.currentTarget);
           }}
           onTouchMove={(e) => {
-            const touch = e.touches?.[0];
-            if (!touch || visible.length <= 1) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (!rect.width) return;
-            const relX = ((touch.clientX - rect.left) / rect.width) * width;
-            const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
-            setHoverIdx(Math.round(frac * (visible.length - 1)));
+            if (e.touches?.[0]) updateScrubFromClientX(e.touches[0].clientX, e.currentTarget);
           }}
           onTouchEnd={() => setHoverIdx(null)}
           onTouchCancel={() => setHoverIdx(null)}
@@ -172,6 +373,18 @@ export function NetWorthChart({ points = [] }) {
           );
         })}
 
+        {hoverIdx !== null && coords.length > 1 && (
+          <line
+            x1={activePoint.x}
+            x2={activePoint.x}
+            y1={padT}
+            y2={padT + plotH}
+            stroke="var(--border-strong)"
+            strokeDasharray="3 3"
+            strokeWidth="1.2"
+          />
+        )}
+
         {areaPath && <path d={areaPath} fill="url(#solNwFill)" />}
         {coords.length > 1 && (
           <path
@@ -180,47 +393,41 @@ export function NetWorthChart({ points = [] }) {
             stroke="var(--accent-sol)"
             strokeWidth="2.8"
             strokeLinecap="round"
+            strokeLinejoin="round"
           />
         )}
 
-        {coords.map((c, idx) => {
-          const isSelected = hoverIdx === idx || (hoverIdx === null && idx === coords.length - 1);
-          return (
-            <g key={c.data.date}>
-              {isSelected && (
-                <circle cx={c.x} cy={c.y} r={10} fill="var(--accent-sol)" fillOpacity="0.18" />
-              )}
+        {showAllDots &&
+          coords.map((c, idx) => {
+            if (idx === activeIdx) return null;
+            return (
               <circle
+                key={c.data.date}
                 cx={c.x}
                 cy={c.y}
-                r={isSelected ? 4.8 : 3}
-                fill={isSelected ? 'var(--accent-sol)' : 'var(--bg-paper)'}
+                r={2.8}
+                fill="var(--bg-paper)"
                 stroke="var(--accent-sol)"
-                strokeWidth="2.2"
+                strokeWidth="2"
               />
-              <rect
-                x={c.x - Math.max(18, plotW / Math.max(visible.length, 2) / 2)}
-                y={padT}
-                width={Math.max(36, plotW / Math.max(visible.length, 2))}
-                height={plotH}
-                fill="transparent"
-                style={{ cursor: 'pointer' }}
-                onMouseEnter={() => setHoverIdx(idx)}
-              />
-            </g>
-          );
-        })}
+            );
+          })}
 
-        {coords.map((c, idx) => {
-          const showLabel =
-            coords.length <= 6 ||
-            idx === 0 ||
-            idx === coords.length - 1 ||
-            idx === Math.floor(coords.length / 2);
-          if (!showLabel) return null;
+        <circle cx={activePoint.x} cy={activePoint.y} r={10} fill="var(--accent-sol)" fillOpacity="0.18" />
+        <circle
+          cx={activePoint.x}
+          cy={activePoint.y}
+          r={4.8}
+          fill="var(--accent-sol)"
+          stroke="var(--bg-paper)"
+          strokeWidth="2.2"
+        />
+
+        {labelIndices.map((idx) => {
+          const c = coords[idx];
           return (
             <text
-              key={`lbl-${c.data.date}`}
+              key={`lbl-${idx}-${c.data.date}`}
               x={c.x}
               y={height - 6}
               textAnchor={idx === 0 ? 'start' : idx === coords.length - 1 ? 'end' : 'middle'}
@@ -228,7 +435,7 @@ export function NetWorthChart({ points = [] }) {
               fontSize="11.5"
               fontFamily="var(--font-mono)"
             >
-              {c.data.date.slice(0, 7)}
+              {formatAxisDate(c.data.date, spanDays)}
             </text>
           );
         })}
@@ -404,60 +611,6 @@ export function CashFlowBarChart({ months = [] }) {
       </div>
     </div>
   );
-}
-
-function formatShortDateLabel(isoDate) {
-  if (!isoDate || !isoDate.includes('-')) return isoDate || '';
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
-  return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-function formatAxisDate(isoDate, spanDays) {
-  if (!isoDate || !isoDate.includes('-')) return isoDate || '';
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
-  if (spanDays <= 120) {
-    return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  }
-  return dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
-}
-
-function formatCompactMoney(val) {
-  const num = Number(val || 0);
-  const abs = Math.abs(num);
-  const sign = num < 0 ? '-' : '';
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(abs >= 10_000_000 ? 1 : 2)}M`;
-  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(abs >= 100_000 ? 0 : 1)}k`;
-  return `${sign}$${Math.round(abs)}`;
-}
-
-function filterPointsByRange(points, range) {
-  if (!points || points.length === 0 || range === 'ALL') return points || [];
-  const latestStr = points[points.length - 1].date;
-  const [ly, lm, ld] = latestStr.split('-').map(Number);
-  const latestDt = new Date(ly, lm - 1, ld);
-  let cutoffDt;
-  if (range === '1M') {
-    cutoffDt = new Date(latestDt);
-    cutoffDt.setDate(cutoffDt.getDate() - 30);
-  } else if (range === '3M') {
-    cutoffDt = new Date(latestDt);
-    cutoffDt.setDate(cutoffDt.getDate() - 90);
-  } else if (range === '6M') {
-    cutoffDt = new Date(latestDt);
-    cutoffDt.setDate(cutoffDt.getDate() - 180);
-  } else if (range === 'YTD') {
-    cutoffDt = new Date(ly, 0, 1);
-  } else if (range === '1Y') {
-    cutoffDt = new Date(latestDt);
-    cutoffDt.setDate(cutoffDt.getDate() - 365);
-  } else {
-    return points;
-  }
-  const cutoffIso = `${cutoffDt.getFullYear()}-${String(cutoffDt.getMonth() + 1).padStart(2, '0')}-${String(cutoffDt.getDate()).padStart(2, '0')}`;
-  const filtered = points.filter((p) => p.date >= cutoffIso);
-  return filtered.length > 0 ? filtered : points.slice(-1);
 }
 
 export function BalanceHistoryChart({

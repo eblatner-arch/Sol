@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 
 const DRAWER_WIDTH = 276;
+const MOBILE_BREAKPOINT = 780;
+const EDGE_GUARD_PX = 24;
 
 function isHorizontallyScrollable(el) {
   let node = el;
@@ -13,32 +15,58 @@ function isHorizontallyScrollable(el) {
   return false;
 }
 
+function isInteractiveElement(el) {
+  return Boolean(
+    el?.closest?.('button, a, input, textarea, select, label, [role="button"], [contenteditable="true"]')
+  );
+}
+
 /**
- * Safari-friendly slide-out left navigation drawer gesture:
- * - Swipe right from ANYWHERE on the page (no need to touch iOS Safari's reserved 0–22px back bezel!)
- *   except inside swipeable transaction rows, horizontally-scrollable rails/tables, or form controls.
- * - Swiping right across the topbar always opens the drawer even on the Transactions screen.
- * - Swipe left anywhere when open to smoothly close the drawer.
- * - Uses non-passive touchmove with preventDefault() once locked horizontally to prevent Safari bounce/back hijack.
+ * Safari/PWA-safe slide-out left navigation drawer gesture:
+ * - Blocks accidental iOS PWA left-edge swipe-back navigation via a non-passive touchstart
+ *   edge guard (without interfering with taps on interactive controls, scrolling, or row swipes).
+ * - Only activates on mobile viewports (<= 780px) so the mobile drawer never overlaps the desktop sidebar.
+ * - Immediately cancels any in-flight drag whenever navigation occurs (`resetKey`) or `isOpen` changes.
  */
-export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
+export function useLeftDrawerSwipe({ isOpen, onOpen, onClose, resetKey }) {
   const ref = useRef({ active: false, locked: false, mode: null, startX: 0, startY: 0, startTime: 0, offset: null });
   const [dragOffset, setDragOffset] = useState(null);
 
   useEffect(() => {
+    ref.current.active = false;
+    ref.current.locked = false;
+    ref.current.offset = null;
+    setDragOffset(null);
+  }, [isOpen, resetKey]);
+
+  useEffect(() => {
     function onTouchStart(e) {
       if (e.touches.length !== 1) return;
-      if (document.querySelector('.sheet-backdrop')) return;
       const t = e.touches[0];
       const target = e.target;
+      const hasSheet = Boolean(document.querySelector('.sheet-backdrop'));
+      const inSwipeRow = Boolean(
+        target?.closest?.('.swipe-tx-row, [data-no-drawer-swipe="true"], [data-no-drawer-swipe]')
+      );
+
+      // Guard iOS PWA left-edge bezel so native swipe-to-go-back cannot trigger or overlap drawers
+      if (
+        t.clientX <= EDGE_GUARD_PX &&
+        !hasSheet &&
+        !inSwipeRow &&
+        !isInteractiveElement(target) &&
+        e.cancelable
+      ) {
+        e.preventDefault();
+      }
+
+      if (window.innerWidth > MOBILE_BREAKPOINT) return;
+      if (hasSheet) return;
 
       if (!isOpen) {
-        // Ignore Safari's OS-reserved bezel edge (0..18px) when starting on a tx row,
-        // and allow comfortable mid-screen right-swipes (starting anywhere up to 75% screen width)
-        // so users never have to trigger iOS Safari's back gesture!
         const inTopbar = Boolean(target?.closest?.('.topbar'));
         if (!inTopbar) {
-          if (target?.closest?.('.swipe-tx-row, [data-no-drawer-swipe="true"], [data-no-drawer-swipe]')) return;
+          if (inSwipeRow) return;
           if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
           if (isHorizontallyScrollable(target)) return;
           if (t.clientX > Math.max(220, window.innerWidth * 0.72)) return;
@@ -105,7 +133,7 @@ export function useLeftDrawerSwipe({ isOpen, onOpen, onClose }) {
       }
     }
 
-    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchstart', onTouchStart, { passive: false });
     window.addEventListener('touchmove', onTouchMove, { passive: false });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
     window.addEventListener('touchcancel', onTouchEnd, { passive: true });
