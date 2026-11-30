@@ -189,7 +189,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.25.0",
+    version="1.25.1",
     lifespan=lifespan,
 )
 
@@ -3290,12 +3290,33 @@ def api_list_rules():
     return {"rules": [dict(r) for r in rows]}
 
 
+def _ensure_rule_has_matcher(
+    match_merchant_regex: Optional[str],
+    match_account_id: Optional[int],
+    min_amount: Optional[float],
+    max_amount: Optional[float],
+) -> None:
+    if (
+        not (match_merchant_regex or "").strip()
+        and match_account_id is None
+        and min_amount is None
+        and max_amount is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Rule must include at least one match criterion (match_merchant_regex, match_account_id, min_amount, or max_amount).",
+        )
+
+
 @app.post("/api/rules")
 def api_create_rule(payload: RulePayload):
     try:
         validate_regex(payload.match_merchant_regex)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_regex = (payload.match_merchant_regex or "").strip() or None
+    _ensure_rule_has_matcher(clean_regex, payload.match_account_id, payload.min_amount, payload.max_amount)
 
     with get_db() as conn:
         cur = conn.execute(
@@ -3309,7 +3330,7 @@ def api_create_rule(payload: RulePayload):
             """,
             (
                 payload.priority,
-                (payload.match_merchant_regex or "").strip() or None,
+                clean_regex,
                 payload.match_account_id,
                 payload.min_amount,
                 payload.max_amount,
@@ -3335,12 +3356,57 @@ def api_create_rule(payload: RulePayload):
 
 @app.patch("/api/rules/{rule_id}")
 def api_update_rule(rule_id: int, payload: RulePayload):
-    try:
-        validate_regex(payload.match_merchant_regex)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    fields = payload.model_fields_set
+    if "match_merchant_regex" in fields:
+        try:
+            validate_regex(payload.match_merchant_regex)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     with get_db() as conn:
+        existing = conn.execute("SELECT * FROM rules WHERE id = ?", (rule_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Rule not found")
+
+        priority = payload.priority if "priority" in fields else existing["priority"]
+        match_merchant_regex = (
+            ((payload.match_merchant_regex or "").strip() or None)
+            if "match_merchant_regex" in fields
+            else existing["match_merchant_regex"]
+        )
+        match_account_id = payload.match_account_id if "match_account_id" in fields else existing["match_account_id"]
+        min_amount = payload.min_amount if "min_amount" in fields else existing["min_amount"]
+        max_amount = payload.max_amount if "max_amount" in fields else existing["max_amount"]
+        set_merchant = (
+            ((payload.set_merchant or "").strip() or None)
+            if "set_merchant" in fields
+            else existing["set_merchant"]
+        )
+        set_category_id = payload.set_category_id if "set_category_id" in fields else existing["set_category_id"]
+        set_is_bill = payload.set_is_bill if "set_is_bill" in fields else existing["set_is_bill"]
+        set_bill_id = payload.set_bill_id if "set_bill_id" in fields else existing["set_bill_id"]
+        set_is_transfer = payload.set_is_transfer if "set_is_transfer" in fields else existing["set_is_transfer"]
+        set_is_hidden = payload.set_is_hidden if "set_is_hidden" in fields else existing["set_is_hidden"]
+        set_exclude_from_budget = (
+            payload.set_exclude_from_budget
+            if "set_exclude_from_budget" in fields
+            else existing["set_exclude_from_budget"]
+        )
+        set_exclude_from_reports = (
+            payload.set_exclude_from_reports
+            if "set_exclude_from_reports" in fields
+            else existing["set_exclude_from_reports"]
+        )
+        set_is_reviewed = payload.set_is_reviewed if "set_is_reviewed" in fields else existing["set_is_reviewed"]
+        set_tags = (
+            ((payload.set_tags or "").strip() or None)
+            if "set_tags" in fields
+            else existing["set_tags"]
+        )
+        enabled = payload.enabled if "enabled" in fields else existing["enabled"]
+
+        _ensure_rule_has_matcher(match_merchant_regex, match_account_id, min_amount, max_amount)
+
         conn.execute(
             """
             UPDATE rules
@@ -3363,22 +3429,22 @@ def api_update_rule(rule_id: int, payload: RulePayload):
             WHERE id = ?
             """,
             (
-                payload.priority,
-                (payload.match_merchant_regex or "").strip() or None,
-                payload.match_account_id,
-                payload.min_amount,
-                payload.max_amount,
-                (payload.set_merchant or "").strip() or None,
-                payload.set_category_id,
-                payload.set_is_bill,
-                payload.set_bill_id,
-                payload.set_is_transfer,
-                payload.set_is_hidden,
-                payload.set_exclude_from_budget,
-                payload.set_exclude_from_reports,
-                payload.set_is_reviewed,
-                (payload.set_tags or "").strip() or None,
-                payload.enabled,
+                priority,
+                match_merchant_regex,
+                match_account_id,
+                min_amount,
+                max_amount,
+                set_merchant,
+                set_category_id,
+                set_is_bill,
+                set_bill_id,
+                set_is_transfer,
+                set_is_hidden,
+                set_exclude_from_budget,
+                set_exclude_from_reports,
+                set_is_reviewed,
+                set_tags,
+                enabled,
                 rule_id,
             ),
         )
@@ -4216,12 +4282,11 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_reports(
             start_month=args.get("start_month"),
             end_month=args.get("end_month"),
-            spending_filter="all",
+            spending_filter=args.get("spending_filter") or "all",
             search=args.get("search"),
             account_id=args.get("account_id"),
-            group_id=None,
+            group_id=args.get("group_id"),
             category_id=args.get("category_id"),
-            include_hidden=bool(args.get("include_hidden", False)),
         )
     if tool_name == "list_accounts":
         return api_list_accounts()
@@ -4239,12 +4304,14 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
             end_date=args.get("end_date"),
             search=args.get("search"),
             account_id=args.get("account_id"),
+            group_id=args.get("group_id"),
             category_id=args.get("category_id"),
             bucket=args.get("bucket"),
             review_status=args.get("review_status"),
             include_hidden=bool(args.get("include_hidden", False)),
             include_ids=False,
             limit=min(500, max(1, int(args.get("limit") or 100))),
+            offset=max(0, int(args.get("offset") or 0)),
         )
     if tool_name == "list_categories":
         return api_list_categories()

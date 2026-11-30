@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.25.1
+- **Critical MCP Server & Rules Safety Fixes:**
+  - **Fixed `update_rule` Partial Update & Match-All Guardrail:** `PATCH /api/rules/{rule_id}` (and MCP `update_rule`) now performs a true partial update using `model_fields_set` so omitted fields like `match_merchant_regex`, `set_bill_id`, and `set_is_bill` are never wiped to `NULL`. Added hard validation in `api_create_rule`, `api_update_rule`, and `rule_matches_tx` rejecting/ignoring any rule with zero match criteria so a rule can never accidentally match every transaction.
+  - **Fixed MCP `list_transactions`:** Passed `group_id` and `offset` explicitly when dispatching to `api_list_transactions` so FastAPI `Query(...)` default objects never leak into SQLite parameter bindings.
+  - **Fixed MCP `run_report`:** Removed unexpected `include_hidden` kwarg and wired `group_id` and `spending_filter` cleanly to `api_reports`.
+
 ## 1.25.0
 - **Simplifi-Style `Transfer - <Account>` Linked Transfers & Searchable Category Picker:**
   - **Per-Account `Transfer - <Account>` Categories:** Every open account automatically appears under `⇄ Transfer to / from Account` inside the Category Picker (without cluttering **Settings → Categories**). Linked transfers display cleanly as `Transfer - <Peer Account>` on both sides.

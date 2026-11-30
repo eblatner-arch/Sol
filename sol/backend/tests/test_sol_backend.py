@@ -3182,6 +3182,133 @@ def test_simplifi_transfer_to_account_counterpart_plaid_attach_and_sync(tmp_path
         assert next(t for t in txs2 if t["id"] == tx_id)["transfer_account_id"] == cc
 
 
+def test_mcp_rule_partial_patch_guard_list_transactions_and_run_report(tmp_path, monkeypatch):
+    """
+    Regression test for v1.25.1 MCP incident fixes:
+    1. MCP `update_rule` performs a true partial PATCH (preserving omitted match_merchant_regex,
+       set_bill_id, set_is_bill) and `apply_now=True` only touches matching transactions.
+    2. Creating or updating a rule with zero match criteria is rejected (HTTP 400 / MCP error),
+       and `rule_matches_tx` refuses to match any transaction if all match criteria are empty.
+    3. MCP `list_transactions` succeeds with default/filtered args (no FastAPI Query object leak).
+    4. MCP `run_report` succeeds cleanly (no unexpected `include_hidden` kwarg TypeError).
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app, _dispatch_mcp_tool
+    from sol.backend.rules import rule_matches_tx
+
+    db_file = tmp_path / "sol_mcp_incident_fixes.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    # Belt-and-suspenders guard in rule_matches_tx
+    assert rule_matches_tx(
+        {"match_merchant_regex": None, "match_account_id": None, "min_amount": None, "max_amount": None},
+        {"merchant_raw": "ANYTHING", "merchant_clean": "Anything", "account_id": 1, "amount": -50.0},
+    ) is False
+
+    with TestClient(app) as client:
+        acct = client.post(
+            "/api/accounts",
+            json={"name": "Checking", "account_type": "checking", "initial_balance": 2000},
+        ).json()["id"]
+        grp = client.post(
+            "/api/category-groups",
+            json={"name": "Living", "section": "expense"},
+        ).json()["id"]
+        cat_a = client.post("/api/categories", json={"group_id": grp, "name": "Groceries"}).json()["id"]
+        cat_b = client.post("/api/categories", json={"group_id": grp, "name": "Dining"}).json()["id"]
+        cat_c = client.post("/api/categories", json={"group_id": grp, "name": "Utilities"}).json()["id"]
+
+        bill_id = client.post(
+            "/api/bills",
+            json={"name": "SoCalGas", "expected_amount": 100.0, "due_day": 15, "category_id": cat_c},
+        ).json()["id"]
+
+        tx_gas = client.post(
+            "/api/transactions",
+            json={
+                "account_id": acct,
+                "tx_date": "2026-11-05",
+                "amount": -85.0,
+                "merchant_raw": "SOCALGAS PAYMENT",
+                "category_id": cat_a,
+            },
+        ).json()["id"]
+        tx_other = client.post(
+            "/api/transactions",
+            json={
+                "account_id": acct,
+                "tx_date": "2026-11-06",
+                "amount": -42.5,
+                "merchant_raw": "TRADER JOES #123",
+                "category_id": cat_a,
+            },
+        ).json()["id"]
+
+        # 1. Creating a matchless rule must be rejected with 400
+        bad_create = client.post(
+            "/api/rules",
+            json={"name": "Dangerous Match All", "set_category_id": cat_b},
+        )
+        assert bad_create.status_code == 400
+
+        # Create a valid rule with regex + bill linkage
+        r_create = client.post(
+            "/api/rules",
+            json={
+                "name": "SoCalGas",
+                "match_merchant_regex": "socalgas",
+                "set_category_id": cat_b,
+                "set_is_bill": 1,
+                "set_bill_id": bill_id,
+            },
+        )
+        assert r_create.status_code == 200
+        rule_id = r_create.json()["id"]
+
+        # 2. Partial MCP update_rule (only set_category_id + apply_now) MUST preserve matcher & bill fields
+        upd_res = _dispatch_mcp_tool(
+            "update_rule",
+            {"rule_id": rule_id, "set_category_id": cat_c, "apply_now": True},
+        )
+        assert upd_res["updated"] is True
+        assert upd_res["applied"]["updated"] == 1
+
+        # Verify rule still has its regex, set_is_bill, and set_bill_id intact
+        rules_list = client.get("/api/rules").json()["rules"]
+        rule = next(r for r in rules_list if r["id"] == rule_id)
+        assert rule["match_merchant_regex"] == "socalgas"
+        assert rule["set_category_id"] == cat_c
+        assert rule["set_is_bill"] == 1
+        assert rule["set_bill_id"] == bill_id
+
+        # Verify ONLY the SoCalGas tx was updated; Trader Joe's was NOT touched!
+        txs_by_id = {t["id"]: t for t in client.get("/api/transactions?month=2026-11").json()["transactions"]}
+        assert txs_by_id[tx_gas]["category_id"] == cat_c
+        assert txs_by_id[tx_gas]["bill_id"] == bill_id
+        assert txs_by_id[tx_other]["category_id"] == cat_a
+        assert txs_by_id[tx_other]["bill_id"] is None
+
+        # Explicitly clearing the only matcher on an existing rule must be rejected with 400
+        bad_patch = client.patch(
+            f"/api/rules/{rule_id}",
+            json={"match_merchant_regex": None},
+        )
+        assert bad_patch.status_code == 400
+
+        # 3. MCP list_transactions works without Query(...) binding errors
+        lt_res = _dispatch_mcp_tool("list_transactions", {"month": "2026-11", "limit": 50})
+        assert len(lt_res["transactions"]) == 2
+        lt_search = _dispatch_mcp_tool("list_transactions", {"search": "TRADER", "offset": 0, "limit": 10})
+        assert len(lt_search["transactions"]) == 1
+        assert lt_search["transactions"][0]["id"] == tx_other
+
+        # 4. MCP run_report works without unexpected keyword argument 'include_hidden'
+        rep_res = _dispatch_mcp_tool("run_report", {"start_month": "2026-11", "end_month": "2026-11"})
+        assert "summary" in rep_res
+        assert rep_res["summary"]["total_spending"] == 127.5
+
+
 
 
 

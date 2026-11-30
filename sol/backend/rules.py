@@ -31,6 +31,16 @@ def rule_matches_tx(rule: Dict[str, Any], tx: Dict[str, Any]) -> bool:
     if not rule.get("enabled", 1):
         return False
 
+    pattern = (rule.get("match_merchant_regex") or "").strip()
+    has_any_matcher = (
+        bool(pattern)
+        or rule.get("match_account_id") is not None
+        or rule.get("min_amount") is not None
+        or rule.get("max_amount") is not None
+    )
+    if not has_any_matcher:
+        return False
+
     if rule.get("match_account_id") is not None:
         if int(rule["match_account_id"]) != int(tx["account_id"]):
             return False
