@@ -122,6 +122,16 @@ export default function TransactionsView({
       .catch(() => {});
   }
 
+  const [liveTick, setLiveTick] = useState(0);
+
+  useEffect(() => {
+    function onLive() {
+      setLiveTick((t) => t + 1);
+    }
+    window.addEventListener('sol:data-changed', onLive);
+    return () => window.removeEventListener('sol:data-changed', onLive);
+  }, []);
+
   useEffect(() => {
     let active = true;
     const usingRange = Boolean(startDate || endDate);
@@ -147,7 +157,7 @@ export default function TransactionsView({
     return () => {
       active = false;
     };
-  }, [month, scopeAllMonths, startDate, endDate, search, accountId, categoryId, bucket, reviewStatus, includeHidden, notify]);
+  }, [month, scopeAllMonths, startDate, endDate, search, accountId, categoryId, bucket, reviewStatus, includeHidden, notify, liveTick]);
 
   useEffect(() => {
     let active = true;

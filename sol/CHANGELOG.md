@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.24.0
+- **Live Push Streaming (SSE) & Instant iOS PWA Wake-Up Sync (No More Force-Closing):**
+  - Added a real-time Server-Sent Events stream at `/api/events` that immediately pushes `data_changed` events to every open Sol PWA whenever Gemini MCP, another device, or a sync modifies transactions, budgets, categories, recurring bills, rules, or accounts.
+  - Added iOS PWA wake-up listeners (`visibilitychange`, `pageshow`, `focus`, `online`) so switching back from Gemini immediately refreshes all active views (Home, Budget, Transactions, Recurring, Reports, Balance History) and reconnects the live stream — and automatically reloads the PWA shell when you upgrade the Sol add-on.
+  - Enforced strict `Cache-Control: no-store` on `/api/*`, `no-cache` on `index.html`/`sw.js`/`manifest.json`, and `cache: 'no-store'` in `api.js` so iOS Safari and Cloudflare never serve stale financial numbers.
+
 ## 1.23.0
 - **Recurring Transfer Paid Detection & Transfer Budget/Reports Opt-In Controls:**
   - **Fixed Recurring Transfers Not Showing as Paid:** Linked transfer outflows (e.g. monthly `$1,000` Property Tax/Sewer transfer to savings) now always match their Recurring schedule and mark it **Paid**.

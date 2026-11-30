@@ -96,6 +96,16 @@ export default function AccountHistoryView({
       });
   }, [selection, notify]);
 
+  const [liveTick, setLiveTick] = useState(0);
+
+  useEffect(() => {
+    function onLive() {
+      setLiveTick((t) => t + 1);
+    }
+    window.addEventListener('sol:data-changed', onLive);
+    return () => window.removeEventListener('sol:data-changed', onLive);
+  }, []);
+
   useEffect(() => {
     const reqId = ++reqRef.current;
     const params =
@@ -113,7 +123,7 @@ export default function AccountHistoryView({
       .catch((err) => {
         if (reqId === reqRef.current) notify(err.message);
       });
-  }, [selection, notify]);
+  }, [selection, notify, liveTick]);
 
   const activeAccount = useMemo(() => {
     if (selection.type !== 'account') return null;

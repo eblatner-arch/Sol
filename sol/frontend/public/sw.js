@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sol-shell-v1';
+const CACHE_NAME = 'sol-shell-v2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -15,8 +15,17 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  // Always go network-first for API calls and HTML documents so financial numbers are never stale
-  if (url.pathname.includes('/api/') || event.request.mode === 'navigate') {
+  // Never cache API, SSE, MCP, OAuth, or HTML navigations so PWA data and upgrades are always live
+  if (
+    event.request.method !== 'GET' ||
+    event.request.mode === 'navigate' ||
+    url.pathname.includes('/api/') ||
+    url.pathname.startsWith('/mcp') ||
+    url.pathname.startsWith('/oauth/') ||
+    url.pathname.startsWith('/.well-known/') ||
+    url.pathname.endsWith('/index.html') ||
+    url.pathname.endsWith('/manifest.json')
+  ) {
     return;
   }
   event.respondWith(

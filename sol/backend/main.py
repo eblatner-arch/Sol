@@ -13,7 +13,15 @@ from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -92,6 +100,7 @@ from .sync_service import (
     utc_now_iso,
 )
 from .mcp_service import (
+    READ_ONLY_TOOLS,
     build_authorization_server_metadata,
     build_protected_resource_metadata,
     create_authorization_code,
@@ -122,6 +131,40 @@ from .zillow_service import (
 )
 
 
+# ---------------------------------------------------------------------------
+# Live Push (SSE) Broadcast Hub for PWA & Multi-Device Instant Sync
+# ---------------------------------------------------------------------------
+_LIVE_SUBSCRIBERS: set = set()
+_DATA_VERSION: int = 0
+
+
+def publish_data_changed(source: str = "api", detail: str = "") -> int:
+    """Broadcasts a lightweight change event to all connected PWA/browser SSE streams."""
+    global _DATA_VERSION
+    _DATA_VERSION += 1
+    payload = {
+        "version": _DATA_VERSION,
+        "source": source,
+        "detail": detail,
+        "app_version": app.version,
+        "ts": int(time.time()),
+    }
+    stale = []
+    for q in list(_LIVE_SUBSCRIBERS):
+        try:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except Exception:
+                    pass
+            q.put_nowait(payload)
+        except Exception:
+            stale.append(q)
+    for q in stale:
+        _LIVE_SUBSCRIBERS.discard(q)
+    return _DATA_VERSION
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -142,7 +185,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.23.0",
+    version="1.24.0",
     lifespan=lifespan,
 )
 
@@ -152,6 +195,58 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def sol_live_sync_and_nocache_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path or ""
+    if path.startswith("/api/") and path != "/api/events":
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and response.status_code < 400:
+            publish_data_changed(source="api", detail=path)
+    return response
+
+
+@app.get("/api/events")
+async def api_live_events(request: Request):
+    """Server-Sent Events (SSE) stream pushing instant change notifications to open PWAs."""
+    queue: asyncio.Queue = asyncio.Queue(maxsize=16)
+    _LIVE_SUBSCRIBERS.add(queue)
+
+    async def event_stream():
+        try:
+            hello = json.dumps(
+                {
+                    "version": _DATA_VERSION,
+                    "app_version": app.version,
+                    "ts": int(time.time()),
+                }
+            )
+            yield f"event: hello\ndata: {hello}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=25.0)
+                    yield f"event: data_changed\ndata: {json.dumps(msg)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            _LIVE_SUBSCRIBERS.discard(queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4245,6 +4340,16 @@ async def mcp_streamable_http_post(request: Request):
         app_version=app.version,
         client_name=session.get("client_name") or "Gemini",
     )
+    if (
+        isinstance(body, dict)
+        and body.get("method") == "tools/call"
+        and isinstance(resp_payload, dict)
+        and isinstance(resp_payload.get("result"), dict)
+        and not resp_payload["result"].get("isError")
+    ):
+        tool_name = str((body.get("params") or {}).get("name") or "")
+        if tool_name and tool_name not in READ_ONLY_TOOLS:
+            publish_data_changed(source="mcp", detail=tool_name)
     if status_code == 202 or resp_payload is None:
         return Response(status_code=202)
     return JSONResponse(content=resp_payload, status_code=status_code)
@@ -4276,8 +4381,9 @@ def serve_spa(full_path: str):
     if FRONTEND_DIST.is_dir():
         candidate = (FRONTEND_DIST / full_path).resolve()
         if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIST.resolve())):
-            return FileResponse(str(candidate))
+            headers = {"Cache-Control": "no-cache, no-store, must-revalidate"} if full_path in ("sw.js", "manifest.json", "index.html") else None
+            return FileResponse(str(candidate), headers=headers)
         index_file = FRONTEND_DIST / "index.html"
         if index_file.is_file():
-            return FileResponse(str(index_file))
+            return FileResponse(str(index_file), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
     return PlainTextResponse("Sol API is running. Build frontend in sol/frontend to serve UI.", status_code=200)

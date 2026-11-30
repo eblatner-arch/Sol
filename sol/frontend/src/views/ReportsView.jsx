@@ -49,6 +49,16 @@ export default function ReportsView({
       .catch((err) => notify(err.message));
   }
 
+  const [liveTick, setLiveTick] = useState(0);
+
+  useEffect(() => {
+    function onLive() {
+      setLiveTick((t) => t + 1);
+    }
+    window.addEventListener('sol:data-changed', onLive);
+    return () => window.removeEventListener('sol:data-changed', onLive);
+  }, []);
+
   useEffect(() => {
     let active = true;
     api
@@ -72,7 +82,7 @@ export default function ReportsView({
     return () => {
       active = false;
     };
-  }, [month, startMonth, spendingFilter, search, accountId, groupId, notify]);
+  }, [month, startMonth, spendingFilter, search, accountId, groupId, notify, liveTick]);
 
   if (!report) return null;
 

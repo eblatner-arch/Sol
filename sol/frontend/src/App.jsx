@@ -184,6 +184,123 @@ export default function App() {
       });
   }, [month, notify]);
 
+  // Live SSE push stream + iOS PWA wake-up refresh (so Gemini MCP edits & add-on updates appear without force-closing)
+  const serverVersionRef = useRef(null);
+  const dataVersionRef = useRef(0);
+  const liveRefreshTimerRef = useRef(null);
+  const loadCoreDataRef = useRef(loadCoreData);
+  const monthRef = useRef(month);
+
+  useEffect(() => {
+    loadCoreDataRef.current = loadCoreData;
+    monthRef.current = month;
+  }, [loadCoreData, month]);
+
+  useEffect(() => {
+    let es = null;
+    let reconnectTimer = null;
+    let closed = false;
+
+    function scheduleLiveRefresh(detail = {}) {
+      if (liveRefreshTimerRef.current) clearTimeout(liveRefreshTimerRef.current);
+      liveRefreshTimerRef.current = setTimeout(() => {
+        liveRefreshTimerRef.current = null;
+        loadCoreDataRef.current(monthRef.current);
+        window.dispatchEvent(new CustomEvent('sol:data-changed', { detail }));
+      }, 180);
+    }
+
+    function connectStream() {
+      if (closed || typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+      if (document.visibilityState === 'hidden') return;
+      if (es && es.readyState !== EventSource.CLOSED) return;
+      try {
+        es = new EventSource('./api/events');
+        es.addEventListener('hello', (evt) => {
+          try {
+            const data = JSON.parse(evt.data || '{}');
+            if (data.app_version) {
+              if (serverVersionRef.current && serverVersionRef.current !== data.app_version) {
+                window.location.reload();
+                return;
+              }
+              serverVersionRef.current = data.app_version;
+            }
+            if (typeof data.version === 'number') {
+              if (dataVersionRef.current > 0 && data.version > dataVersionRef.current) {
+                scheduleLiveRefresh({ source: 'reconnect', version: data.version });
+              }
+              dataVersionRef.current = Math.max(dataVersionRef.current, data.version);
+            }
+          } catch {
+            // ignore malformed hello
+          }
+        });
+        es.addEventListener('data_changed', (evt) => {
+          try {
+            const data = JSON.parse(evt.data || '{}');
+            if (typeof data.version === 'number') {
+              dataVersionRef.current = Math.max(dataVersionRef.current, data.version);
+            }
+            scheduleLiveRefresh(data);
+          } catch {
+            scheduleLiveRefresh({ source: 'sse' });
+          }
+        });
+        es.onerror = () => {
+          if (es) {
+            es.close();
+            es = null;
+          }
+          if (!closed && document.visibilityState !== 'hidden' && !reconnectTimer) {
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              connectStream();
+            }, 3000);
+          }
+        };
+      } catch {
+        // ignore if EventSource unavailable
+      }
+    }
+
+    function handleWake() {
+      if (document.visibilityState === 'hidden') return;
+      scheduleLiveRefresh({ source: 'resume' });
+      if (es) {
+        es.close();
+        es = null;
+      }
+      connectStream();
+    }
+
+    function handleVisibility() {
+      if (document.visibilityState === 'visible') {
+        handleWake();
+      } else if (es) {
+        es.close();
+        es = null;
+      }
+    }
+
+    connectStream();
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pageshow', handleWake);
+    window.addEventListener('focus', handleWake);
+    window.addEventListener('online', handleWake);
+
+    return () => {
+      closed = true;
+      if (liveRefreshTimerRef.current) clearTimeout(liveRefreshTimerRef.current);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (es) es.close();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pageshow', handleWake);
+      window.removeEventListener('focus', handleWake);
+      window.removeEventListener('online', handleWake);
+    };
+  }, []);
+
   const activeMeta =
     activeTab === 'account_history'
       ? ACCOUNT_HISTORY_META
