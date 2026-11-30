@@ -53,12 +53,35 @@ def _anchor_date_for_bill(bill: Dict[str, Any], fallback_year: int, fallback_mon
     return _clamped_day(fallback_year, fallback_month, due_day)
 
 
+def parse_monthly_days(raw: Any) -> List[int]:
+    """Parses JSON/list of day-of-month integers (1..31), returning sorted unique ints."""
+    items: List[Any] = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                items = parsed
+        except Exception:
+            items = [part.strip() for part in raw.split(",") if part.strip()]
+    out: List[int] = []
+    for item in items:
+        try:
+            d = int(item)
+            if 1 <= d <= 31:
+                out.append(d)
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(out))
+
+
 def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[str]:
     """
     Returns sorted ISO date strings ('YYYY-MM-DD') on which `bill` occurs during `month_str` ('YYYY-MM').
     Supports:
       - frequency='weekly'       (every `interval_count` week(s) from anchor_date)
-      - frequency='monthly'      (every `interval_count` month(s) on due_day / anchor_date)
+      - frequency='monthly'      (every `interval_count` month(s) on `monthly_days` or single `due_day`, clamping days > month length to last day)
       - frequency='yearly'       (every `interval_count` year(s) on anchor_date month/day)
       - frequency='custom_dates' (exact user-picked calendar dates)
     """
@@ -85,7 +108,6 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
             rem = delta % step
             first = m_start if rem == 0 else m_start + timedelta(days=step - rem)
         else:
-            # Target month is before anchor: step backward to keep preview consistent, unless anchor is explicitly set
             if (bill.get("anchor_date") or "").strip():
                 first = anchor
             else:
@@ -109,19 +131,23 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
             return []
         return [_clamped_day(year, month, anchor.day).isoformat()]
 
-    # Default: monthly (every `interval` month(s))
+    # Default: monthly (every `interval` month(s), supporting 1 or many days of month)
     due_day = int(bill.get("due_day") or 1)
+    m_days = parse_monthly_days(bill.get("monthly_days"))
     raw_anchor = (bill.get("anchor_date") or "").strip()
+
     if interval == 1:
         if raw_anchor:
             try:
                 anc = date.fromisoformat(raw_anchor[:10])
                 if (year, month) < (anc.year, anc.month):
                     return []
-                due_day = anc.day if not bill.get("due_day") else due_day
+                if not m_days and not bill.get("due_day"):
+                    due_day = anc.day
             except ValueError:
                 pass
-        return [_clamped_day(year, month, due_day).isoformat()]
+        target_days = m_days if m_days else [due_day]
+        return sorted({_clamped_day(year, month, d).isoformat() for d in target_days})
 
     anchor = _anchor_date_for_bill(bill, year, 1)
     month_diff = (year - anchor.year) * 12 + (month - anchor.month)
@@ -129,7 +155,8 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
         return []
     if month_diff % interval != 0:
         return []
-    return [_clamped_day(year, month, anchor.day if raw_anchor else due_day).isoformat()]
+    target_days = m_days if m_days else [anchor.day if raw_anchor else due_day]
+    return sorted({_clamped_day(year, month, d).isoformat() for d in target_days})
 
 
 def get_next_occurrence_date(bill: Dict[str, Any], today: Optional[date] = None) -> Optional[str]:
@@ -169,7 +196,9 @@ def compute_monthly_equivalent(bill: Dict[str, Any]) -> float:
             return 0.0
         years = {d[:4] for d in dates}
         return round((amt * len(dates)) / (max(1, len(years)) * 12.0), 2)
-    return round(amt / interval, 2)
+    m_days = parse_monthly_days(bill.get("monthly_days"))
+    per_period = max(1, len(m_days))
+    return round((amt * per_period) / interval, 2)
 
 
 def format_occurrence_label(bill: Dict[str, Any]) -> str:
@@ -190,7 +219,13 @@ def format_occurrence_label(bill: Dict[str, Any]) -> str:
         if interval == 1:
             return "Yearly"
         return f"Every {interval} years"
-    due_day = int(bill.get("due_day") or 1)
+    m_days = parse_monthly_days(bill.get("monthly_days"))
+    due_day = m_days[0] if m_days else int(bill.get("due_day") or 1)
+    if len(m_days) > 1:
+        days_str = ", ".join(str(d) for d in m_days)
+        if interval == 1:
+            return f"{len(m_days)}×/mo · Days {days_str}"
+        return f"Every {interval} mo · Days {days_str}"
     if interval == 1:
         return f"Monthly · Day {due_day}"
     if interval == 3:
@@ -205,6 +240,7 @@ def enrich_bill_metadata(bill: Dict[str, Any], today: Optional[date] = None) -> 
     out["frequency"] = (out.get("frequency") or "monthly").strip().lower()
     out["interval_count"] = max(1, int(out.get("interval_count") or 1))
     out["custom_dates"] = parse_custom_dates(out.get("custom_dates"))
+    out["monthly_days"] = parse_monthly_days(out.get("monthly_days"))
     out["occurrence_label"] = format_occurrence_label(out)
     out["next_due_date"] = get_next_occurrence_date(out, today=today)
     out["monthly_equivalent"] = compute_monthly_equivalent(out)
@@ -449,6 +485,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "interval_count": b["interval_count"],
             "anchor_date": b.get("anchor_date"),
             "custom_dates": b["custom_dates"],
+            "monthly_days": b["monthly_days"],
             "occurrence_label": b["occurrence_label"],
             "occurrences_in_month": occurrences,
             "occurs_this_month": occurs_this_month,

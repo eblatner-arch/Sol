@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS bills (
     interval_count INTEGER NOT NULL DEFAULT 1, -- e.g. every 1 week, every 2 weeks, every 3 months
     anchor_date TEXT,                    -- Optional 'YYYY-MM-DD' start/reference due date
     custom_dates TEXT DEFAULT '[]',      -- JSON list of 'YYYY-MM-DD' dates when frequency='custom_dates'
+    monthly_days TEXT DEFAULT '[]',      -- JSON list of day-of-month ints 1..31 when frequency='monthly'
     category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     transfer_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
@@ -504,6 +505,7 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "include_transfer_in_reports", "INTEGER DEFAULT 0")
         _ensure_column(conn, "bills", "transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
         _ensure_column(conn, "bills", "flow_type", "TEXT NOT NULL DEFAULT 'expense'")
+        _ensure_column(conn, "bills", "monthly_days", "TEXT DEFAULT '[]'")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")

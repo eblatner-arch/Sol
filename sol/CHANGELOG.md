@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.31.0
+- **Multi-Day Monthly Recurring Schedules (e.g. 1st & 16th) with End-of-Month Clamping:**
+  - Added `monthly_days` (`1..31` multi-day list) on recurring Bills, Subscriptions, and Recurring Income across the database, budget engine, API, and MCP server (`create_recurring_bill` / `update_recurring_bill`).
+  - Added a tactile **1–31 Day(s) of Month** tap grid in **Recurring** so you can pick 1, 2, 3, or any number of days per month (such as **1 & 16** for semi-monthly paychecks). Any day beyond a month’s length (e.g. `30` in February) automatically snaps to the last day of that month (`Feb 28` / `Feb 29`).
+
 ## 1.30.0
 - **Live Matching Transactions Preview on Rules, User-Friendly Amount Conditions, & Full MCP Server Parity (48 Tools):**
   - **Live Matching Transactions List on Rules:** Both **Transaction Inspector → Rule** and **Settings → Rules** now render a scrollable list of matching transactions (date, merchant, account, category, and signed amount) right below the match count, updating live as you adjust criteria.

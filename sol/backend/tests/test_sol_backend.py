@@ -3725,6 +3725,60 @@ def test_mcp_full_parity_preview_rule_suggestions_skip_and_sync_transfers(tmp_pa
         assert "backfilled_rows" in st
 
 
+def test_multi_day_monthly_recurring_and_february_clamping(tmp_path, monkeypatch):
+    """
+    Verifies v1.31.0 multi-day monthly schedules:
+    1. `monthly_days=[1, 16]` on recurring income creates 2 occurrences per month and doubles monthly planned total.
+    2. `monthly_days=[15, 30]` clamps day 30 to Feb 28 (2026) and Feb 29 (2028 leap year).
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = tmp_path / "sol_v131_mdays.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        inc_id = client.post(
+            "/api/bills",
+            json={
+                "name": "United Paycheck",
+                "expected_amount": 5000.0,
+                "frequency": "monthly",
+                "interval_count": 1,
+                "monthly_days": [1, 16],
+                "flow_type": "income",
+            },
+        ).json()["id"]
+
+        b_nov = client.get("/api/budget?month=2026-11").json()
+        inc_item = next(i for i in b_nov["income_section"]["items"] if i["id"] == inc_id)
+        assert inc_item["occurrences_in_month"] == ["2026-11-01", "2026-11-16"]
+        assert inc_item["planned_amount"] == 10000.0
+        assert inc_item["monthly_days"] == [1, 16]
+        assert b_nov["waterfall"]["planned_recurring_income"] == 10000.0
+
+        # End-of-month clamping: day 30 -> Feb 28 (2026) and Feb 29 (2028)
+        bill_id = client.post(
+            "/api/bills",
+            json={
+                "name": "Twice Monthly Transfer",
+                "expected_amount": 250.0,
+                "frequency": "monthly",
+                "interval_count": 1,
+                "monthly_days": [15, 30],
+            },
+        ).json()["id"]
+
+        b_feb26 = client.get("/api/budget?month=2026-02").json()
+        rec_feb26 = next(r for r in b_feb26["bills_section"]["all_recurring"] if r["id"] == bill_id)
+        assert rec_feb26["occurrences_in_month"] == ["2026-02-15", "2026-02-28"]
+
+        b_feb28 = client.get("/api/budget?month=2028-02").json()
+        rec_feb28 = next(r for r in b_feb28["bills_section"]["all_recurring"] if r["id"] == bill_id)
+        assert rec_feb28["occurrences_in_month"] == ["2028-02-15", "2028-02-29"]
+
+
 
 
 

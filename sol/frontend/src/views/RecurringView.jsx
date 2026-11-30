@@ -27,6 +27,7 @@ function emptyDraft() {
     frequency: 'monthly', // 'weekly' | 'monthly' | 'yearly' | 'custom_dates'
     interval_count: '1',
     due_day: String(new Date().getDate()),
+    monthly_days: [new Date().getDate()],
     anchor_date: today,
     custom_dates: [],
     pending_custom_date: today,
@@ -136,6 +137,10 @@ export default function RecurringView({
       frequency: item.frequency || 'monthly',
       interval_count: String(item.interval_count || 1),
       due_day: String(item.due_day || 1),
+      monthly_days:
+        Array.isArray(item.monthly_days) && item.monthly_days.length > 0
+          ? [...item.monthly_days]
+          : [Number(item.due_day || 1)],
       anchor_date: item.anchor_date || today,
       custom_dates: Array.isArray(item.custom_dates) ? [...item.custom_dates] : [],
       pending_custom_date: today,
@@ -179,9 +184,18 @@ export default function RecurringView({
       return;
     }
 
+    const sortedMonthlyDays =
+      draft.frequency === 'monthly'
+        ? Array.from(new Set((draft.monthly_days || []).map((d) => Number(d)).filter((d) => d >= 1 && d <= 31))).sort((a, b) => a - b)
+        : [];
+    if (draft.frequency === 'monthly' && sortedMonthlyDays.length === 0) {
+      notify('Select at least one day of the month.');
+      return;
+    }
+
     const derivedDueDay =
-      draft.frequency === 'monthly' && Number(draft.interval_count) === 1
-        ? Math.min(31, Math.max(1, Number(draft.due_day || 1)))
+      draft.frequency === 'monthly'
+        ? sortedMonthlyDays[0] || Math.min(31, Math.max(1, Number(draft.due_day || 1)))
         : draft.anchor_date
           ? Number(draft.anchor_date.slice(8, 10)) || 1
           : 1;
@@ -192,6 +206,7 @@ export default function RecurringView({
       frequency: draft.frequency,
       interval_count: Math.max(1, Number(draft.interval_count || 1)),
       due_day: derivedDueDay,
+      monthly_days: draft.frequency === 'monthly' ? sortedMonthlyDays : [],
       anchor_date: draft.frequency === 'custom_dates' ? null : draft.anchor_date || null,
       custom_dates: draft.frequency === 'custom_dates' ? draft.custom_dates : [],
       is_subscription: draft.flow_type === 'income' ? 0 : Number(draft.is_subscription),
@@ -720,17 +735,63 @@ export default function RecurringView({
                   </div>
                 </div>
 
-                {draft.frequency === 'monthly' && Number(draft.interval_count) === 1 ? (
-                  <div className="field">
-                    <label>Day of Month</label>
-                    <input
-                      type="number"
-                      min="1"
-                      max="31"
-                      className="input num"
-                      value={draft.due_day}
-                      onChange={(e) => setDraft({ ...draft, due_day: e.target.value })}
-                    />
+                {draft.frequency === 'monthly' ? (
+                  <div className="field" style={{ gridColumn: '1 / -1' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                      <label>
+                        Day(s) of Month ({(draft.monthly_days || []).length || 0}×/{Number(draft.interval_count) === 1 ? 'mo' : `${draft.interval_count} mo`})
+                      </label>
+                      <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                        {(draft.monthly_days || []).length > 0
+                          ? `Days ${[...draft.monthly_days].sort((a, b) => a - b).join(', ')}`
+                          : 'Tap days below'}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(7, minmax(0, 1fr))',
+                        gap: 5,
+                        marginTop: 4,
+                      }}
+                    >
+                      {Array.from({ length: 31 }, (_, i) => i + 1).map((dayNum) => {
+                        const selected = (draft.monthly_days || []).includes(dayNum);
+                        return (
+                          <button
+                            key={dayNum}
+                            type="button"
+                            onClick={() => {
+                              const cur = draft.monthly_days || [];
+                              const next = selected
+                                ? cur.filter((d) => d !== dayNum)
+                                : [...cur, dayNum].sort((a, b) => a - b);
+                              setDraft({
+                                ...draft,
+                                monthly_days: next,
+                                due_day: String(next[0] || draft.due_day || 1),
+                              });
+                            }}
+                            style={{
+                              padding: '7px 0',
+                              borderRadius: 8,
+                              border: selected ? '1px solid var(--accent-sol)' : '1px solid var(--border-hairline)',
+                              background: selected ? 'var(--accent-sol)' : 'var(--bg-canvas)',
+                              color: selected ? '#fff' : 'var(--ink-primary)',
+                              fontSize: 12.5,
+                              fontWeight: selected ? 800 : 600,
+                              cursor: 'pointer',
+                              textAlign: 'center',
+                            }}
+                          >
+                            {dayNum}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
+                      Tap one or more days (e.g. 1 &amp; 16 for semi-monthly paychecks). Days past a month&rsquo;s end (like 30 in Feb) automatically snap to the last day of that month.
+                    </div>
                   </div>
                 ) : (
                   <div className="field">
