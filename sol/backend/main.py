@@ -105,6 +105,7 @@ from .mcp_service import (
     rotate_mcp_credentials,
     save_mcp_settings,
     verify_bearer_token,
+    verify_cf_access_jwt,
 )
 from .transfer_service import (
     auto_link_transfers,
@@ -141,7 +142,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.21.0",
+    version="1.22.0",
     lifespan=lifespan,
 )
 
@@ -3780,6 +3781,9 @@ class McpSettingsPayload(BaseModel):
     allow_dcr: Optional[bool] = None
     public_url: Optional[str] = None
     passcode: Optional[str] = None
+    cf_access_enabled: Optional[bool] = None
+    cf_team_domain: Optional[str] = None
+    cf_aud: Optional[str] = None
 
 
 class McpRotatePayload(BaseModel):
@@ -3808,6 +3812,9 @@ def api_mcp_save_settings(payload: McpSettingsPayload, request: Request):
                 allow_dcr=payload.allow_dcr,
                 public_url=payload.public_url,
                 passcode=payload.passcode,
+                cf_access_enabled=payload.cf_access_enabled,
+                cf_team_domain=payload.cf_team_domain,
+                cf_aud=payload.cf_aud,
             )
             origin = resolve_public_origin(conn, request.headers, request.url)
             return get_mcp_status(conn, request_origin=origin)
@@ -4148,7 +4155,9 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
 async def mcp_streamable_http_post(request: Request):
     with get_db() as conn:
         origin = resolve_public_origin(conn, request.headers, request.url)
-        session = verify_bearer_token(conn, request.headers.get("authorization") or "")
+        session = verify_cf_access_jwt(conn, request.headers.get("cf-access-jwt-assertion") or "")
+        if not session:
+            session = verify_bearer_token(conn, request.headers.get("authorization") or "")
     if not session:
         return JSONResponse(
             content={"error": "unauthorized", "error_description": "Valid OAuth 2.1 Bearer token required."},

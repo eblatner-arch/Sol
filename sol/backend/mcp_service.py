@@ -9,6 +9,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse
+from urllib.request import Request as UrlRequest, urlopen
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from .crypto import decrypt_secret, encrypt_secret
 
@@ -19,10 +23,12 @@ AUTH_CODE_TTL_SECONDS = 300  # 5 minutes
 MAX_FAILED_PASSCODE_ATTEMPTS = 5
 PASSCODE_LOCKOUT_SECONDS = 600  # 10 minutes
 MAX_AUDIT_ENTRIES = 60
+CF_JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour
 
-# In-memory short-lived state (auth codes + passcode rate limiting)
+# In-memory short-lived state (auth codes + passcode rate limiting + CF JWKS cache)
 _AUTH_CODES: Dict[str, Dict[str, Any]] = {}
 _PASSCODE_FAILURES: Dict[str, List[float]] = {}
+_CF_JWKS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
 def _utc_now_iso() -> str:
@@ -190,12 +196,32 @@ def _append_audit_log(
     _set_setting(conn, "mcp_audit_log_json", json.dumps(log[:MAX_AUDIT_ENTRIES]))
 
 
+def _normalize_cf_team_domain(raw: str) -> str:
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.startswith("http://"):
+        cleaned = "https://" + cleaned[len("http://"):]
+    if not cleaned.startswith("https://"):
+        if "." not in cleaned:
+            cleaned = f"https://{cleaned}.cloudflareaccess.com"
+        else:
+            cleaned = f"https://{cleaned}"
+    parsed = urlparse(cleaned)
+    if not parsed.netloc or "." not in parsed.netloc:
+        raise ValueError("Cloudflare Team Domain must look like https://yourteam.cloudflareaccess.com")
+    return f"https://{parsed.netloc.lower()}"
+
+
 def get_mcp_status(conn: sqlite3.Connection, request_origin: str = "") -> Dict[str, Any]:
     creds = ensure_mcp_credentials(conn)
     enabled = _get_setting(conn, "mcp_enabled") == "1"
     allow_writes = _get_setting(conn, "mcp_allow_writes") != "0"
     allow_dcr = _get_setting(conn, "mcp_allow_dcr") == "1"
     public_url = _get_setting(conn, "mcp_public_url").strip().rstrip("/")
+    cf_access_enabled = _get_setting(conn, "mcp_cf_access_enabled") == "1"
+    cf_team_domain = _get_setting(conn, "mcp_cf_team_domain").strip().rstrip("/")
+    cf_aud = _get_setting(conn, "mcp_cf_aud").strip()
     effective_origin = public_url or request_origin.rstrip("/")
     mcp_url = f"{effective_origin}/mcp" if effective_origin else "/mcp"
 
@@ -220,6 +246,9 @@ def get_mcp_status(conn: sqlite3.Connection, request_origin: str = "") -> Dict[s
         "allow_dcr": allow_dcr,
         "public_url": public_url,
         "mcp_url": mcp_url,
+        "cf_access_enabled": cf_access_enabled,
+        "cf_team_domain": cf_team_domain,
+        "cf_aud": cf_aud,
         "client_id": creds["client_id"],
         "client_secret": creds["client_secret"],
         "passcode": creds["passcode"],
@@ -237,6 +266,9 @@ def save_mcp_settings(
     allow_dcr: Optional[bool] = None,
     public_url: Optional[str] = None,
     passcode: Optional[str] = None,
+    cf_access_enabled: Optional[bool] = None,
+    cf_team_domain: Optional[str] = None,
+    cf_aud: Optional[str] = None,
 ) -> Dict[str, Any]:
     ensure_mcp_credentials(conn)
     if enabled is not None:
@@ -250,6 +282,12 @@ def save_mcp_settings(
         if cleaned and not (cleaned.startswith("https://") or cleaned.startswith("http://")):
             raise ValueError("Public URL must start with https:// (e.g. https://sol.yourdomain.com)")
         _set_setting(conn, "mcp_public_url", cleaned)
+    if cf_access_enabled is not None:
+        _set_setting(conn, "mcp_cf_access_enabled", "1" if cf_access_enabled else "0")
+    if cf_team_domain is not None:
+        _set_setting(conn, "mcp_cf_team_domain", _normalize_cf_team_domain(cf_team_domain))
+    if cf_aud is not None:
+        _set_setting(conn, "mcp_cf_aud", cf_aud.strip())
     if passcode is not None and passcode.strip():
         clean_pass = passcode.strip()
         if len(clean_pass) < 6:
@@ -707,6 +745,122 @@ def verify_bearer_token(conn: sqlite3.Connection, auth_header: str) -> Optional[
             _save_tokens(conn, tokens)
             return t
     return None
+
+
+def _b64url_decode(segment: str) -> bytes:
+    pad = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + pad)
+
+
+def _jwk_to_rsa_public_key(jwk: Dict[str, Any]):
+    if jwk.get("kty") != "RSA" or not jwk.get("n") or not jwk.get("e"):
+        return None
+    n = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
+    e = int.from_bytes(_b64url_decode(str(jwk["e"])), "big")
+    return rsa.RSAPublicNumbers(e, n).public_key()
+
+
+def _fetch_cf_jwks(team_domain: str, *, force_refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    cached = _CF_JWKS_CACHE.get(team_domain)
+    if not force_refresh and cached and (now - cached[0]) < CF_JWKS_CACHE_TTL_SECONDS:
+        return cached[1]
+    certs_url = f"{team_domain.rstrip('/')}/cdn-cgi/access/certs"
+    req = UrlRequest(certs_url, headers={"Accept": "application/json", "User-Agent": "Sol-MCP/1.22"})
+    with urlopen(req, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    keys_by_kid: Dict[str, Any] = {}
+    for jwk in data.get("keys") or []:
+        kid = str(jwk.get("kid") or "").strip()
+        pub = _jwk_to_rsa_public_key(jwk)
+        if kid and pub is not None:
+            keys_by_kid[kid] = pub
+    _CF_JWKS_CACHE[team_domain] = (now, keys_by_kid)
+    return keys_by_kid
+
+
+def verify_cf_access_jwt(
+    conn: sqlite3.Connection,
+    jwt_token: str,
+    *,
+    jwks_override: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Cryptographically verifies a Cloudflare Access `Cf-Access-Jwt-Assertion` JWT
+    (RS256 signature against Cloudflare's JWKS + issuer, audience, and expiry checks).
+    """
+    if _get_setting(conn, "mcp_enabled") != "1":
+        return None
+    if _get_setting(conn, "mcp_cf_access_enabled") != "1":
+        return None
+    team_domain = _get_setting(conn, "mcp_cf_team_domain").strip().rstrip("/")
+    expected_aud = _get_setting(conn, "mcp_cf_aud").strip()
+    token = (jwt_token or "").strip()
+    if not team_domain or not expected_aud or not token:
+        return None
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    header_b64, payload_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        signature = _b64url_decode(sig_b64)
+    except Exception:
+        return None
+
+    if header.get("alg") != "RS256":
+        return None
+    kid = str(header.get("kid") or "").strip()
+    if not kid:
+        return None
+
+    now = time.time()
+    skew = 30
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or float(exp) <= (now - skew):
+        return None
+    nbf = payload.get("nbf")
+    if isinstance(nbf, (int, float)) and float(nbf) > (now + skew):
+        return None
+
+    iss = str(payload.get("iss") or "").strip().rstrip("/").lower()
+    if iss != team_domain.lower():
+        return None
+
+    aud_claim = payload.get("aud")
+    aud_list = aud_claim if isinstance(aud_claim, list) else ([aud_claim] if isinstance(aud_claim, str) else [])
+    if not any(hmac.compare_digest(str(a), expected_aud) for a in aud_list):
+        return None
+
+    try:
+        if jwks_override is not None:
+            keys_by_kid = jwks_override
+        else:
+            keys_by_kid = _fetch_cf_jwks(team_domain, force_refresh=False)
+            if kid not in keys_by_kid:
+                keys_by_kid = _fetch_cf_jwks(team_domain, force_refresh=True)
+    except Exception:
+        return None
+
+    pub_key = keys_by_kid.get(kid)
+    if pub_key is None:
+        return None
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        pub_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except Exception:
+        return None
+
+    email = str(payload.get("email") or payload.get("sub") or "Cloudflare Access").strip()
+    return {
+        "auth_type": "cloudflare_access",
+        "client_name": f"Cloudflare Access ({email})",
+        "email": email,
+        "scope": "sol:read sol:write",
+    }
 
 
 # ---------------------------------------------------------------------------

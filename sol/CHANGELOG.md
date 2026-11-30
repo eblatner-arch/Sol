@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.22.0
+- **Cloudflare Access Managed OAuth Support for Sol MCP (Zero Bypass Rules):**
+  - Added native cryptographic RS256 verification of Cloudflare's `Cf-Access-Jwt-Assertion` JWT header against Cloudflare Zero Trust's public JWKS (`/cdn-cgi/access/certs`), checking signature, issuer (`Team Domain`), Application Audience (`AUD`) tag, and expiry.
+  - Added a **Cloudflare Access Managed OAuth** card in **Settings → AI & MCP** (`McpServerCard`) so Cloudflare handles the entire OAuth 2.1 login and blocks invalid/unauthenticated `/mcp` requests at Cloudflare's edge before any traffic reaches your home tunnel — with zero Access Bypass rules required.
+  - Remains 100% compatible with both Email PIN and Google SSO logins in Cloudflare Access as well as Sol's direct OAuth 2.1 fallback.
+
 ## 1.21.0
 - **Built-in Sol MCP Server (Gemini Web & Mobile) + OAuth 2.1:**
   - Added a Streamable HTTP MCP Server at `/mcp` with **44 full CRUD tools** covering the entire Sol financial model: **Transactions** (create, edit every field, split/unsplit, bulk update, link/unlink transfers, review all, delete), **Spending Plan & Budget** (set/update monthly targets), **Categories & Category Groups** (create, edit, reorder, budget visibility, delete), **Recurring Bills & Subscriptions** (create, edit every field, delete), **Rules** (create, edit, apply, delete), **Accounts & Balances** (create, edit, close/reopen, reorder, log balance snapshots), and **Reports & Balance History**.

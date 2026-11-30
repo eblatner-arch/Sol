@@ -2887,6 +2887,104 @@ def test_mcp_oauth21_and_full_crud_tools(tmp_path, monkeypatch):
         assert r_revoked.status_code == 401
 
 
+def test_mcp_cloudflare_access_managed_oauth_jwt(tmp_path, monkeypatch):
+    """
+    Verifies Cloudflare Access Managed OAuth (`Cf-Access-Jwt-Assertion`) RS256 verification:
+    valid JWT passes /mcp without Bearer token, while wrong AUD, tampered signature,
+    expired JWT, and disabled mode are all rejected with 401.
+    """
+    import base64
+    import json
+    import time
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+    import sol.backend.mcp_service as mcp_mod
+
+    db_file = tmp_path / "sol_mcp_cf.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    # Generate RSA-2048 keypair and preload JWKS cache for the test team domain
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_key = priv_key.public_key()
+    team_domain = "https://soltest.cloudflareaccess.com"
+    expected_aud = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+    kid = "cf-test-kid-1"
+    monkeypatch.setitem(mcp_mod._CF_JWKS_CACHE, team_domain, (time.time(), {kid: pub_key}))
+
+    def b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    def make_jwt(payload: dict, *, tamper: bool = False) -> str:
+        hdr = b64u(json.dumps({"alg": "RS256", "kid": kid, "typ": "JWT"}).encode("utf-8"))
+        pay = b64u(json.dumps(payload).encode("utf-8"))
+        sig = priv_key.sign(f"{hdr}.{pay}".encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        if tamper:
+            sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+        return f"{hdr}.{pay}.{b64u(sig)}"
+
+    with TestClient(app) as client:
+        r_cfg = client.put(
+            "/api/mcp/settings",
+            json={
+                "enabled": True,
+                "allow_writes": True,
+                "public_url": "https://sol.example.com",
+                "cf_access_enabled": True,
+                "cf_team_domain": "soltest",
+                "cf_aud": expected_aud,
+            },
+        )
+        assert r_cfg.status_code == 200
+        cfg = r_cfg.json()
+        assert cfg["cf_access_enabled"] is True
+        assert cfg["cf_team_domain"] == team_domain
+        assert cfg["cf_aud"] == expected_aud
+
+        now = int(time.time())
+        valid_jwt = make_jwt(
+            {
+                "iss": team_domain,
+                "aud": [expected_aud],
+                "email": "eric@example.com",
+                "exp": now + 600,
+                "iat": now - 5,
+            }
+        )
+
+        # Valid Cf-Access-Jwt-Assertion succeeds on /mcp with no Bearer token
+        r_ok = client.post(
+            "/mcp",
+            headers={"Cf-Access-Jwt-Assertion": valid_jwt},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_accounts", "arguments": {}}},
+        )
+        assert r_ok.status_code == 200
+        assert not r_ok.json()["result"].get("isError")
+
+        # Audit log records Cloudflare Access identity
+        st = client.get("/api/mcp/status").json()
+        assert any("Cloudflare Access (eric@example.com)" in row.get("client", "") for row in st["recent_audit"])
+
+        # Wrong AUD -> 401
+        bad_aud_jwt = make_jwt({"iss": team_domain, "aud": ["wrong_aud"], "email": "eric@example.com", "exp": now + 600})
+        assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": bad_aud_jwt}, json={"jsonrpc": "2.0", "id": 2, "method": "ping"}).status_code == 401
+
+        # Tampered signature -> 401
+        tampered_jwt = make_jwt({"iss": team_domain, "aud": [expected_aud], "email": "eric@example.com", "exp": now + 600}, tamper=True)
+        assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": tampered_jwt}, json={"jsonrpc": "2.0", "id": 3, "method": "ping"}).status_code == 401
+
+        # Expired JWT -> 401
+        expired_jwt = make_jwt({"iss": team_domain, "aud": [expected_aud], "email": "eric@example.com", "exp": now - 120})
+        assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": expired_jwt}, json={"jsonrpc": "2.0", "id": 4, "method": "ping"}).status_code == 401
+
+        # Disabled cf_access_enabled -> 401
+        client.put("/api/mcp/settings", json={"cf_access_enabled": False})
+        assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": valid_jwt}, json={"jsonrpc": "2.0", "id": 5, "method": "ping"}).status_code == 401
+
+
+
 
 
 

@@ -6,6 +6,8 @@ export default function McpServerCard({ notify }) {
   const confirm = useConfirm();
   const [status, setStatus] = useState(null);
   const [publicUrlDraft, setPublicUrlDraft] = useState('');
+  const [cfTeamDomainDraft, setCfTeamDomainDraft] = useState('');
+  const [cfAudDraft, setCfAudDraft] = useState('');
   const [passcodeDraft, setPasscodeDraft] = useState('');
   const [showSecrets, setShowSecrets] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -18,6 +20,8 @@ export default function McpServerCard({ notify }) {
         if (!active) return;
         setStatus(res);
         setPublicUrlDraft(res.public_url || '');
+        setCfTeamDomainDraft(res.cf_team_domain || '');
+        setCfAudDraft(res.cf_aud || '');
       })
       .catch((err) => {
         if (active) notify(err.message);
@@ -33,6 +37,8 @@ export default function McpServerCard({ notify }) {
       const res = await api.saveMcpSettings(patch);
       setStatus(res);
       setPublicUrlDraft(res.public_url || '');
+      setCfTeamDomainDraft(res.cf_team_domain || '');
+      setCfAudDraft(res.cf_aud || '');
       if (patch.passcode) setPasscodeDraft('');
       notify(successMsg);
     } catch (err) {
@@ -112,7 +118,7 @@ export default function McpServerCard({ notify }) {
           <div>
             <h2 className="panel-title">Gemini &amp; MCP Server</h2>
             <p className="panel-subtitle">
-              Streamable HTTP MCP endpoint ({status.tool_count} tools) with OAuth 2.1 + PKCE for Gemini Web &amp; Mobile.
+              Streamable HTTP MCP endpoint ({status.tool_count} tools) supporting Cloudflare Access Managed OAuth &amp; OAuth 2.1 + PKCE.
             </p>
           </div>
           <span className={`badge ${status.enabled ? 'badge-income' : 'badge-neutral'}`}>
@@ -126,7 +132,7 @@ export default function McpServerCard({ notify }) {
               <div>
                 <div style={{ fontWeight: 700, fontSize: 13.5 }}>Enable Sol MCP Server</div>
                 <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                  Turns on <span className="mono">/mcp</span> and OAuth 2.1 endpoints. Turn off anytime as an instant kill switch.
+                  Turns on <span className="mono">/mcp</span>. Turn off anytime as an instant kill switch.
                 </div>
               </div>
               <input
@@ -164,9 +170,9 @@ export default function McpServerCard({ notify }) {
 
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', cursor: 'pointer' }}>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 13.5 }}>Allow Dynamic Client Registration (Optional)</div>
+                <div style={{ fontWeight: 700, fontSize: 13.5 }}>Allow Dynamic Client Registration (Direct OAuth only)</div>
                 <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                  Recommended OFF: paste the static Client ID &amp; Secret below into Gemini’s Additional settings instead.
+                  Leave OFF when using Cloudflare Access Managed OAuth or static Client ID &amp; Secret.
                 </div>
               </div>
               <input
@@ -208,13 +214,95 @@ export default function McpServerCard({ notify }) {
         </div>
       </section>
 
+      {/* Cloudflare Access Managed OAuth (Edge Auth — Zero Bypass Rules) */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Cloudflare Access Managed OAuth</h2>
+            <p className="panel-subtitle">
+              Recommended: Cloudflare authenticates Gemini at the edge and blocks bad tokens before they reach your home server — zero Access Bypass rules needed.
+            </p>
+          </div>
+          <span className={`badge ${status.cf_access_enabled ? 'badge-income' : 'badge-neutral'}`}>
+            {status.cf_access_enabled ? 'Active' : 'Off'}
+          </span>
+        </div>
+
+        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', cursor: 'pointer' }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13.5 }}>Accept Cloudflare Access Managed OAuth</div>
+              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                Cryptographically verifies Cloudflare’s <span className="mono">Cf-Access-Jwt-Assertion</span> RS256 JWT on <span className="mono">/mcp</span>.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(status.cf_access_enabled)}
+              disabled={saving}
+              onChange={(e) =>
+                updateSettings(
+                  { cf_access_enabled: e.target.checked },
+                  e.target.checked ? 'Cloudflare Access Managed OAuth enabled' : 'Cloudflare Access Managed OAuth disabled'
+                )
+              }
+            />
+          </label>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              updateSettings(
+                {
+                  cf_access_enabled: true,
+                  cf_team_domain: cfTeamDomainDraft,
+                  cf_aud: cfAudDraft,
+                },
+                'Saved Cloudflare Access Managed OAuth settings'
+              );
+            }}
+            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <div className="field">
+              <label htmlFor="mcp-cf-team">Cloudflare Zero Trust Team Domain</label>
+              <input
+                id="mcp-cf-team"
+                className="input mono"
+                placeholder="https://yourteam.cloudflareaccess.com"
+                value={cfTeamDomainDraft}
+                onChange={(e) => setCfTeamDomainDraft(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="mcp-cf-aud">Application Audience (AUD) Tag</label>
+              <input
+                id="mcp-cf-aud"
+                className="input mono"
+                placeholder="Paste 64-character AUD tag from Access → Applications → Sol Budget"
+                value={cfAudDraft}
+                onChange={(e) => setCfAudDraft(e.target.value)}
+              />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>
+                Save Cloudflare Auth
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
       {/* Gemini Connection Credentials Card */}
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Gemini Connector Credentials</h2>
+            <h2 className="panel-title">
+              {status.cf_access_enabled ? 'Direct OAuth 2.1 Credentials (Optional Fallback)' : 'Gemini Connector Credentials'}
+            </h2>
             <p className="panel-subtitle">
-              Paste these into <strong>gemini.google.com → Connectors → + Custom</strong>.
+              {status.cf_access_enabled
+                ? 'With Cloudflare Managed OAuth enabled, you only need the MCP Server URL in Gemini (leave Client ID & Secret blank).'
+                : <>Paste these into <strong>gemini.google.com → Connectors → + Custom</strong>.</>}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
