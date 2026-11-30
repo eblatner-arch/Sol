@@ -273,13 +273,21 @@ textarea {
   min-width: 0;
 }
 
+.ios-statusbar-guard {
+  position: fixed;
+  left: 0;
+  right: 0;
+  height: max(30px, env(safe-area-inset-top, 0px));
+  background: var(--bg-canvas);
+  pointer-events: none;
+  z-index: 20;
+}
+
 .topbar {
   position: sticky;
   top: 0;
   z-index: var(--z-topbar);
-  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  background: var(--bg-canvas);
   border-bottom: 1px solid var(--border-hairline);
   padding: 12px 28px;
   min-height: 60px;

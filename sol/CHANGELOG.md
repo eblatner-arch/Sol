@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.32.1
+
+- **iOS 26/27 PWA Top-Edge Blur Fix:** Switched `.topbar` to a solid opaque background (`var(--bg-canvas)`, removing translucent `backdrop-filter`), restored `apple-mobile-web-app-status-bar-style` to `default`, and added a standalone-mode `.ios-statusbar-guard` backing strip that settles to `top: 0` on first frame to eliminate iOS's progressive blur over the header text.
+
 ## 1.32.0
 
 - **iOS PWA Dark-Mode Status Bar Fix:** Switched `apple-mobile-web-app-status-bar-style` to `black-translucent` in `index.html`, added an inline pre-paint theme script to prevent white flashes on launch, and synced `<meta name="theme-color">` with Sol's dark (`#0b0e14`) and light (`#faf7f2`) themes.

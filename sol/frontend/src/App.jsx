@@ -115,6 +115,13 @@ export default function App() {
   const [currentMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [month, setMonth] = useState(currentMonth);
   const [navCounter, setNavCounter] = useState(0);
+  const [statusBarGuardTop, setStatusBarGuardTop] = useState(5);
+
+  useEffect(() => {
+    if (!isStandalonePwa()) return undefined;
+    const raf = window.requestAnimationFrame(() => setStatusBarGuardTop(0));
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
 
   const [theme, setTheme] = useState(() => {
     try {
@@ -634,6 +641,13 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {isStandalonePwa() && (
+        <div
+          className="ios-statusbar-guard"
+          aria-hidden="true"
+          style={{ top: statusBarGuardTop }}
+        />
+      )}
       {/* Desktop Permanent Left Sidebar */}
       <aside className="sidebar" aria-label="Primary navigation">
         {renderNavContents(false)}
