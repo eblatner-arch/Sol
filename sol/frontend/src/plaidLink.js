@@ -23,9 +23,9 @@ function loadPlaidScript() {
   return plaidScriptPromise;
 }
 
-export async function openPlaidLinkModal({ linkToken, onSuccess, onExit }) {
+export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuccess, onExit }) {
   const Plaid = await loadPlaidScript();
-  const handler = Plaid.create({
+  const config = {
     token: linkToken,
     onSuccess: (publicToken, metadata) => {
       if (onSuccess) onSuccess(publicToken, metadata);
@@ -33,6 +33,10 @@ export async function openPlaidLinkModal({ linkToken, onSuccess, onExit }) {
     onExit: (err, metadata) => {
       if (onExit) onExit(err, metadata);
     },
-  });
+  };
+  if (receivedRedirectUri) {
+    config.receivedRedirectUri = receivedRedirectUri;
+  }
+  const handler = Plaid.create(config);
   handler.open();
 }

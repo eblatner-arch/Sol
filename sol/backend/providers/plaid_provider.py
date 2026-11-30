@@ -112,7 +112,9 @@ class PlaidProvider(SyncProvider):
     def is_configured(self) -> bool:
         return bool(self.settings.plaid_client_id and self.settings.plaid_secret)
 
-    def _assert_endpoint_allowed(self, endpoint: str) -> None:
+    def _assert_endpoint_allowed(self, endpoint: str, *, allow_item_remove: bool = False) -> None:
+        if allow_item_remove and endpoint == "/item/remove" and self.settings.plaid_trial_item_cap == 0:
+            return
         if endpoint in FORBIDDEN_PLAID_ENDPOINTS or endpoint not in ALLOWED_PLAID_ENDPOINTS:
             raise PlaidBillingGuardrailError(
                 f"Blocked Plaid endpoint '{endpoint}'. Strictly restricted to {sorted(ALLOWED_PLAID_ENDPOINTS)} "
@@ -130,8 +132,8 @@ class PlaidProvider(SyncProvider):
                     f"Blocked Plaid product '{p}'. Allowed products: {sorted(ALLOWED_PLAID_PRODUCTS)}."
                 )
 
-    def _post(self, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        self._assert_endpoint_allowed(endpoint)
+    def _post(self, endpoint: str, payload: Dict[str, Any], *, allow_item_remove: bool = False) -> Dict[str, Any]:
+        self._assert_endpoint_allowed(endpoint, allow_item_remove=allow_item_remove)
         if not self.is_configured:
             raise PlaidApiError(
                 "Plaid credentials are not configured. Set PLAID_CLIENT_ID and PLAID_SECRET in Add-on options or env."
@@ -166,11 +168,13 @@ class PlaidProvider(SyncProvider):
         client_user_id: str = "sol-household",
         product_scope: str = "transactions",
         access_token_for_update: Optional[str] = None,
+        redirect_uri: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Creates a Plaid Link token.
         - New connection: strictly scoped to ['transactions'] OR ['investments'].
         - Update Mode (re-auth): passes `access_token` with NO `products` array so zero new Item slots are used.
+        - OAuth banks: includes `redirect_uri` when configured (required for mobile/PWA OAuth redirects).
         """
         payload: Dict[str, Any] = {
             "user": {"client_user_id": client_user_id},
@@ -178,6 +182,11 @@ class PlaidProvider(SyncProvider):
             "country_codes": ["US"],
             "language": "en",
         }
+        effective_redirect = (
+            redirect_uri if redirect_uri is not None else (self.settings.plaid_redirect_uri or "")
+        ).strip()
+        if effective_redirect:
+            payload["redirect_uri"] = effective_redirect
         if access_token_for_update:
             payload["access_token"] = access_token_for_update
         else:
@@ -193,6 +202,7 @@ class PlaidProvider(SyncProvider):
             "expiration": resp.get("expiration"),
             "mode": "update" if access_token_for_update else "create",
             "product_scope": product_scope,
+            "redirect_uri": effective_redirect or None,
         }
 
     def exchange_public_token(self, public_token: str) -> Dict[str, str]:
@@ -201,6 +211,18 @@ class PlaidProvider(SyncProvider):
             "access_token": resp["access_token"],
             "item_id": resp["item_id"],
         }
+
+    def remove_item(self, access_token: str) -> Dict[str, Any]:
+        """
+        Permanently removes a Plaid Item to stop recurring monthly Production billing.
+        Only permitted when `plaid_trial_item_cap == 0` (Unlimited Production / Pay-As-You-Go).
+        """
+        if self.settings.plaid_trial_item_cap > 0:
+            raise PlaidBillingGuardrailError(
+                "Blocked '/item/remove' while the 10-Item Trial cap is active. "
+                "Switch Plaid Plan to Production (Unlimited) in Settings to disconnect Items."
+            )
+        return self._post("/item/remove", {"access_token": access_token}, allow_item_remove=True)
 
     def fetch_free_accounts(self, access_token: str) -> List[NormalizedAccount]:
         """

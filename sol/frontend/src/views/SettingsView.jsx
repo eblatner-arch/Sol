@@ -42,6 +42,8 @@ export default function SettingsView({
     plaid_client_id: '',
     plaid_secret: '',
     plaid_env: 'production',
+    plaid_redirect_uri: '',
+    plaid_trial_item_cap: 0,
     sync_hour: 3,
     sync_minute: 17,
   });
@@ -99,6 +101,8 @@ export default function SettingsView({
         setPlaidForm((prev) => ({
           ...prev,
           plaid_env: instRes.plaid_env || 'production',
+          plaid_redirect_uri: instRes.plaid_redirect_uri || '',
+          plaid_trial_item_cap: instRes.plaid_trial_item_cap ?? 10,
           sync_hour: instRes.sync_hour ?? 3,
           sync_minute: instRes.sync_minute ?? 17,
         }));
@@ -117,6 +121,8 @@ export default function SettingsView({
         setPlaidForm((prev) => ({
           ...prev,
           plaid_env: instRes.plaid_env || 'production',
+          plaid_redirect_uri: instRes.plaid_redirect_uri || '',
+          plaid_trial_item_cap: instRes.plaid_trial_item_cap ?? 10,
           sync_hour: instRes.sync_hour ?? 3,
           sync_minute: instRes.sync_minute ?? 17,
         }));
@@ -136,6 +142,8 @@ export default function SettingsView({
         plaid_client_id: plaidForm.plaid_client_id || undefined,
         plaid_secret: plaidForm.plaid_secret || undefined,
         plaid_env: plaidForm.plaid_env,
+        plaid_redirect_uri: plaidForm.plaid_redirect_uri,
+        plaid_trial_item_cap: Number(plaidForm.plaid_trial_item_cap || 0),
         sync_hour: Number(plaidForm.sync_hour),
         sync_minute: Number(plaidForm.sync_minute),
       });
@@ -155,13 +163,32 @@ export default function SettingsView({
         institution_id_for_update: updateInstitutionId,
       });
 
+      try {
+        sessionStorage.setItem(
+          'sol-plaid-oauth-state',
+          JSON.stringify({
+            linkToken: tokenRes.link_token,
+            productScope,
+            updateInstitutionId,
+            ts: Date.now(),
+          })
+        );
+      } catch {
+        // ignore storage restrictions
+      }
+
       await openPlaidLinkModal({
         linkToken: tokenRes.link_token,
         onSuccess: async (publicToken, metadata) => {
           try {
+            sessionStorage.removeItem('sol-plaid-oauth-state');
+          } catch {
+            // ignore
+          }
+          try {
             if (updateInstitutionId) {
               await api.completeReauthSync(updateInstitutionId);
-              notify('Reconnected via Update Mode (0 trial slots used) & synced');
+              notify('Reconnected via Update Mode & synced');
             } else {
               const instName = metadata?.institution?.name || 'Plaid Institution';
               const plaidInstId = metadata?.institution?.institution_id || null;
@@ -184,7 +211,35 @@ export default function SettingsView({
             notify(err.message);
           }
         },
+        onExit: () => {
+          try {
+            sessionStorage.removeItem('sol-plaid-oauth-state');
+          } catch {
+            // ignore
+          }
+        },
       });
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleDisconnectInstitution(inst) {
+    const ok = await confirm({
+      title: `Disconnect "${inst.name}" from Plaid?`,
+      message:
+        'Calls Plaid /item/remove to stop monthly Plaid billing for this bank. All of its accounts, transactions, and balance history stay intact in Sol as manual accounts.',
+      confirmLabel: 'Disconnect Bank',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const res = await api.disconnectInstitution(inst.id);
+      notify(
+        `Disconnected "${res.institution_name}" (${res.converted_accounts} account${res.converted_accounts === 1 ? '' : 's'} kept as manual)`
+      );
+      await loadSettingsData();
+      if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
     }
@@ -702,9 +757,33 @@ export default function SettingsView({
                       value={plaidForm.plaid_env}
                       onChange={(e) => setPlaidForm({ ...plaidForm, plaid_env: e.target.value })}
                     >
-                      <option value="production">Production (Trial / Pay-As-You-Go)</option>
+                      <option value="production">Production (Pay-As-You-Go / Trial)</option>
                       <option value="sandbox">Sandbox (Testing)</option>
                     </select>
+                  </div>
+                  <div className="field">
+                    <label>Plaid Plan</label>
+                    <select
+                      className="select"
+                      value={Number(plaidForm.plaid_trial_item_cap) === 0 ? '0' : '10'}
+                      onChange={(e) => setPlaidForm({ ...plaidForm, plaid_trial_item_cap: Number(e.target.value) })}
+                    >
+                      <option value="0">Production (Unlimited Items · Disconnect Enabled)</option>
+                      <option value="10">Trial Plan (10-Item Lifetime Cap)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>OAuth Redirect URI (HTTPS, optional)</label>
+                    <input
+                      type="url"
+                      className="input mono"
+                      placeholder="https://budget.yourdomain.com/"
+                      value={plaidForm.plaid_redirect_uri}
+                      onChange={(e) => setPlaidForm({ ...plaidForm, plaid_redirect_uri: e.target.value })}
+                    />
+                    <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                      For mobile/PWA OAuth banks (Chase, BofA, Capital One), add this exact URL under Plaid Dashboard → API → Allowed redirect URIs.
+                    </span>
                   </div>
                   <div className="field">
                     <label>Nightly Sync Time (24h HH:MM)</label>
@@ -740,10 +819,14 @@ export default function SettingsView({
               <div style={{ padding: 14, borderRadius: 14, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                 <div>
                   <div style={{ fontWeight: 700 }}>
-                    Plaid Connections: <span className="num">{slots.used_items} / {slots.trial_cap}</span> trial slots used ({slots.remaining_slots} remaining)
+                    {slots.unlimited ? (
+                      <>Plaid Connections: <span className="num">{slots.used_items}</span> linked · Production (Unlimited)</>
+                    ) : (
+                      <>Plaid Connections: <span className="num">{slots.used_items} / {slots.trial_cap}</span> trial slots used ({slots.remaining_slots} remaining)</>
+                    )}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
-                    Environment: <strong className="mono">{instInfo?.plaid_env || 'production'}</strong> · API Keys: <strong>{instInfo?.plaid_configured ? 'Saved ✓' : 'Not set'}</strong> · Nightly sync: <strong className="mono">{String(instInfo?.sync_hour ?? 3).padStart(2, '0')}:{String(instInfo?.sync_minute ?? 17).padStart(2, '0')}</strong>
+                    Environment: <strong className="mono">{instInfo?.plaid_env || 'production'}</strong> · API Keys: <strong>{instInfo?.plaid_configured ? 'Saved ✓' : 'Not set'}</strong>{instInfo?.plaid_redirect_uri ? ' · OAuth Redirect: Saved ✓' : ''} · Nightly sync: <strong className="mono">{String(instInfo?.sync_hour ?? 3).padStart(2, '0')}:{String(instInfo?.sync_minute ?? 17).padStart(2, '0')}</strong>
                   </div>
                 </div>
 
@@ -798,11 +881,11 @@ export default function SettingsView({
                             <span className="mono" style={{ fontSize: 11.5 }}>{syncedPretty}</span>
                           </div>
                         </div>
-                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
                           <button
                             type="button"
                             className="btn btn-sm"
-                            title="Re-authenticate via Plaid Update Mode (uses 0 trial slots)"
+                            title="Re-authenticate via Plaid Update Mode"
                             onClick={() =>
                               isSim
                                 ? handleSimulatePlaid('resolve_reauth', inst.id)
@@ -818,6 +901,16 @@ export default function SettingsView({
                           >
                             Sync
                           </button>
+                          {(slots.unlimited || isSim) && (
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              title="Call Plaid /item/remove to stop monthly billing and keep accounts as manual"
+                              onClick={() => handleDisconnectInstitution(inst)}
+                            >
+                              Disconnect
+                            </button>
+                          )}
                         </div>
                       </div>
                     );

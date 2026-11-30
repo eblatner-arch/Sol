@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
+import { openPlaidLinkModal } from './plaidLink';
 import SheetModal from './components/SheetModal';
 import { useLeftDrawerSwipe } from './hooks/useLeftDrawerSwipe';
 import AccountHistoryView from './views/AccountHistoryView';
@@ -127,6 +128,10 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+    if (metaThemeColor) {
+      metaThemeColor.setAttribute('content', theme === 'dark' ? '#0b0e14' : '#faf7f2');
+    }
     try {
       localStorage.setItem('sol-theme', theme);
     } catch {
@@ -203,6 +208,71 @@ export default function App() {
     loadCoreDataRef.current = loadCoreData;
     monthRef.current = month;
   }, [loadCoreData, month]);
+
+  // Resume Plaid OAuth Link flow if redirected back with ?oauth_state_id=...
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (!params.get('oauth_state_id')) return;
+    let saved = null;
+    try {
+      const raw = sessionStorage.getItem('sol-plaid-oauth-state');
+      if (raw) saved = JSON.parse(raw);
+    } catch {
+      saved = null;
+    }
+    if (!saved?.linkToken) return;
+    const receivedRedirectUri = window.location.href;
+    try {
+      const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+      window.history.replaceState(window.history.state, '', cleanUrl);
+    } catch {
+      // ignore
+    }
+    openPlaidLinkModal({
+      linkToken: saved.linkToken,
+      receivedRedirectUri,
+      onSuccess: async (publicToken, metadata) => {
+        try {
+          sessionStorage.removeItem('sol-plaid-oauth-state');
+        } catch {
+          // ignore
+        }
+        try {
+          if (saved.updateInstitutionId) {
+            await api.completeReauthSync(saved.updateInstitutionId);
+            notify('Reconnected bank via OAuth & synced');
+          } else {
+            const instName = metadata?.institution?.name || 'Plaid Institution';
+            const plaidInstId = metadata?.institution?.institution_id || null;
+            const res = await api.exchangePlaidToken({
+              public_token: publicToken,
+              institution_name: instName,
+              plaid_institution_id: plaidInstId,
+              product_scope: saved.productScope || 'transactions',
+            });
+            const takenOver = res?.initial_sync?.accounts_taken_over || 0;
+            notify(
+              takenOver > 0
+                ? `Connected "${instName}" & automatically linked ${takenOver} existing manual account(s)`
+                : `Connected "${instName}" & ran initial sync`
+            );
+          }
+          await loadCoreDataRef.current(monthRef.current);
+          window.dispatchEvent(new CustomEvent('sol:data-changed', { detail: { source: 'plaid_oauth' } }));
+        } catch (err) {
+          notify(err.message);
+        }
+      },
+      onExit: () => {
+        try {
+          sessionStorage.removeItem('sol-plaid-oauth-state');
+        } catch {
+          // ignore
+        }
+      },
+    }).catch((err) => notify(err.message));
+  }, [notify]);
 
   useEffect(() => {
     let es = null;

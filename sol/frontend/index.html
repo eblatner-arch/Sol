@@ -9,9 +9,26 @@
       content="Self-hosted household budget app with CSV portability, top-of-budget bills &amp; subscriptions, flexible category groups, and net worth snapshots."
     />
     <meta name="theme-color" content="#faf7f2" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Sol" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('sol-theme');
+          var isDark =
+            saved === 'dark' ||
+            (saved !== 'light' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var theme = isDark ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-theme', theme);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', isDark ? '#0b0e14' : '#faf7f2');
+        } catch (e) {}
+      })();
+    </script>
     <link rel="manifest" href="./manifest.json" />
     <link rel="icon" type="image/png" href="./icon-192.png" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />

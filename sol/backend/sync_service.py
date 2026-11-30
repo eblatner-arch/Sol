@@ -58,12 +58,14 @@ def get_plaid_trial_slot_status(conn: sqlite3.Connection) -> Dict[str, Any]:
         """
     ).fetchall()
     used = len(rows)
-    cap = settings.plaid_trial_item_cap
+    cap = max(0, int(settings.plaid_trial_item_cap or 0))
+    unlimited = cap == 0
     return {
         "used_items": used,
         "trial_cap": cap,
-        "remaining_slots": max(0, cap - used),
-        "at_or_near_cap": used >= max(1, cap - 2),
+        "unlimited": unlimited,
+        "remaining_slots": None if unlimited else max(0, cap - used),
+        "at_or_near_cap": False if unlimited else used >= max(1, cap - 2),
         "items": [dict(r) for r in rows],
     }
 
@@ -123,10 +125,10 @@ def link_plaid_institution(
             )
 
     slot_info = get_plaid_trial_slot_status(conn)
-    if slot_info["used_items"] >= slot_info["trial_cap"] and not force_duplicate:
+    if not slot_info["unlimited"] and slot_info["used_items"] >= slot_info["trial_cap"] and not force_duplicate:
         raise ValueError(
             f"Plaid Trial Item cap reached ({slot_info['used_items']}/{slot_info['trial_cap']} Items). "
-            "Pass force_duplicate=true only if your Plaid account is on Pay-As-You-Go."
+            "Switch Plaid Plan to Production (Unlimited) in Settings if your Plaid account is on Pay-As-You-Go."
         )
 
     plaid = provider or PlaidProvider()
@@ -151,6 +153,81 @@ def link_plaid_institution(
     inst_id = int(cur.lastrowid)
     sync_summary = sync_single_institution(conn, inst_id, provider=plaid, force_write=True)
     return {"institution_id": inst_id, "item_id": exchanged["item_id"], "initial_sync": sync_summary}
+
+
+def disconnect_plaid_institution(
+    conn: sqlite3.Connection,
+    institution_id: int,
+    provider: Optional[PlaidProvider] = None,
+) -> Dict[str, Any]:
+    """
+    Disconnects a Plaid institution by calling Plaid `/item/remove` (to stop monthly
+    Production Item billing) and converting its accounts to manual accounts so all
+    transactions and balance history remain intact.
+    """
+    from .providers.plaid_provider import PlaidApiError
+
+    inst_row = conn.execute(
+        "SELECT * FROM institutions WHERE id = ? AND provider = 'plaid'",
+        (int(institution_id),),
+    ).fetchone()
+    if not inst_row:
+        raise ValueError("Plaid institution not found.")
+    inst = dict(inst_row)
+
+    is_sim = str(inst.get("external_item_id") or "").startswith("sim_")
+    plaid_removed = False
+    if not is_sim:
+        token = decrypt_secret(inst.get("encrypted_credentials"))
+        if token:
+            plaid = provider or PlaidProvider()
+            try:
+                plaid.remove_item(token)
+                plaid_removed = True
+            except PlaidApiError as exc:
+                if exc.error_code == "ITEM_NOT_FOUND":
+                    plaid_removed = True
+                else:
+                    raise
+
+    acct_rows = conn.execute(
+        "SELECT id FROM accounts WHERE institution_id = ?",
+        (int(institution_id),),
+    ).fetchall()
+    converted_accounts = len(acct_rows)
+    if converted_accounts > 0:
+        existing_manual = conn.execute(
+            "SELECT id FROM institutions WHERE provider = 'manual' AND lower(name) = lower(?)",
+            (inst["name"],),
+        ).fetchone()
+        if existing_manual:
+            manual_inst_id = int(existing_manual["id"])
+        else:
+            cur_m = conn.execute(
+                "INSERT INTO institutions (provider, name, status) VALUES ('manual', ?, 'ok')",
+                (inst["name"],),
+            )
+            manual_inst_id = int(cur_m.lastrowid)
+        conn.execute(
+            """
+            UPDATE accounts
+            SET institution_id = ?,
+                external_account_id = NULL,
+                sync_cadence = 'manual'
+            WHERE institution_id = ?
+            """,
+            (manual_inst_id, int(institution_id)),
+        )
+
+    conn.execute("DELETE FROM sync_logs WHERE institution_id = ?", (int(institution_id),))
+    conn.execute("DELETE FROM institutions WHERE id = ?", (int(institution_id),))
+    return {
+        "disconnected": True,
+        "institution_id": int(institution_id),
+        "institution_name": inst["name"],
+        "plaid_item_removed": plaid_removed,
+        "converted_accounts": converted_accounts,
+    }
 
 
 def _upsert_synced_transaction(

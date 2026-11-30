@@ -94,6 +94,7 @@ from .rules import (
 )
 from .smart_enrichment import resolve_merchant_brand
 from .sync_service import (
+    disconnect_plaid_institution,
     get_plaid_trial_slot_status,
     link_plaid_institution,
     nightly_sync_scheduler_loop,
@@ -191,7 +192,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.31.1",
+    version="1.32.0",
     lifespan=lifespan,
 )
 
@@ -552,6 +553,8 @@ class PlaidSettingsPayload(BaseModel):
     plaid_client_id: Optional[str] = None
     plaid_secret: Optional[str] = None
     plaid_env: Optional[str] = None
+    plaid_redirect_uri: Optional[str] = None
+    plaid_trial_item_cap: Optional[int] = Field(default=None, ge=0, le=500)
     sync_enabled: Optional[bool] = None
     sync_hour: Optional[int] = Field(default=None, ge=0, le=23)
     sync_minute: Optional[int] = Field(default=None, ge=0, le=59)
@@ -560,6 +563,7 @@ class PlaidSettingsPayload(BaseModel):
 class PlaidLinkTokenRequest(BaseModel):
     product_scope: str = "transactions"
     institution_id_for_update: Optional[int] = None
+    redirect_uri: Optional[str] = None
 
 
 class PlaidExchangeRequest(BaseModel):
@@ -1091,6 +1095,8 @@ def api_list_institutions():
             else ("Configured" if settings.plaid_client_id else "")
         ),
         "plaid_env": settings.plaid_env,
+        "plaid_redirect_uri": settings.plaid_redirect_uri,
+        "plaid_trial_item_cap": settings.plaid_trial_item_cap,
         "sync_enabled": settings.sync_enabled,
         "sync_hour": settings.sync_hour,
         "sync_minute": settings.sync_minute,
@@ -1111,6 +1117,16 @@ def api_save_plaid_settings(payload: PlaidSettingsPayload):
             _upsert_app_setting(conn, "plaid_secret_encrypted", enc or "")
         if payload.plaid_env is not None and payload.plaid_env in ("production", "sandbox"):
             _upsert_app_setting(conn, "plaid_env", payload.plaid_env)
+        if payload.plaid_redirect_uri is not None:
+            clean_redirect = payload.plaid_redirect_uri.strip()
+            if clean_redirect and not clean_redirect.startswith("https://"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Plaid OAuth Redirect URI must be an HTTPS URL (e.g. https://budget.yourdomain.com/).",
+                )
+            _upsert_app_setting(conn, "plaid_redirect_uri", clean_redirect)
+        if payload.plaid_trial_item_cap is not None:
+            _upsert_app_setting(conn, "plaid_trial_item_cap", str(max(0, int(payload.plaid_trial_item_cap))))
         if payload.sync_enabled is not None:
             _upsert_app_setting(conn, "sync_enabled", "true" if payload.sync_enabled else "false")
         if payload.sync_hour is not None:
@@ -1146,10 +1162,10 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
             product_scope = inst["product_scope"] or "transactions"
         else:
             slots = get_plaid_trial_slot_status(conn)
-            if slots["used_items"] >= slots["trial_cap"]:
+            if not slots["unlimited"] and slots["used_items"] >= slots["trial_cap"]:
                 cap_err = (
-                    f"Plaid Trial 10-Item lifetime cap reached ({slots['used_items']}/{slots['trial_cap']}). "
-                    "Use CSV/Manual check-in or upgrade Plaid plan."
+                    f"Plaid Trial {slots['trial_cap']}-Item cap reached ({slots['used_items']}/{slots['trial_cap']}). "
+                    "Switch Plaid Plan to Production (Unlimited) in Settings if you've upgraded."
                 )
                 _upsert_app_setting(conn, "plaid_last_error", cap_err)
 
@@ -1160,6 +1176,7 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
         res = plaid.create_link_token(
             product_scope=product_scope,
             access_token_for_update=update_token,
+            redirect_uri=payload.redirect_uri,
         )
         _set_service_error("plaid_last_error", "")
         return res
@@ -1345,6 +1362,22 @@ def api_mark_reauth_complete(institution_id: int):
             return res
         except Exception as exc:
             err_detail = str(exc)
+    _set_service_error("plaid_last_error", err_detail)
+    raise HTTPException(status_code=400, detail=err_detail)
+
+
+@app.post("/api/institutions/{institution_id}/disconnect")
+def api_disconnect_institution(institution_id: int):
+    err_detail: Optional[str] = None
+    with get_db() as conn:
+        try:
+            res = disconnect_plaid_institution(conn, institution_id)
+            _upsert_app_setting(conn, "plaid_last_error", "")
+            return res
+        except (PlaidBillingGuardrailError, PlaidApiError, ValueError) as exc:
+            err_detail = str(exc)
+        except Exception as exc:
+            err_detail = f"Disconnect failed: {exc}"
     _set_service_error("plaid_last_error", err_detail)
     raise HTTPException(status_code=400, detail=err_detail)
 

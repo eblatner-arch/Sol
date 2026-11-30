@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.32.0
+
+- **iOS PWA Dark-Mode Status Bar Fix:** Switched `apple-mobile-web-app-status-bar-style` to `black-translucent` in `index.html`, added an inline pre-paint theme script to prevent white flashes on launch, and synced `<meta name="theme-color">` with Sol's dark (`#0b0e14`) and light (`#faf7f2`) themes.
+- **Plaid Production — OAuth Redirect URI Support:** Added optional HTTPS `plaid_redirect_uri` configuration in **Settings → Accounts & Sync → API Keys & Schedule**, passed `redirect_uri` in `/link/token/create`, and wired up automatic `receivedRedirectUri` resumption in `App.jsx` / `plaidLink.js` for mobile/PWA OAuth banks (Chase, Bank of America, Capital One).
+- **Plaid Production — Unlimited Plan & Safe Bank Disconnect:** Added a **Plaid Plan** selector (**Production Unlimited** vs. **10-Item Trial Cap**) and a **Disconnect** action (`POST /api/institutions/{id}/disconnect`) in Unlimited Production mode that calls Plaid `/item/remove` to stop monthly per-Item billing while converting the bank's accounts cleanly to manual (preserving all transaction and balance history).
+
 ## 1.31.2
 
 - **Spending Plan — Recurring Income Actuals:** Updated the Recurring Income card header total to reflect actual received income (matching the top-level Income basis and individual received paychecks).

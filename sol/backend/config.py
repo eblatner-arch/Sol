@@ -53,6 +53,7 @@ class Settings:
     sync_hour: int
     sync_minute: int
     plaid_trial_item_cap: int = 10
+    plaid_redirect_uri: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
     drive_folder: str = "Sol Budget (Home Assistant)"
@@ -120,6 +121,11 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         or str(ha_opts.get("plaid_env", "production")).strip()
         or "production"
     ).lower()
+    plaid_redirect_uri = (
+        os.environ.get("PLAID_REDIRECT_URI")
+        or db_cfg.get("plaid_redirect_uri", "").strip()
+        or str(ha_opts.get("plaid_redirect_uri", "")).strip()
+    )
 
     sync_enabled_raw = os.environ.get("SYNC_ENABLED") or db_cfg.get("sync_enabled")
     if sync_enabled_raw is not None:
@@ -137,11 +143,15 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         or db_cfg.get("sync_minute")
         or ha_opts.get("sync_minute", 17)
     )
-    trial_cap = int(
-        os.environ.get("PLAID_TRIAL_ITEM_CAP")
-        or db_cfg.get("plaid_trial_item_cap")
-        or ha_opts.get("plaid_trial_item_cap", 10)
-    )
+    raw_trial_cap: Any = os.environ.get("PLAID_TRIAL_ITEM_CAP")
+    if raw_trial_cap is None or str(raw_trial_cap).strip() == "":
+        raw_trial_cap = db_cfg.get("plaid_trial_item_cap")
+    if raw_trial_cap is None or str(raw_trial_cap).strip() == "":
+        raw_trial_cap = ha_opts.get("plaid_trial_item_cap", 10)
+    try:
+        trial_cap = max(0, int(raw_trial_cap))
+    except (TypeError, ValueError):
+        trial_cap = 10
 
     google_client_id = (
         os.environ.get("GOOGLE_CLIENT_ID")
@@ -210,6 +220,7 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         sync_hour=max(0, min(23, sync_hour)),
         sync_minute=max(0, min(59, sync_minute)),
         plaid_trial_item_cap=trial_cap,
+        plaid_redirect_uri=plaid_redirect_uri,
         google_client_id=google_client_id,
         google_client_secret=google_client_secret,
         drive_folder=drive_folder,

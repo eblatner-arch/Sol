@@ -211,6 +211,8 @@ export const api = {
     request('/plaid/exchange', { method: 'POST', body: JSON.stringify(payload) }),
   simulatePlaid: (payload) =>
     request('/plaid/simulate', { method: 'POST', body: JSON.stringify(payload) }),
+  disconnectInstitution: (id) =>
+    request(`/institutions/${id}/disconnect`, { method: 'POST' }),
   completeReauthSync: (instId) =>
     request(`/institutions/${instId}/mark-reauth-complete`, { method: 'POST' }),
   runSync: (payload = {}) =>

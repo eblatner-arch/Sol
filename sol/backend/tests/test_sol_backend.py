@@ -3813,3 +3813,106 @@ def test_split_tiles_assigns_matches_per_occurrence():
     assert tiles[0]["is_paid"] and tiles[0]["actual_paid"] == 6700.0
     assert not tiles[1]["is_paid"] and tiles[1]["planned_amount"] == 5100.0
     assert all("_matched" not in t for t in tiles)
+
+
+def test_plaid_production_redirect_uri_unlimited_and_disconnect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies v1.32.0 Plaid Production upgrades:
+    1. `plaid_redirect_uri` is passed into `/link/token/create`.
+    2. `plaid_trial_item_cap = 0` enables Unlimited Production mode (`unlimited=True`) and allows
+       `disconnect_plaid_institution` to call Plaid `/item/remove` while preserving accounts as manual.
+    3. When `plaid_trial_item_cap > 0` (Trial mode), `remove_item()` remains blocked.
+    """
+    from sol.backend.sync_service import disconnect_plaid_institution, get_plaid_trial_slot_status
+
+    db_file = str(tmp_path / "plaid_prod.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("PLAID_TRIAL_ITEM_CAP", "0")
+    init_db(db_file)
+
+    captured = {"link_body": None, "removed": 0}
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8"))
+        if path == "/link/token/create":
+            captured["link_body"] = body
+            return httpx.Response(200, json={"link_token": "link-prod-123", "expiration": "2026-12-01T00:00:00Z"})
+        if path == "/item/remove":
+            captured["removed"] += 1
+            return httpx.Response(200, json={"request_id": "req_1"})
+        return httpx.Response(404, json={"error_message": "Unexpected path"})
+
+    prod_settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="prod_id",
+        plaid_secret="prod_secret",
+        plaid_env="production",
+        sync_enabled=True,
+        sync_hour=3,
+        sync_minute=17,
+        plaid_trial_item_cap=0,
+        plaid_redirect_uri="https://budget.example.com/",
+    )
+    mock_client = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    plaid = PlaidProvider(settings=prod_settings, http_client=mock_client)
+
+    lt = plaid.create_link_token(product_scope="transactions")
+    assert lt["redirect_uri"] == "https://budget.example.com/"
+    assert captured["link_body"]["redirect_uri"] == "https://budget.example.com/"
+
+    # Trial settings still hard-block remove_item
+    trial_settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="prod_id",
+        plaid_secret="prod_secret",
+        plaid_env="production",
+        sync_enabled=True,
+        sync_hour=3,
+        sync_minute=17,
+        plaid_trial_item_cap=10,
+    )
+    with pytest.raises(PlaidBillingGuardrailError):
+        PlaidProvider(settings=trial_settings, http_client=mock_client).remove_item("access-prod-1")
+
+    with get_db(db_file) as conn:
+        slots = get_plaid_trial_slot_status(conn)
+        assert slots["unlimited"] is True
+        assert slots["remaining_slots"] is None
+
+        enc = encrypt_secret("access-prod-chase", key_file)
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, plaid_institution_id, product_scope, name, encrypted_credentials, status)
+                VALUES ('plaid', 'item_prod_chase', 'ins_3', 'transactions', 'Chase', ?, 'ok')
+                """,
+                (enc,),
+            ).lastrowid
+        )
+        acct_id = int(
+            conn.execute(
+                """
+                INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence)
+                VALUES (?, 'ext_chk_1', 'Chase Checking', 'checking', 'transactions', 'daily')
+                """,
+                (inst_id,),
+            ).lastrowid
+        )
+
+        res = disconnect_plaid_institution(conn, inst_id, provider=plaid)
+        assert res["disconnected"] is True
+        assert res["plaid_item_removed"] is True
+        assert res["converted_accounts"] == 1
+        assert captured["removed"] == 1
+
+        # Plaid institution removed, account preserved as manual with external_account_id cleared
+        assert conn.execute("SELECT id FROM institutions WHERE id = ?", (inst_id,)).fetchone() is None
+        acct = conn.execute("SELECT external_account_id, sync_cadence, institution_id FROM accounts WHERE id = ?", (acct_id,)).fetchone()
+        assert acct["external_account_id"] is None
+        assert acct["sync_cadence"] == "manual"
+        assert acct["institution_id"] is not None
