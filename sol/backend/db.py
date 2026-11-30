@@ -101,6 +101,10 @@ CREATE TABLE IF NOT EXISTS bills (
     match_merchant_regex TEXT,
     is_autopay INTEGER DEFAULT 1,
     is_subscription INTEGER DEFAULT 0,   -- 0 = Bill, 1 = Subscription
+    exclude_from_budget INTEGER DEFAULT 0,
+    exclude_from_reports INTEGER DEFAULT 0,
+    include_transfer_in_budget INTEGER DEFAULT 0,
+    include_transfer_in_reports INTEGER DEFAULT 0,
     is_active INTEGER DEFAULT 1,
     sort_order INTEGER DEFAULT 0,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -120,12 +124,14 @@ CREATE TABLE IF NOT EXISTS transactions (
     bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
     is_pending INTEGER DEFAULT 0,
     is_reviewed INTEGER DEFAULT 0,       -- 0 = Needs Review, 1 = Reviewed (Monarch/Simplifi swipe workflow)
-    is_transfer INTEGER DEFAULT 0,       -- Excluded from spending & income totals
+    is_transfer INTEGER DEFAULT 0,       -- Excluded from spending & income totals unless explicitly opted in
     transfer_peer_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
     transfer_unlinked INTEGER DEFAULT 0, -- 1 = User manually unlinked; never auto-relink!
     is_hidden INTEGER DEFAULT 0,         -- Excluded from both budget & reports
     exclude_from_budget INTEGER DEFAULT 0,  -- Hide from Spending Plan / Budget only
     exclude_from_reports INTEGER DEFAULT 0, -- Hide from Cash Flow & Reports only
+    include_transfer_in_budget INTEGER DEFAULT 0,  -- Opt a transfer into Spending Plan / Budget
+    include_transfer_in_reports INTEGER DEFAULT 0, -- Opt a transfer into Cash Flow & Reports
     is_split_parent INTEGER DEFAULT 0,   -- 1 when split into child rows (keeps external_tx_id for dedup!)
     split_parent_id INTEGER REFERENCES transactions(id) ON DELETE CASCADE,
     tags TEXT DEFAULT '',
@@ -480,6 +486,10 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "interval_count", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "bills", "anchor_date", "TEXT")
         _ensure_column(conn, "bills", "custom_dates", "TEXT DEFAULT '[]'")
+        _ensure_column(conn, "bills", "exclude_from_budget", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "bills", "exclude_from_reports", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "bills", "include_transfer_in_budget", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "bills", "include_transfer_in_reports", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")
@@ -488,6 +498,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "transactions", "transfer_unlinked", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "exclude_from_budget", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "exclude_from_reports", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "transactions", "include_transfer_in_budget", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "transactions", "include_transfer_in_reports", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "is_split_parent", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "split_parent_id", "INTEGER REFERENCES transactions(id) ON DELETE CASCADE")
         _ensure_column(conn, "transactions", "tags", "TEXT DEFAULT ''")

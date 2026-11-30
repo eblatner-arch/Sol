@@ -2984,6 +2984,125 @@ def test_mcp_cloudflare_access_managed_oauth_jwt(tmp_path, monkeypatch):
         assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": valid_jwt}, json={"jsonrpc": "2.0", "id": 5, "method": "ping"}).status_code == 401
 
 
+def test_recurring_transfer_paid_and_opt_in_budget_reports(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. A recurring transfer (e.g. $1,000 Property Tax/Sewer to savings) always marks Paid on Recurring.
+    2. Transfers are hidden from Budget & Reports by default.
+    3. Checking include_transfer_in_budget / include_transfer_in_reports on Recurring or Transaction
+       explicitly includes the transfer in Budget and/or Reports without double-counting the inflow leg.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = tmp_path / "sol_recurring_xfer.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    init_db()
+
+    with TestClient(app) as client:
+        chk = client.post("/api/accounts", json={"name": "BOA Checking", "account_type": "checking", "initial_balance": 5000}).json()["id"]
+        sav = client.post("/api/accounts", json={"name": "BOA Savings", "account_type": "savings", "initial_balance": 10000}).json()["id"]
+
+        # Create a Transfer category
+        grp = client.post("/api/category-groups", json={"name": "Transfers", "section": "transfer", "budget_bucket": "transfer", "include_in_budget": 0}).json()["id"]
+        xfer_cat = client.post("/api/categories", json={"group_id": grp, "name": "Transfer", "budget_bucket": "transfer", "include_in_budget": 0}).json()["id"]
+
+        # Create recurring Property Tax/Sewer bill ($1,000 due Day 3)
+        bill_id = client.post(
+            "/api/bills",
+            json={
+                "name": "Property Tax/Sewer",
+                "expected_amount": 1000.0,
+                "due_day": 3,
+                "frequency": "monthly",
+                "account_id": chk,
+                "match_merchant_regex": "Property Tax/Sewer",
+            },
+        ).json()["id"]
+
+        # Create linked transfer pair (-$1,000 Checking linked to bill, +$1,000 Savings)
+        out_tx = client.post(
+            "/api/transactions",
+            json={
+                "account_id": chk,
+                "tx_date": "2026-11-03",
+                "amount": -1000.0,
+                "merchant_raw": "Property Tax/Sewer",
+                "merchant_clean": "Property Tax/Sewer",
+                "category_id": xfer_cat,
+                "is_transfer": 1,
+                "is_bill": 1,
+                "bill_id": bill_id,
+            },
+        ).json()["id"]
+        client.post(
+            "/api/transactions",
+            json={
+                "account_id": sav,
+                "tx_date": "2026-11-03",
+                "amount": 1000.0,
+                "merchant_raw": "Property Tax/Sewer",
+                "merchant_clean": "Property Tax/Sewer",
+                "category_id": xfer_cat,
+                "is_transfer": 1,
+            },
+        )
+
+        # 1. Default state: Recurring shows Paid, but transfer is hidden from Budget & Reports
+        b1 = client.get("/api/budget?month=2026-11").json()
+        rec1 = next(r for r in b1["bills_section"]["all_recurring"] if r["id"] == bill_id)
+        assert rec1["is_paid"] is True
+        assert rec1["actual_paid"] == 1000.0
+        assert rec1["is_transfer_bill"] is True
+        assert rec1["counts_in_budget"] is False
+        assert b1["waterfall"]["planned_bills_total"] == 0.0
+        assert b1["waterfall"]["actual_bills_paid"] == 0.0
+
+        rep1 = client.get("/api/reports?start_month=2026-11&end_month=2026-11").json()
+        assert rep1["summary"]["total_spending"] == 0.0
+
+        # 2. Check "Show Transfer in Budget" on Recurring -> counts in Budget, still hidden in Reports
+        r_upd = client.patch(f"/api/bills/{bill_id}", json={"include_transfer_in_budget": 1})
+        assert r_upd.status_code == 200
+        b2 = client.get("/api/budget?month=2026-11").json()
+        rec2 = next(r for r in b2["bills_section"]["all_recurring"] if r["id"] == bill_id)
+        assert rec2["counts_in_budget"] is True
+        assert b2["waterfall"]["planned_bills_total"] == 1000.0
+        assert b2["waterfall"]["actual_bills_paid"] == 1000.0
+        assert b2["waterfall"]["remaining_unpaid_bills"] == 0.0
+
+        rep2 = client.get("/api/reports?start_month=2026-11&end_month=2026-11").json()
+        assert rep2["summary"]["total_spending"] == 0.0
+
+        # 3. Check "Show Transfer in Reports" on Recurring -> counts $1,000 outflow in Reports
+        client.patch(f"/api/bills/{bill_id}", json={"include_transfer_in_reports": 1})
+        rep3 = client.get("/api/reports?start_month=2026-11&end_month=2026-11").json()
+        assert rep3["summary"]["total_spending"] == 1000.0
+        assert rep3["summary"]["total_bills_spending"] == 1000.0
+
+        # 4. Standalone transfer transaction opt-in via Transaction checkboxes
+        standalone_tx = client.post(
+            "/api/transactions",
+            json={
+                "account_id": chk,
+                "tx_date": "2026-11-10",
+                "amount": -250.0,
+                "merchant_raw": "Extra Savings Transfer",
+                "category_id": xfer_cat,
+                "is_transfer": 1,
+            },
+        ).json()["id"]
+        # Hidden by default
+        rep4 = client.get("/api/reports?start_month=2026-11&end_month=2026-11").json()
+        assert rep4["summary"]["total_spending"] == 1000.0
+        # Opt in on transaction
+        client.patch(f"/api/transactions/{standalone_tx}", json={"include_transfer_in_reports": 1, "include_transfer_in_budget": 1})
+        rep5 = client.get("/api/reports?start_month=2026-11&end_month=2026-11").json()
+        assert rep5["summary"]["total_spending"] == 1250.0
+        assert out_tx > 0
+
+
+
 
 
 

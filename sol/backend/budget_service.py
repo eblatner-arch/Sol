@@ -299,11 +299,9 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         LEFT JOIN category_groups cg ON cg.id = c.group_id
         WHERE strftime('%Y-%m', t.tx_date) = ?
           AND t.is_hidden = 0
-          AND COALESCE(t.exclude_from_budget, 0) = 0
           AND COALESCE(t.is_split_parent, 0) = 0
-          AND t.is_transfer = 0
           AND a.is_hidden = 0
-          AND COALESCE(c.budget_bucket, '') NOT IN ('transfer', 'ignored')
+          AND COALESCE(c.budget_bucket, '') != 'ignored'
         ORDER BY t.tx_date DESC, t.id DESC
         """,
         (target_month,),
@@ -323,23 +321,34 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         is_bill_tx = bool(tx.get("is_bill")) or (tx.get("bill_id") is not None)
         cat_bucket = tx.get("category_bucket")
         grp_section = tx.get("group_section")
+        is_xfer = bool(tx.get("is_transfer")) or (cat_bucket == "transfer")
+        excluded_budget = bool(tx.get("exclude_from_budget"))
+        opted_in_xfer_budget = bool(tx.get("include_transfer_in_budget"))
 
-        if cat_bucket == "income" or grp_section == "income" or (amt > 0 and tx.get("category_id") is None and not is_bill_tx):
+        # Linked recurring transactions ALWAYS count toward Paid status on their recurring schedule
+        # (even if marked as a transfer). For transfers, only match the outflow side (amt < 0).
+        if tx.get("bill_id") is not None:
+            if (not is_xfer) or amt < 0:
+                bill_txs_by_bill_id.setdefault(int(tx["bill_id"]), []).append(tx)
+            continue
+
+        if excluded_budget:
+            continue
+        if is_xfer and not opted_in_xfer_budget:
+            continue
+
+        if cat_bucket == "income" or grp_section == "income" or (amt > 0 and tx.get("category_id") is None and not is_bill_tx and not is_xfer):
             actual_income += amt
             income_txs.append(tx)
             continue
 
         if is_bill_tx:
-            bid = tx.get("bill_id")
-            if bid is not None:
-                bill_txs_by_bill_id.setdefault(int(bid), []).append(tx)
-            else:
-                unlinked_bill_txs.append(tx)
+            unlinked_bill_txs.append(tx)
             continue
 
         net_spend = -amt
         cid = tx.get("category_id")
-        if cid is None:
+        if cid is None or cat_bucket == "transfer":
             if net_spend > 0:
                 uncategorized_non_bill_spent += net_spend
                 uncategorized_count += 1
@@ -352,7 +361,8 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
 
     bill_rows = conn.execute(
         """
-        SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name, a.name AS account_name
+        SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name,
+               c.budget_bucket AS category_bucket, a.name AS account_name
         FROM bills b
         LEFT JOIN categories c ON c.id = b.category_id
         LEFT JOIN accounts a ON a.id = b.account_id
@@ -383,7 +393,22 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         paid_amt = round(max(0.0, sum(-float(t["amount"]) for t in matched)), 2)
         is_paid = (len(matched) >= len(occurrences)) if occurs_this_month else (len(matched) > 0)
 
-        monthly_avg_recurring += float(b["monthly_equivalent"])
+        bill_exclude_budget = bool(b.get("exclude_from_budget"))
+        bill_exclude_reports = bool(b.get("exclude_from_reports"))
+        bill_include_xfer_budget = bool(b.get("include_transfer_in_budget"))
+        bill_include_xfer_reports = bool(b.get("include_transfer_in_reports"))
+
+        is_transfer_bill = (b.get("category_bucket") == "transfer") or (
+            len(matched) > 0
+            and all(bool(t.get("is_transfer")) or t.get("category_bucket") == "transfer" for t in matched)
+        )
+        tx_opted_in_budget = any(bool(t.get("include_transfer_in_budget")) for t in matched)
+        counts_in_budget = (not bill_exclude_budget) and (
+            (not is_transfer_bill) or bill_include_xfer_budget or tx_opted_in_budget
+        )
+
+        if counts_in_budget:
+            monthly_avg_recurring += float(b["monthly_equivalent"])
 
         item = {
             "id": bid,
@@ -412,11 +437,17 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "match_merchant_regex": b["match_merchant_regex"],
             "is_autopay": bool(b["is_autopay"]),
             "is_subscription": bool(b["is_subscription"]),
+            "exclude_from_budget": bill_exclude_budget,
+            "exclude_from_reports": bill_exclude_reports,
+            "include_transfer_in_budget": bill_include_xfer_budget,
+            "include_transfer_in_reports": bill_include_xfer_reports,
+            "is_transfer_bill": is_transfer_bill,
+            "counts_in_budget": counts_in_budget,
             "matched_tx_count": len(matched),
         }
         all_recurring.append(item)
 
-        if occurs_this_month or len(matched) > 0:
+        if (occurs_this_month or len(matched) > 0) and counts_in_budget:
             planned_bills_total += planned_amt
             actual_bills_paid += paid_amt
             if not is_paid and planned_amt > paid_amt:
@@ -647,10 +678,11 @@ def get_reports_view(
         "strftime('%Y-%m', t.tx_date) <= ?",
         "t.is_hidden = 0",
         "COALESCE(t.exclude_from_reports, 0) = 0",
+        "COALESCE(b.exclude_from_reports, 0) = 0",
         "COALESCE(t.is_split_parent, 0) = 0",
-        "t.is_transfer = 0",
         "a.is_hidden = 0",
-        "COALESCE(c.budget_bucket, '') NOT IN ('transfer', 'ignored')",
+        "COALESCE(c.budget_bucket, '') != 'ignored'",
+        "((t.is_transfer = 0 AND COALESCE(c.budget_bucket, '') != 'transfer') OR ((COALESCE(t.include_transfer_in_reports, 0) = 1 OR COALESCE(b.include_transfer_in_reports, 0) = 1) AND (t.bill_id IS NULL OR t.amount < 0)))",
     ]
     params: List[Any] = [s_month, e_month]
 
@@ -833,10 +865,11 @@ def get_reports_view(
     trend_clauses = [
         "t.is_hidden = 0",
         "COALESCE(t.exclude_from_reports, 0) = 0",
+        "COALESCE(b.exclude_from_reports, 0) = 0",
         "COALESCE(t.is_split_parent, 0) = 0",
-        "t.is_transfer = 0",
         "a.is_hidden = 0",
-        "COALESCE(c.budget_bucket, '') NOT IN ('transfer', 'ignored')",
+        "COALESCE(c.budget_bucket, '') != 'ignored'",
+        "((t.is_transfer = 0 AND COALESCE(c.budget_bucket, '') != 'transfer') OR ((COALESCE(t.include_transfer_in_reports, 0) = 1 OR COALESCE(b.include_transfer_in_reports, 0) = 1) AND (t.bill_id IS NULL OR t.amount < 0)))",
     ]
     trend_params: List[Any] = []
     if account_id is not None:
@@ -869,6 +902,7 @@ def get_reports_view(
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN categories c ON c.id = t.category_id
         LEFT JOIN category_groups cg ON cg.id = c.group_id
+        LEFT JOIN bills b ON b.id = t.bill_id
         WHERE {' AND '.join(trend_clauses)}
         ORDER BY month ASC
         """,

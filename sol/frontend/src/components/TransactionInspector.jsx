@@ -37,6 +37,8 @@ export default function TransactionInspector({
     is_transfer: Boolean(tx.is_transfer),
     exclude_from_budget: Boolean(tx.exclude_from_budget),
     exclude_from_reports: Boolean(tx.exclude_from_reports),
+    include_transfer_in_budget: Boolean(tx.include_transfer_in_budget),
+    include_transfer_in_reports: Boolean(tx.include_transfer_in_reports),
     is_hidden: Boolean(tx.is_hidden),
     tags: tx.tags || '',
     notes: tx.notes || '',
@@ -82,6 +84,10 @@ export default function TransactionInspector({
   }, [tx.id]);
 
   const groups = categoriesTree?.groups || [];
+  const allCatsFlat = categoriesTree?.categories || [];
+  const selectedCatObj = allCatsFlat.find((c) => String(c.id) === String(draft.category_id));
+  const isTransferTx =
+    Boolean(draft.is_transfer) || String(selectedCatObj?.budget_bucket || '').toLowerCase() === 'transfer';
   const merchantChanged = draft.merchant_clean.trim() !== origClean;
 
   async function handleSaveDetails(e) {
@@ -97,6 +103,8 @@ export default function TransactionInspector({
       is_transfer: draft.is_transfer ? 1 : 0,
       exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
       exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
+      include_transfer_in_budget: draft.include_transfer_in_budget ? 1 : 0,
+      include_transfer_in_reports: draft.include_transfer_in_reports ? 1 : 0,
       is_hidden: draft.is_hidden ? 1 : 0,
       tags: draft.tags,
       notes: draft.notes,
@@ -472,54 +480,84 @@ export default function TransactionInspector({
             </div>
 
             {/* Granular Hide & Transfer Controls (Monarch / Simplifi style) */}
-            <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 12px', fontSize: 12.5 }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.exclude_from_budget}
-                  onChange={(e) => setDraft({ ...draft, exclude_from_budget: e.target.checked })}
-                />
-                Hide from Budget
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.exclude_from_reports}
-                  onChange={(e) => setDraft({ ...draft, exclude_from_reports: e.target.checked })}
-                />
-                Hide from Reports
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.is_transfer}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    let nextCatId = draft.category_id;
-                    if (checked) {
-                      const allCats = categoriesTree?.categories || [];
-                      const curCat = allCats.find((c) => String(c.id) === String(draft.category_id));
-                      const isTransferCat = curCat && String(curCat.budget_bucket || '').toLowerCase() === 'transfer';
-                      if (!isTransferCat) {
-                        const defaultXfer =
-                          allCats.find((c) => String(c.name || '').trim().toLowerCase() === 'transfer') ||
-                          allCats.find((c) => String(c.budget_bucket || '').toLowerCase() === 'transfer');
-                        if (defaultXfer) nextCatId = String(defaultXfer.id);
+            <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 12px' }}>
+                {isTransferTx ? (
+                  <>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.include_transfer_in_budget}
+                        onChange={(e) => setDraft({ ...draft, include_transfer_in_budget: e.target.checked })}
+                      />
+                      Show in Budget
+                    </label>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.include_transfer_in_reports}
+                        onChange={(e) => setDraft({ ...draft, include_transfer_in_reports: e.target.checked })}
+                      />
+                      Show in Reports
+                    </label>
+                  </>
+                ) : (
+                  <>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.exclude_from_budget}
+                        onChange={(e) => setDraft({ ...draft, exclude_from_budget: e.target.checked })}
+                      />
+                      Hide from Budget
+                    </label>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.exclude_from_reports}
+                        onChange={(e) => setDraft({ ...draft, exclude_from_reports: e.target.checked })}
+                      />
+                      Hide from Reports
+                    </label>
+                  </>
+                )}
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.is_transfer}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      let nextCatId = draft.category_id;
+                      if (checked) {
+                        const allCats = categoriesTree?.categories || [];
+                        const curCat = allCats.find((c) => String(c.id) === String(draft.category_id));
+                        const isTransferCat = curCat && String(curCat.budget_bucket || '').toLowerCase() === 'transfer';
+                        if (!isTransferCat) {
+                          const defaultXfer =
+                            allCats.find((c) => String(c.name || '').trim().toLowerCase() === 'transfer') ||
+                            allCats.find((c) => String(c.budget_bucket || '').toLowerCase() === 'transfer');
+                          if (defaultXfer) nextCatId = String(defaultXfer.id);
+                        }
                       }
-                    }
-                    setDraft({ ...draft, is_transfer: checked, category_id: nextCatId });
-                  }}
-                />
-                ⇄ Mark as Transfer
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.is_hidden}
-                  onChange={(e) => setDraft({ ...draft, is_hidden: e.target.checked })}
-                />
-                Hide Completely
-              </label>
+                      setDraft({ ...draft, is_transfer: checked, category_id: nextCatId });
+                    }}
+                  />
+                  ⇄ Mark as Transfer
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.is_hidden}
+                    onChange={(e) => setDraft({ ...draft, is_hidden: e.target.checked })}
+                  />
+                  Hide Completely
+                </label>
+              </div>
+              {isTransferTx && (
+                <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  Transfers are hidden from Budget &amp; Reports by default. Check above to count this transfer.
+                </div>
+              )}
             </div>
 
             {/* Monarch Merchant History Card */}

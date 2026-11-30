@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.23.0
+- **Recurring Transfer Paid Detection & Transfer Budget/Reports Opt-In Controls:**
+  - **Fixed Recurring Transfers Not Showing as Paid:** Linked transfer outflows (e.g. monthly `$1,000` Property Tax/Sewer transfer to savings) now always match their Recurring schedule and mark it **Paid**.
+  - **Transfer Opt-In Checkboxes on Transactions & Recurring:** Transfers remain **hidden from Budget & Reports by default**, and now include explicit **Show in Budget** and **Show in Reports** checkboxes in both the **Transaction Inspector** and **Edit Recurring** modal (alongside **Hide from Budget** / **Hide from Reports** on recurring schedules) so recurring bill-transfers can be counted in your Spending Plan and Reports whenever you choose.
+
 ## 1.22.0
 - **Cloudflare Access Managed OAuth Support for Sol MCP (Zero Bypass Rules):**
   - Added native cryptographic RS256 verification of Cloudflare's `Cf-Access-Jwt-Assertion` JWT header against Cloudflare Zero Trust's public JWKS (`/cdn-cgi/access/certs`), checking signature, issuer (`Team Domain`), Application Audience (`AUD`) tag, and expiry.

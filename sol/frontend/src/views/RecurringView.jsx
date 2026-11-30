@@ -32,6 +32,10 @@ function emptyDraft() {
     category_id: '',
     account_id: '',
     match_merchant_regex: '',
+    exclude_from_budget: false,
+    exclude_from_reports: false,
+    include_transfer_in_budget: false,
+    include_transfer_in_reports: false,
   };
 }
 
@@ -83,6 +87,10 @@ export default function RecurringView({
       category_id: item.category_id ? String(item.category_id) : '',
       account_id: item.account_id ? String(item.account_id) : '',
       match_merchant_regex: item.match_merchant_regex || '',
+      exclude_from_budget: Boolean(item.exclude_from_budget),
+      exclude_from_reports: Boolean(item.exclude_from_reports),
+      include_transfer_in_budget: Boolean(item.include_transfer_in_budget),
+      include_transfer_in_reports: Boolean(item.include_transfer_in_reports),
     });
   }
 
@@ -130,6 +138,10 @@ export default function RecurringView({
       category_id: draft.category_id ? Number(draft.category_id) : null,
       account_id: draft.account_id ? Number(draft.account_id) : null,
       match_merchant_regex: draft.match_merchant_regex.trim() || null,
+      exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
+      exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
+      include_transfer_in_budget: draft.include_transfer_in_budget ? 1 : 0,
+      include_transfer_in_reports: draft.include_transfer_in_reports ? 1 : 0,
     };
 
     setSaving(true);
@@ -511,6 +523,47 @@ export default function RecurringView({
                   value={draft.match_merchant_regex}
                   onChange={(e) => setDraft({ ...draft, match_merchant_regex: e.target.value })}
                 />
+              </div>
+            </div>
+
+            {/* Budget & Reports Visibility (including recurring transfer opt-in) */}
+            <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 12px' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.include_transfer_in_budget)}
+                    onChange={(e) => setDraft({ ...draft, include_transfer_in_budget: e.target.checked })}
+                  />
+                  Show Transfer in Budget
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.include_transfer_in_reports)}
+                    onChange={(e) => setDraft({ ...draft, include_transfer_in_reports: e.target.checked })}
+                  />
+                  Show Transfer in Reports
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.exclude_from_budget)}
+                    onChange={(e) => setDraft({ ...draft, exclude_from_budget: e.target.checked })}
+                  />
+                  Hide from Budget
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.exclude_from_reports)}
+                    onChange={(e) => setDraft({ ...draft, exclude_from_reports: e.target.checked })}
+                  />
+                  Hide from Reports
+                </label>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                Recurring transfers are marked Paid automatically, and hidden from Budget &amp; Reports unless checked above.
               </div>
             </div>
 

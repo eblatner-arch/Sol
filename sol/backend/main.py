@@ -142,7 +142,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.22.0",
+    version="1.23.0",
     lifespan=lifespan,
 )
 
@@ -296,6 +296,10 @@ class BillCreatePayload(BaseModel):
     match_merchant_regex: Optional[str] = None
     is_autopay: int = 1
     is_subscription: int = 0
+    exclude_from_budget: int = 0
+    exclude_from_reports: int = 0
+    include_transfer_in_budget: int = 0
+    include_transfer_in_reports: int = 0
     is_active: int = 1
     apply_retroactive: bool = True
 
@@ -315,6 +319,10 @@ class BillUpdatePayload(BaseModel):
     match_merchant_regex: Optional[str] = None
     is_autopay: Optional[int] = None
     is_subscription: Optional[int] = None
+    exclude_from_budget: Optional[int] = None
+    exclude_from_reports: Optional[int] = None
+    include_transfer_in_budget: Optional[int] = None
+    include_transfer_in_reports: Optional[int] = None
     is_active: Optional[int] = None
 
 
@@ -342,6 +350,8 @@ class TransactionCreatePayload(BaseModel):
     is_hidden: int = 0
     exclude_from_budget: int = 0
     exclude_from_reports: int = 0
+    include_transfer_in_budget: int = 0
+    include_transfer_in_reports: int = 0
     tags: str = ""
     notes: str = ""
 
@@ -363,6 +373,8 @@ class TransactionUpdatePayload(BaseModel):
     is_hidden: Optional[int] = None
     exclude_from_budget: Optional[int] = None
     exclude_from_reports: Optional[int] = None
+    include_transfer_in_budget: Optional[int] = None
+    include_transfer_in_reports: Optional[int] = None
     tags: Optional[str] = None
     notes: Optional[str] = None
 
@@ -2268,8 +2280,10 @@ def api_create_bill(payload: BillCreatePayload):
             """
             INSERT INTO bills (
                 name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates,
-                category_id, account_id, match_merchant_regex, is_autopay, is_subscription, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                category_id, account_id, match_merchant_regex, is_autopay, is_subscription,
+                exclude_from_budget, exclude_from_reports, include_transfer_in_budget, include_transfer_in_reports,
+                is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -2284,6 +2298,10 @@ def api_create_bill(payload: BillCreatePayload):
                 (payload.match_merchant_regex or "").strip() or None,
                 payload.is_autopay,
                 payload.is_subscription,
+                1 if payload.exclude_from_budget else 0,
+                1 if payload.exclude_from_reports else 0,
+                1 if payload.include_transfer_in_budget else 0,
+                1 if payload.include_transfer_in_reports else 0,
                 payload.is_active,
             ),
         )
@@ -2342,6 +2360,26 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
         )
         is_autopay = payload.is_autopay if payload.is_autopay is not None else existing["is_autopay"]
         is_subscription = payload.is_subscription if payload.is_subscription is not None else existing["is_subscription"]
+        exclude_from_budget = (
+            int(payload.exclude_from_budget)
+            if payload.exclude_from_budget is not None
+            else int(existing["exclude_from_budget"] or 0)
+        )
+        exclude_from_reports = (
+            int(payload.exclude_from_reports)
+            if payload.exclude_from_reports is not None
+            else int(existing["exclude_from_reports"] or 0)
+        )
+        include_transfer_in_budget = (
+            int(payload.include_transfer_in_budget)
+            if payload.include_transfer_in_budget is not None
+            else int(existing["include_transfer_in_budget"] or 0)
+        )
+        include_transfer_in_reports = (
+            int(payload.include_transfer_in_reports)
+            if payload.include_transfer_in_reports is not None
+            else int(existing["include_transfer_in_reports"] or 0)
+        )
         is_active = payload.is_active if payload.is_active is not None else existing["is_active"]
 
         conn.execute(
@@ -2349,7 +2387,10 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             UPDATE bills
             SET name = ?, expected_amount = ?, due_day = ?, frequency = ?, interval_count = ?,
                 anchor_date = ?, custom_dates = ?, category_id = ?, account_id = ?,
-                match_merchant_regex = ?, is_autopay = ?, is_subscription = ?, is_active = ?
+                match_merchant_regex = ?, is_autopay = ?, is_subscription = ?,
+                exclude_from_budget = ?, exclude_from_reports = ?,
+                include_transfer_in_budget = ?, include_transfer_in_reports = ?,
+                is_active = ?
             WHERE id = ?
             """,
             (
@@ -2365,6 +2406,10 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 match_regex,
                 is_autopay,
                 is_subscription,
+                exclude_from_budget,
+                exclude_from_reports,
+                include_transfer_in_budget,
+                include_transfer_in_reports,
                 is_active,
                 bill_id,
             ),
@@ -2539,6 +2584,8 @@ def api_create_transaction(payload: TransactionCreatePayload):
             "is_hidden": payload.is_hidden,
             "exclude_from_budget": payload.exclude_from_budget,
             "exclude_from_reports": payload.exclude_from_reports,
+            "include_transfer_in_budget": payload.include_transfer_in_budget,
+            "include_transfer_in_reports": payload.include_transfer_in_reports,
             "tags": payload.tags.strip(),
             "notes": payload.notes,
         }
@@ -2559,8 +2606,9 @@ def api_create_transaction(payload: TransactionCreatePayload):
                 account_id, external_tx_id, tx_date, amount,
                 merchant_raw, merchant_clean, category_id,
                 is_bill, bill_id, is_pending, is_reviewed, is_transfer,
-                is_hidden, exclude_from_budget, exclude_from_reports, tags, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                is_hidden, exclude_from_budget, exclude_from_reports,
+                include_transfer_in_budget, include_transfer_in_reports, tags, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 candidate["account_id"],
@@ -2577,6 +2625,8 @@ def api_create_transaction(payload: TransactionCreatePayload):
                 candidate["is_hidden"],
                 candidate["exclude_from_budget"],
                 candidate["exclude_from_reports"],
+                candidate["include_transfer_in_budget"],
+                candidate["include_transfer_in_reports"],
                 candidate["tags"],
                 candidate["notes"],
             ),
@@ -2634,6 +2684,16 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
             if payload.exclude_from_reports is not None
             else int(existing["exclude_from_reports"] or 0)
         )
+        include_transfer_in_budget = (
+            int(payload.include_transfer_in_budget)
+            if payload.include_transfer_in_budget is not None
+            else int(existing["include_transfer_in_budget"] or 0)
+        )
+        include_transfer_in_reports = (
+            int(payload.include_transfer_in_reports)
+            if payload.include_transfer_in_reports is not None
+            else int(existing["include_transfer_in_reports"] or 0)
+        )
         tags = payload.tags.strip() if payload.tags is not None else (existing["tags"] or "")
         notes = payload.notes if payload.notes is not None else existing["notes"]
 
@@ -2657,6 +2717,8 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
                 is_hidden = ?,
                 exclude_from_budget = ?,
                 exclude_from_reports = ?,
+                include_transfer_in_budget = ?,
+                include_transfer_in_reports = ?,
                 tags = ?,
                 notes = ?
             WHERE id = ?
@@ -2674,6 +2736,8 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
                 is_hidden,
                 exclude_from_budget,
                 exclude_from_reports,
+                include_transfer_in_budget,
+                include_transfer_in_reports,
                 tags,
                 notes,
                 tx_id,
