@@ -29,11 +29,35 @@ export default function SheetModal({
   const [dragY, setDragY] = useState(0);
   const [dragX, setDragX] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [vvBox, setVvBox] = useState(() => {
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      return {
+        height: window.visualViewport.height,
+        top: window.visualViewport.offsetTop,
+      };
+    }
+    return null;
+  });
   const onCloseRef = useRef(onClose);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      setVvBox({ height: vv.height, top: vv.offsetTop });
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, []);
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
@@ -172,6 +196,9 @@ export default function SheetModal({
         ? `translate3d(${dragX}px, 0, 0)`
         : 'translate3d(0, 0, 0)';
 
+  const keyboardOpen =
+    vvBox !== null && typeof window !== 'undefined' && window.innerHeight - vvBox.height > 100;
+
   const modalContent = (
     <div
       ref={backdropRef}
@@ -179,6 +206,13 @@ export default function SheetModal({
       style={{
         zIndex,
         backgroundColor: `rgba(8, 11, 18, ${(0.56 * (1 - progress * 0.7)).toFixed(3)})`,
+        ...(vvBox
+          ? {
+              top: `${Math.max(0, Math.round(vvBox.top))}px`,
+              height: `${Math.round(vvBox.height)}px`,
+              bottom: 'auto',
+            }
+          : {}),
       }}
       onClick={onClose}
     >
@@ -192,6 +226,12 @@ export default function SheetModal({
         className="modal-card sheet-card"
         style={{
           maxWidth,
+          ...(vvBox && keyboardOpen
+            ? {
+                maxHeight: `${Math.max(220, Math.round(vvBox.height - 12))}px`,
+                paddingBottom: 0,
+              }
+            : {}),
           transform: transformStyle,
           transition: dragging ? 'none' : 'transform 0.24s var(--ease-drawer)',
           willChange: dragging ? 'transform' : 'auto',

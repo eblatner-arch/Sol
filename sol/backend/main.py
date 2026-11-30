@@ -189,7 +189,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.26.0",
+    version="1.26.1",
     lifespan=lifespan,
 )
 

@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.26.1
+- **iOS Keyboard-Aware Bottom Sheets:** `SheetModal` now tracks `window.visualViewport` (`resize` and `scroll`) to dynamically position bottom sheets above the iOS software keyboard, and `CategoryPicker` keeps the search input & filter pills sticky so matching categories stay visible while typing instead of hiding behind the keyboard.
+
 ## 1.26.0
 - **Smart Category Suggestions, Standalone Swipe-to-Categorize, Portal Sheet Fix & Unreviewed Transfer Counterparts:**
   - **Fixed Clipped Close Button in Nested Category Picker:** `SheetModal` now portals directly to `document.body` (with topmost-sheet `Escape` handling), so opening the Category Picker from inside Transaction Inspector or Edit Recurring never clips its header or close (`×`) button.

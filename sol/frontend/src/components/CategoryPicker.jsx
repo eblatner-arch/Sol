@@ -215,34 +215,36 @@ export function CategoryPickerSheet({
       zIndex={zIndex}
       onClose={onClose}
     >
-      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <input
-          type="search"
-          className="input"
-          placeholder="Search categories or Transfer - Account…"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
+      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ position: 'sticky', top: 0, zIndex: 2, background: 'var(--bg-paper)', paddingBottom: 4, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <input
+            type="search"
+            className="input"
+            placeholder="Search categories or Transfer - Account…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
 
-        <div className="pill-rail">
-          {[
-            ['all', 'All'],
-            ['expense', 'Expenses'],
-            ['transfer', 'Transfers'],
-            ['income', 'Income'],
-          ].map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              className={`filter-pill ${sectionFilter === key ? 'active' : ''}`}
-              onClick={() => setSectionFilter(key)}
-            >
-              {label}
-            </button>
-          ))}
+          <div className="pill-rail">
+            {[
+              ['all', 'All'],
+              ['expense', 'Expenses'],
+              ['transfer', 'Transfers'],
+              ['income', 'Income'],
+            ].map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`filter-pill ${sectionFilter === key ? 'active' : ''}`}
+                onClick={() => setSectionFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '56vh', overflowY: 'auto', paddingRight: 2 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingBottom: 8 }}>
           {/* Dynamic Suggested Section */}
           {!query && sectionFilter === 'all' && suggestions.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
