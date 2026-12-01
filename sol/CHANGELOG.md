@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.35.9
+
+- **Permanent Account Delete Button:** Added a **Delete** button directly on every account card in **Settings → Accounts** (including Plaid and closed accounts) so duplicate or unwanted accounts and their snapshots, transactions, and holdings can be permanently deleted from Sol.
+- **Plaid Resync Disclaimer:** Deleting a Plaid account now shows a confirmation warning noting that the account will come back on the next sync if Plaid is still fetching it from the bank (and advising to uncheck it via **Reconnect** first).
+
 ## 1.35.8
 
 - **Per-Institution 60-Minute Sync Fix:** Fixed the background scheduler (`sync_due_daily_institutions`) so each open Plaid institution with `daily` accounts is evaluated against its **own** `last_synced_at` timestamp (rather than one shared global timestamp across all banks) — preventing manual syncs or add-on restarts on one bank from delaying hourly syncs on your other banks.

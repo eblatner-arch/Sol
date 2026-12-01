@@ -547,20 +547,22 @@ export default function SettingsView({
     const isZillow = Boolean(acct.zillow_zpid);
     const isPlaid = acct.institution_provider === 'plaid' && !isZillow;
     const ok = await confirm({
-      title: isPlaid ? `Hide "${acct.name}"?` : `Delete "${acct.name}"?`,
+      title: `Delete "${acct.name}"?`,
       message: isPlaid
-        ? 'Hides this Plaid account from Sol while keeping your Plaid connection slot intact. You can unhide it anytime.'
+        ? `Permanently deletes this account along with its transactions, balance history, and holdings from Sol. Note: If Plaid is still fetching this account from ${acct.institution_name || 'your bank'}, it will come back on the next sync — uncheck it via Reconnect first if you don't want it to return.`
         : isZillow
-          ? 'Removes this Zillow property and its value history from Net Worth.'
+          ? 'Permanently removes this Zillow property and its value history from Net Worth.'
           : 'Permanently deletes this manual account along with its transactions and balance history.',
-      confirmLabel: isPlaid ? 'Hide Account' : 'Delete',
-      danger: !isPlaid,
+      confirmLabel: 'Delete Account',
+      danger: true,
     });
     if (!ok) return;
     try {
-      const res = await api.deleteAccount(acct.id);
-      notify(res.hidden ? `"${acct.name}" hidden (Plaid connection kept)` : `Deleted "${acct.name}"`);
-      if (onDataChanged) onDataChanged();
+      await api.deleteAccount(acct.id);
+      if (editingAccountId === acct.id) setEditingAccountId(null);
+      notify(`Deleted "${acct.name}"`);
+      await loadSettingsData();
+      if (onDataChanged) await onDataChanged();
     } catch (err) {
       notify(err.message);
     }
@@ -1480,10 +1482,11 @@ export default function SettingsView({
                                   <div className="account-card-actions-group">
                                     <button
                                       type="button"
-                                      className="btn btn-subtle btn-sm"
+                                      className="btn btn-danger btn-sm"
+                                      title="Permanently delete this account from Sol"
                                       onClick={() => handleDeleteAccount(a)}
                                     >
-                                      {isPlaid ? 'Hide' : 'Delete'}
+                                      Delete
                                     </button>
                                   </div>
                                 </div>
@@ -1538,6 +1541,14 @@ export default function SettingsView({
                                       onClick={() => patchAccount(a.id, { is_hidden: a.is_hidden ? 0 : 1 })}
                                     >
                                       {a.is_hidden ? 'Unhide' : 'Hide'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-danger btn-sm"
+                                      title="Permanently delete this account from Sol"
+                                      onClick={() => handleDeleteAccount(a)}
+                                    >
+                                      Delete
                                     </button>
                                   </div>
                                 </div>
@@ -1704,27 +1715,18 @@ export default function SettingsView({
                                       </div>
                                     )}
 
-                                    <div className="account-editor-footer">
-                                      <div>
-                                        {isPlaid && a.dismissed_tx_count > 0 && (
-                                          <button
-                                            type="button"
-                                            className="btn btn-subtle btn-sm"
-                                            title="Deleted Plaid transactions remembered so sync won't recreate them. Tap to clear."
-                                            onClick={() => handleClearTombstones(a)}
-                                          >
-                                            {a.dismissed_tx_count} blocked · Reset
-                                          </button>
-                                        )}
+                                    {isPlaid && a.dismissed_tx_count > 0 && (
+                                      <div className="account-editor-footer">
+                                        <button
+                                          type="button"
+                                          className="btn btn-subtle btn-sm"
+                                          title="Deleted Plaid transactions remembered so sync won't recreate them. Tap to clear."
+                                          onClick={() => handleClearTombstones(a)}
+                                        >
+                                          {a.dismissed_tx_count} blocked · Reset
+                                        </button>
                                       </div>
-                                      <button
-                                        type="button"
-                                        className="btn btn-danger btn-sm"
-                                        onClick={() => handleDeleteAccount(a)}
-                                      >
-                                        {isPlaid ? 'Hide Account' : 'Delete Account'}
-                                      </button>
-                                    </div>
+                                    )}
                                   </div>
                                 )}
                               </>

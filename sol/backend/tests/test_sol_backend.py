@@ -4763,6 +4763,81 @@ def test_account_custom_display_group_and_holdings_count(tmp_path: Path, monkeyp
             assert acct2["display_group"] is None
 
 
+def test_delete_plaid_account_permanently_removes_account_and_keeps_institution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = str(tmp_path / "delete_plaid_acct.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, plaid_institution_id, product_scope, name, status)
+                VALUES ('plaid', 'item_bofa_1', 'ins_4', 'transactions', 'Bank of America', 'ok')
+                """
+            ).lastrowid
+        )
+        acct_id = int(
+            conn.execute(
+                """
+                INSERT INTO accounts (
+                    institution_id, external_account_id, name, mask,
+                    account_type, tracking_mode, sync_cadence
+                )
+                VALUES (?, 'ext_ml_dup_1', 'ML Duplicate Account', '1385', 'investment', 'balance_only', 'daily')
+                """,
+                (inst_id,),
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, source)
+            VALUES (?, '2026-12-01', 5817.0, 'sync')
+            """,
+            (acct_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean)
+            VALUES (?, 'tx_dup_1', '2026-12-01', -25.0, 'Test Merchant', 'Test Merchant')
+            """,
+            (acct_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO investment_holdings (account_id, security_id, ticker_symbol, security_name, quantity, institution_value)
+            VALUES (?, 'sec_dup_1', 'TTTXX', 'BlackRock Treasury Trust', 5817.0, 5817.0)
+            """,
+            (acct_id,),
+        )
+
+    with TestClient(app) as client:
+        resp = client.delete(f"/api/accounts/{acct_id}")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["deleted"] is True
+        assert data["was_plaid"] is True
+
+        accts = client.get("/api/accounts").json()["accounts"]
+        assert all(a["id"] != acct_id for a in accts)
+
+    with get_db(db_file) as conn:
+        assert conn.execute("SELECT 1 FROM accounts WHERE id = ?", (acct_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM account_balances WHERE account_id = ?", (acct_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM transactions WHERE account_id = ?", (acct_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM investment_holdings WHERE account_id = ?", (acct_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM institutions WHERE id = ?", (inst_id,)).fetchone() is not None
+
+
+
 
 
 

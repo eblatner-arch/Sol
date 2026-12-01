@@ -217,7 +217,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.8",
+    version="1.35.9",
     lifespan=lifespan,
 )
 
@@ -2242,11 +2242,9 @@ def api_delete_account(account_id: int):
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Account not found")
-        if row["provider"] == "plaid":
-            conn.execute("UPDATE accounts SET is_hidden = 1 WHERE id = ?", (account_id,))
-            return {"deleted": False, "hidden": True, "note": "Plaid account hidden safely to preserve Trial Item."}
+        was_plaid = row["provider"] == "plaid"
         conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-        return {"deleted": True}
+        return {"deleted": True, "was_plaid": was_plaid}
 
 
 @app.post("/api/balances/checkin")
