@@ -33,8 +33,8 @@ export default function ReportsView({
   const [spendingFilter, setSpendingFilter] = useState('all');
   const [search, setSearch] = useState(initialFilter.search || '');
   const [accountId, setAccountId] = useState('');
-  const [groupId, setGroupId] = useState('');
-  const [categoryId, setCategoryId] = useState('');
+  const [selectedGroupIds, setSelectedGroupIds] = useState([]);
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState([]);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [showDateStrip, setShowDateStrip] = useState(false);
@@ -56,6 +56,8 @@ export default function ReportsView({
               : shiftMonth(currentMonth, -11);
   const endMonth = rangePreset === 'last_m' ? lastMonth : currentMonth;
   const hasDateRange = Boolean(startDate || endDate);
+  const groupIdsParam = selectedGroupIds.join(',');
+  const categoryIdsParam = selectedCategoryIds.join(',');
 
   function buildReportParams() {
     if (hasDateRange) {
@@ -65,8 +67,8 @@ export default function ReportsView({
         spending_filter: spendingFilter,
         search,
         account_id: accountId,
-        group_id: groupId,
-        category_id: categoryId,
+        group_ids: groupIdsParam,
+        category_ids: categoryIdsParam,
       };
     }
     return {
@@ -75,8 +77,8 @@ export default function ReportsView({
       spending_filter: spendingFilter,
       search,
       account_id: accountId,
-      group_id: groupId,
-      category_id: categoryId,
+      group_ids: groupIdsParam,
+      category_ids: categoryIdsParam,
     };
   }
 
@@ -113,8 +115,8 @@ export default function ReportsView({
           spending_filter: spendingFilter,
           search,
           account_id: accountId,
-          group_id: groupId,
-          category_id: categoryId,
+          group_ids: groupIdsParam,
+          category_ids: categoryIdsParam,
         }
       : {
           start_month: startMonth,
@@ -122,8 +124,8 @@ export default function ReportsView({
           spending_filter: spendingFilter,
           search,
           account_id: accountId,
-          group_id: groupId,
-          category_id: categoryId,
+          group_ids: groupIdsParam,
+          category_ids: categoryIdsParam,
         };
     api
       .getReports(params)
@@ -139,7 +141,7 @@ export default function ReportsView({
     return () => {
       active = false;
     };
-  }, [hasDateRange, startDate, endDate, endMonth, startMonth, spendingFilter, search, accountId, groupId, categoryId, notify, liveTick]);
+  }, [hasDateRange, startDate, endDate, endMonth, startMonth, spendingFilter, search, accountId, groupIdsParam, categoryIdsParam, notify, liveTick]);
 
   if (!report) return null;
 
@@ -182,28 +184,29 @@ export default function ReportsView({
 
             <CategoryPicker
               categoriesTree={categoriesTree}
-              categoryId={categoryId}
-              groupId={groupId}
+              selectedCategoryIds={selectedCategoryIds}
+              selectedGroupIds={selectedGroupIds}
+              multiSelect
               placeholder="All Categories"
               allowTransferAccounts={false}
               showSuggestions={false}
               allowGroupSelect
               compact
-              onChange={({ category_id, group_id }) => {
-                setCategoryId(category_id || '');
-                setGroupId(group_id || '');
+              onChange={({ category_ids, group_ids }) => {
+                setSelectedCategoryIds(category_ids || []);
+                setSelectedGroupIds(group_ids || []);
               }}
             />
 
-            {(search || accountId || groupId || categoryId || hasDateRange || selectedDonutGroup) && (
+            {(search || accountId || selectedGroupIds.length > 0 || selectedCategoryIds.length > 0 || hasDateRange || selectedDonutGroup) && (
               <button
                 type="button"
                 className="btn btn-subtle btn-sm"
                 onClick={() => {
                   setSearch('');
                   setAccountId('');
-                  setGroupId('');
-                  setCategoryId('');
+                  setSelectedGroupIds([]);
+                  setSelectedCategoryIds([]);
                   setStartDate('');
                   setEndDate('');
                   setShowDateStrip(false);

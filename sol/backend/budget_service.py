@@ -815,11 +815,14 @@ def get_reports_view(
     account_id: Optional[int] = None,
     group_id: Optional[int] = None,
     category_id: Optional[int] = None,
+    group_ids: Optional[List[int]] = None,
+    category_ids: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """
     Searchable, multi-filter Reports Explorer:
     - INCLUDES Bills & Subscriptions (such as Netflix under Entertainment) in Category Group & Subcategory totals!
     - Supports live search across merchants, raw bank descriptions, categories, groups, notes, and tags!
+    - Supports filtering by one or multiple categories and/or category groups!
     - Returns matching drill-down transactions so users can inspect & inline-edit rows directly inside Reports.
     """
     cur_m = current_month_str()
@@ -827,6 +830,38 @@ def get_reports_view(
     e_month = end_month or cur_m
     s_date = start_date.strip() or None if isinstance(start_date, str) else None
     e_date = end_date.strip() or None if isinstance(end_date, str) else None
+
+    eff_group_ids: List[int] = list(
+        dict.fromkeys([int(x) for x in (group_ids or []) if x is not None] + ([int(group_id)] if group_id is not None else []))
+    )
+    eff_category_ids: List[int] = list(
+        dict.fromkeys([int(x) for x in (category_ids or []) if x is not None] + ([int(category_id)] if category_id is not None else []))
+    )
+
+    def _append_common_filters(clause_list: List[str], param_list: List[Any]) -> None:
+        if account_id is not None:
+            clause_list.append("t.account_id = ?")
+            param_list.append(account_id)
+        if eff_group_ids and eff_category_ids:
+            g_ph = ",".join("?" for _ in eff_group_ids)
+            c_ph = ",".join("?" for _ in eff_category_ids)
+            clause_list.append(f"(c.group_id IN ({g_ph}) OR t.category_id IN ({c_ph}))")
+            param_list.extend(eff_group_ids)
+            param_list.extend(eff_category_ids)
+        elif eff_group_ids:
+            g_ph = ",".join("?" for _ in eff_group_ids)
+            clause_list.append(f"c.group_id IN ({g_ph})")
+            param_list.extend(eff_group_ids)
+        elif eff_category_ids:
+            c_ph = ",".join("?" for _ in eff_category_ids)
+            clause_list.append(f"t.category_id IN ({c_ph})")
+            param_list.extend(eff_category_ids)
+        if search and search.strip():
+            q = f"%{search.strip()}%"
+            clause_list.append(
+                "(t.merchant_clean LIKE ? OR t.merchant_raw LIKE ? OR t.notes LIKE ? OR COALESCE(t.tags, '') LIKE ? OR c.name LIKE ? OR cg.name LIKE ?)"
+            )
+            param_list.extend([q, q, q, q, q, q])
 
     clauses = [
         "t.is_hidden = 0",
@@ -850,21 +885,7 @@ def get_reports_view(
         clauses.append("strftime('%Y-%m', t.tx_date) <= ?")
         params.extend([s_month, e_month])
 
-    if account_id is not None:
-        clauses.append("t.account_id = ?")
-        params.append(account_id)
-    if group_id is not None:
-        clauses.append("c.group_id = ?")
-        params.append(group_id)
-    if category_id is not None:
-        clauses.append("t.category_id = ?")
-        params.append(category_id)
-    if search and search.strip():
-        q = f"%{search.strip()}%"
-        clauses.append(
-            "(t.merchant_clean LIKE ? OR t.merchant_raw LIKE ? OR t.notes LIKE ? OR COALESCE(t.tags, '') LIKE ? OR c.name LIKE ? OR cg.name LIKE ?)"
-        )
-        params.extend([q, q, q, q, q, q])
+    _append_common_filters(clauses, params)
 
     where_sql = " AND ".join(clauses)
 
@@ -913,7 +934,7 @@ def get_reports_view(
 
         if cat_bucket == "income" or grp_section == "income" or (amt > 0 and tx.get("cat_id") is None and not is_bill_tx):
             total_income += amt
-            if spending_filter == "all" and (search or account_id or group_id or category_id):
+            if spending_filter == "all" and (search or account_id or eff_group_ids or eff_category_ids):
                 matching_transactions.append(tx)
             continue
 
@@ -1036,21 +1057,7 @@ def get_reports_view(
         "((t.is_transfer = 0 AND COALESCE(c.budget_bucket, '') != 'transfer') OR ((COALESCE(t.include_transfer_in_reports, 0) = 1 OR COALESCE(b.include_transfer_in_reports, 0) = 1) AND (t.bill_id IS NULL OR t.amount < 0)))",
     ]
     trend_params: List[Any] = []
-    if account_id is not None:
-        trend_clauses.append("t.account_id = ?")
-        trend_params.append(account_id)
-    if group_id is not None:
-        trend_clauses.append("c.group_id = ?")
-        trend_params.append(group_id)
-    if category_id is not None:
-        trend_clauses.append("t.category_id = ?")
-        trend_params.append(category_id)
-    if search and search.strip():
-        q = f"%{search.strip()}%"
-        trend_clauses.append(
-            "(t.merchant_clean LIKE ? OR t.merchant_raw LIKE ? OR t.notes LIKE ? OR COALESCE(t.tags, '') LIKE ? OR c.name LIKE ? OR cg.name LIKE ?)"
-        )
-        trend_params.extend([q, q, q, q, q, q])
+    _append_common_filters(trend_clauses, trend_params)
 
     monthly_rows = conn.execute(
         f"""

@@ -4910,6 +4910,87 @@ def test_reports_custom_date_range_and_category_filter(
         assert d_cat["matching_transactions"][0]["merchant_clean"] == "Whole Foods"
 
 
+def test_reports_multi_category_and_group_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = str(tmp_path / "reports_multi_cat.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        acct_id = int(
+            conn.execute(
+                "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('Main Checking', 'checking', 'transactions', 'manual')"
+            ).lastrowid
+        )
+        g_food = int(
+            conn.execute(
+                "INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Food', 'expense', 'flex')"
+            ).lastrowid
+        )
+        g_auto = int(
+            conn.execute(
+                "INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Auto', 'expense', 'flex')"
+            ).lastrowid
+        )
+        c_groc = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Food', 'Groceries', 'flex')",
+                (g_food,),
+            ).lastrowid
+        )
+        c_dine = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Food', 'Dining', 'flex')",
+                (g_food,),
+            ).lastrowid
+        )
+        c_gas = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Auto', 'Gas', 'flex')",
+                (g_auto,),
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id)
+            VALUES
+              (?, '2026-11-12', -100.0, 'Whole Foods', 'Whole Foods', ?),
+              (?, '2026-11-13', -40.0, 'Bistro', 'Bistro', ?),
+              (?, '2026-11-14', -55.0, 'Shell', 'Shell', ?)
+            """,
+            (acct_id, c_groc, acct_id, c_dine, acct_id, c_gas),
+        )
+
+    with TestClient(app) as client:
+        # Select multiple categories across groups
+        r_multi = client.get(
+            "/api/reports",
+            params={"start_month": "2026-11", "end_month": "2026-11", "category_ids": f"{c_groc},{c_gas}"},
+        )
+        assert r_multi.status_code == 200
+        d_multi = r_multi.json()
+        assert d_multi["summary"]["total_spending"] == pytest.approx(155.0)
+        assert d_multi["summary"]["tx_count"] == 2
+
+        # Select an entire group plus an extra subcategory from another group
+        r_mix = client.get(
+            "/api/reports",
+            params={"start_month": "2026-11", "end_month": "2026-11", "group_ids": str(g_food), "category_ids": str(c_gas)},
+        )
+        assert r_mix.status_code == 200
+        d_mix = r_mix.json()
+        assert d_mix["summary"]["total_spending"] == pytest.approx(195.0)
+        assert d_mix["summary"]["tx_count"] == 3
+
+
+
 
 
 

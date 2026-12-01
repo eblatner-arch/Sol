@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.35.12
+
+- **Multi-Select Categories & Groups in Reports:** Updated Sol's searchable **CategoryPicker** and `/api/reports` (`category_ids`, `group_ids`) so you can select any combination of multiple subcategories and/or whole category groups in **Reports** at once.
+
 ## 1.35.11
 
 - **Reports Category & Group Picker:** Replaced the native **All Category Groups** dropdown in **Reports** with Sol's searchable **CategoryPicker** so you can filter cleanly by an entire group (**All <Group>**) or drill down to a specific subcategory.

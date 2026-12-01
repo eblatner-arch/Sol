@@ -16,6 +16,9 @@ export function CategoryPickerSheet({
   excludeAccountId = null,
   categoryId = '',
   groupId = '',
+  selectedCategoryIds = [],
+  selectedGroupIds = [],
+  multiSelect = false,
   transferAccountId = '',
   placeholder = 'Uncategorized',
   txContext = null,
@@ -120,12 +123,56 @@ export function CategoryPickerSheet({
       .filter((g) => g.subcategories.length > 0);
   }, [groups, query, sectionFilter]);
 
+  const catIdSet = useMemo(
+    () => new Set((selectedCategoryIds || []).map(String)),
+    [selectedCategoryIds]
+  );
+  const grpIdSet = useMemo(
+    () => new Set((selectedGroupIds || []).map(String)),
+    [selectedGroupIds]
+  );
+  const selectedCount = (selectedGroupIds || []).length + (selectedCategoryIds || []).length;
+  const hasSelection = multiSelect
+    ? selectedCount > 0
+    : Boolean(categoryId || groupId || transferAccountId);
+
   function selectNone() {
+    if (multiSelect) {
+      onSelect({
+        category_ids: [],
+        group_ids: [],
+        category_id: '',
+        group_id: '',
+        transfer_account_id: '',
+        is_transfer: false,
+      });
+      return;
+    }
     onSelect({ category_id: '', group_id: '', transfer_account_id: '', is_transfer: false });
     onClose();
   }
 
   function selectGroup(grp) {
+    if (multiSelect) {
+      const gid = String(grp.id);
+      const nextGrps = new Set(grpIdSet);
+      const nextCats = new Set(catIdSet);
+      if (nextGrps.has(gid)) {
+        nextGrps.delete(gid);
+      } else {
+        nextGrps.add(gid);
+        (grp.subcategories || []).forEach((c) => nextCats.delete(String(c.id)));
+      }
+      onSelect({
+        category_ids: Array.from(nextCats),
+        group_ids: Array.from(nextGrps),
+        category_id: '',
+        group_id: '',
+        transfer_account_id: '',
+        is_transfer: false,
+      });
+      return;
+    }
     onSelect({
       category_id: '',
       group_id: String(grp.id),
@@ -146,6 +193,24 @@ export function CategoryPickerSheet({
   }
 
   function selectCategory(cat) {
+    if (multiSelect) {
+      const cid = String(cat.id);
+      const nextCats = new Set(catIdSet);
+      if (nextCats.has(cid)) {
+        nextCats.delete(cid);
+      } else {
+        nextCats.add(cid);
+      }
+      onSelect({
+        category_ids: Array.from(nextCats),
+        group_ids: Array.from(grpIdSet),
+        category_id: '',
+        group_id: '',
+        transfer_account_id: '',
+        is_transfer: false,
+      });
+      return;
+    }
     const isTransferBucket = String(cat.budget_bucket || '').toLowerCase() === 'transfer';
     onSelect({
       category_id: String(cat.id),
@@ -198,7 +263,9 @@ export function CategoryPickerSheet({
   );
 
   const groupsBlock = matchingGroups.map((g) => {
-    const grpActive = !categoryId && !transferAccountId && String(groupId) === String(g.id);
+    const grpActive = multiSelect
+      ? grpIdSet.has(String(g.id))
+      : !categoryId && !transferAccountId && String(groupId) === String(g.id);
     return (
       <div key={g.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--ink-muted)', padding: '2px 4px' }}>
@@ -231,7 +298,10 @@ export function CategoryPickerSheet({
           </button>
         )}
         {g.subcategories.map((cat) => {
-          const active = !transferAccountId && String(categoryId) === String(cat.id);
+          const active = multiSelect
+            ? catIdSet.has(String(cat.id))
+            : !transferAccountId && String(categoryId) === String(cat.id);
+          const viaGroup = multiSelect && !active && grpIdSet.has(String(g.id));
           return (
             <button
               key={cat.id}
@@ -256,7 +326,9 @@ export function CategoryPickerSheet({
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {cat.name}
               </span>
-              {active && <span style={{ color: 'var(--accent-sol)', flexShrink: 0 }}>✓</span>}
+              {(active || viaGroup) && (
+                <span style={{ color: active ? 'var(--accent-sol)' : 'var(--ink-muted)', flexShrink: 0 }}>✓</span>
+              )}
             </button>
           );
         })}
@@ -389,7 +461,7 @@ export function CategoryPickerSheet({
                 padding: '9px 12px',
                 borderRadius: 10,
                 border: '1px solid var(--border-hairline)',
-                background: !categoryId && !groupId && !transferAccountId ? 'var(--bg-subtle)' : 'var(--bg-canvas)',
+                background: !hasSelection ? 'var(--bg-subtle)' : 'var(--bg-canvas)',
                 color: 'var(--ink-secondary)',
                 fontSize: 13.5,
                 fontWeight: 600,
@@ -398,7 +470,7 @@ export function CategoryPickerSheet({
               }}
             >
               <span>{placeholder}</span>
-              {!categoryId && !transferAccountId && <span style={{ color: 'var(--accent-sol)' }}>✓</span>}
+              {!hasSelection && <span style={{ color: 'var(--accent-sol)' }}>✓</span>}
             </button>
           )}
 
@@ -420,6 +492,38 @@ export function CategoryPickerSheet({
             </div>
           )}
         </div>
+
+        {multiSelect && (
+          <div
+            style={{
+              position: 'sticky',
+              bottom: 0,
+              zIndex: 2,
+              background: 'var(--bg-paper)',
+              borderTop: '1px solid var(--border-hairline)',
+              paddingTop: 10,
+              paddingBottom: 2,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+              {selectedCount > 0 ? `${selectedCount} selected` : 'All categories'}
+            </span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              {selectedCount > 0 && (
+                <button type="button" className="btn btn-subtle btn-sm" onClick={selectNone}>
+                  Clear
+                </button>
+              )}
+              <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
+                Done
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </SheetModal>
   );
@@ -435,6 +539,9 @@ export default function CategoryPicker({
   excludeAccountId = null,
   categoryId = '',
   groupId = '',
+  selectedCategoryIds = [],
+  selectedGroupIds = [],
+  multiSelect = false,
   transferAccountId = '',
   placeholder = 'Uncategorized',
   txContext = null,
@@ -449,7 +556,22 @@ export default function CategoryPicker({
   const allGroups = useMemo(() => categoriesTree?.groups || [], [categoriesTree]);
   const allCats = useMemo(() => categoriesTree?.categories || [], [categoriesTree]);
 
+  const multiCount = (selectedGroupIds || []).length + (selectedCategoryIds || []).length;
+
   const selectedLabel = useMemo(() => {
+    if (multiSelect) {
+      if (multiCount === 0) return placeholder;
+      let firstLabel = '';
+      if ((selectedGroupIds || []).length > 0) {
+        const grp = allGroups.find((g) => String(g.id) === String(selectedGroupIds[0]));
+        firstLabel = grp ? `All ${grp.name}` : 'Group';
+      } else if ((selectedCategoryIds || []).length > 0) {
+        const cat = allCats.find((c) => String(c.id) === String(selectedCategoryIds[0]));
+        firstLabel = cat ? (cat.group_name ? `${cat.group_name} › ${cat.name}` : cat.name) : 'Category';
+      }
+      if (multiCount === 1) return firstLabel || placeholder;
+      return `${firstLabel} + ${multiCount - 1} more`;
+    }
     if (transferAccountId) {
       const acct = (accounts || []).find((a) => String(a.id) === String(transferAccountId));
       return `⇄ Transfer - ${acct ? acct.name : 'Account'}`;
@@ -467,7 +589,23 @@ export default function CategoryPicker({
       }
     }
     return placeholder;
-  }, [transferAccountId, categoryId, groupId, accounts, allCats, allGroups, placeholder]);
+  }, [
+    multiSelect,
+    multiCount,
+    selectedGroupIds,
+    selectedCategoryIds,
+    transferAccountId,
+    categoryId,
+    groupId,
+    accounts,
+    allCats,
+    allGroups,
+    placeholder,
+  ]);
+
+  const hasActiveFilter = multiSelect
+    ? multiCount > 0
+    : Boolean(transferAccountId || categoryId || groupId);
 
   return (
     <>
@@ -482,7 +620,7 @@ export default function CategoryPicker({
           gap: 8,
           textAlign: 'left',
           cursor: 'pointer',
-          color: transferAccountId || categoryId || groupId ? 'var(--ink-primary)' : 'var(--ink-muted)',
+          color: hasActiveFilter ? 'var(--ink-primary)' : 'var(--ink-muted)',
           ...(compact ? { padding: '6px 10px', fontSize: 13, minWidth: 130 } : {}),
         }}
       >
@@ -496,12 +634,15 @@ export default function CategoryPicker({
 
       {open && (
         <CategoryPickerSheet
-          title="Select Category"
+          title={multiSelect ? 'Select Categories' : 'Select Category'}
           categoriesTree={categoriesTree}
           accounts={accounts}
           excludeAccountId={excludeAccountId}
           categoryId={categoryId}
           groupId={groupId}
+          selectedCategoryIds={selectedCategoryIds}
+          selectedGroupIds={selectedGroupIds}
+          multiSelect={multiSelect}
           transferAccountId={transferAccountId}
           placeholder={placeholder}
           txContext={txContext}

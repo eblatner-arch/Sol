@@ -217,7 +217,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.11",
+    version="1.35.12",
     lifespan=lifespan,
 )
 
@@ -4068,6 +4068,31 @@ def api_apply_rules(only_uncategorized: bool = Query(default=False)):
 # ---------------------------------------------------------------------------
 # Searchable, Drill-Down Reports View
 # ---------------------------------------------------------------------------
+def _parse_csv_int_list(raw: Any) -> Optional[List[int]]:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        vals: List[int] = []
+        for item in raw:
+            try:
+                vals.append(int(item))
+            except (TypeError, ValueError):
+                pass
+        return vals or None
+    if not isinstance(raw, str):
+        return None
+    vals = []
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        try:
+            vals.append(int(s))
+        except ValueError:
+            pass
+    return vals or None
+
+
 @app.get("/api/reports")
 def api_reports(
     start_month: Optional[str] = Query(default=None),
@@ -4079,7 +4104,11 @@ def api_reports(
     account_id: Optional[int] = Query(default=None),
     group_id: Optional[int] = Query(default=None),
     category_id: Optional[int] = Query(default=None),
+    group_ids: Optional[str] = Query(default=None),
+    category_ids: Optional[str] = Query(default=None),
 ):
+    parsed_group_ids = _parse_csv_int_list(group_ids)
+    parsed_category_ids = _parse_csv_int_list(category_ids)
     with get_db() as conn:
         rep = get_reports_view(
             conn,
@@ -4092,6 +4121,8 @@ def api_reports(
             account_id=account_id,
             group_id=group_id,
             category_id=category_id,
+            group_ids=parsed_group_ids,
+            category_ids=parsed_category_ids,
         )
         logo_map = _build_merchant_logo_map(conn)
     rep["matching_transactions"] = [_attach_tx_brand(tx, logo_map=logo_map) for tx in rep.get("matching_transactions", [])]
@@ -4883,6 +4914,8 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
             account_id=args.get("account_id"),
             group_id=args.get("group_id"),
             category_id=args.get("category_id"),
+            group_ids=args.get("group_ids"),
+            category_ids=args.get("category_ids"),
         )
     if tool_name == "list_accounts":
         return api_list_accounts()
