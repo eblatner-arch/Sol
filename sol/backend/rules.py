@@ -228,6 +228,8 @@ def evaluate_transaction_enrichment(
             merchant_clean=result["merchant_clean"],
             amount=float(tx["amount"]),
             cat_lookup=cat_lookup,
+            raw_payload=tx.get("raw_payload"),
+            exclude_tx_id=tx.get("id"),
         )
         if guessed_cat is not None:
             result["category_id"] = guessed_cat

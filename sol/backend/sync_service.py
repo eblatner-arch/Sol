@@ -466,6 +466,7 @@ def _upsert_synced_transaction(
         "is_reviewed": inherited.get("is_reviewed", 0),
         "tags": inherited.get("tags") or "",
         "notes": inherited.get("notes") or "",
+        "raw_payload": ntx.raw_payload,
     }
 
     if not inherited.get("category_id") and not inherited.get("bill_id"):

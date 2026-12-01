@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.34.0
+
+- **Smart Auto-Categorization (Past Merchant History + Full Plaid PFC v1/v2 Mapping):** Upgraded `smart_enrichment.py` and `sync_service.py` so incoming transactions without a custom rule or matching recurring bill now auto-categorize in order:
+  1. **Past Merchant History:** Learns from how you've consistently categorized that exact merchant before (≥ 60% share with matching sign direction) so repeat places like Wendy's or local spots automatically land in your exact category.
+  2. **Full Plaid `personal_finance_category` (PFC v1 & v2):** Reads Plaid's `personal_finance_category` (`detailed` first, then `primary`) from `raw_payload` on sync and during **Categorize Uncategorized**, mapping all 16 primary and 120+ detailed categories cleanly onto your Sol categories with group-aware collision avoidance (e.g., `Auto & Transport › Gas` vs. `Bills & Utilities › Gas`).
+  3. **Expanded Built-In Merchant List:** Added major dining and fast-food chains as a fallback for CSV/manual entries without Plaid metadata.
+
 ## 1.33.1
 
 - **Weekly Zillow Property Sync Cadence:** Switched Zillow property Zestimate refreshes from monthly to **weekly** (`7`-day interval via `last_written_date`, ~4 API calls/month, well under RapidAPI's 20/month limit) and migrated existing open Zillow properties automatically.
