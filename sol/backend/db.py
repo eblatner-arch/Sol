@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS institutions (
     plaid_institution_id TEXT,           -- e.g. 'ins_3' for duplicate-link guard
     product_scope TEXT DEFAULT 'transactions', -- 'transactions' | 'investments'
     name TEXT NOT NULL,
+    logo_base64 TEXT,                    -- Cached 152x152 PNG logo from Plaid /institutions metadata
+    primary_color TEXT,                  -- Official hex brand color from Plaid /institutions metadata
     encrypted_credentials TEXT,          -- Fernet-encrypted Plaid access_token
     sync_cursor TEXT,                    -- Plaid /transactions/sync cursor
     status TEXT DEFAULT 'ok',            -- 'ok' | 'needs_reauth' | 'error'
@@ -479,6 +481,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         # Forward-compatible column migrations
         _ensure_column(conn, "institutions", "plaid_institution_id", "TEXT")
         _ensure_column(conn, "institutions", "product_scope", "TEXT DEFAULT 'transactions'")
+        _ensure_column(conn, "institutions", "logo_base64", "TEXT")
+        _ensure_column(conn, "institutions", "primary_color", "TEXT")
         _ensure_column(conn, "accounts", "official_name", "TEXT")
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")

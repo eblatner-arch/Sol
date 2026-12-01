@@ -1203,6 +1203,8 @@ def get_balance_history(
             a.*,
             i.name AS institution_name,
             i.provider AS institution_provider,
+            i.logo_base64 AS institution_logo,
+            i.primary_color AS institution_color,
             ab.current_balance AS current_balance,
             ab.balance_date AS latest_balance_date,
             ab.source AS latest_balance_source,

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
+import AccountIcon from '../components/AccountIcon';
 import AccountPicker from '../components/AccountPicker';
 import CategoriesManagerPanel from '../components/CategoriesManagerPanel';
 import CategoryPicker from '../components/CategoryPicker';
@@ -32,6 +33,7 @@ export default function SettingsView({
   const [rules, setRules] = useState(() => api.getCachedRules()?.rules || []);
   const [merchants, setMerchants] = useState(() => api.getCachedMerchants()?.merchants || []);
   const [syncing, setSyncing] = useState(false);
+  const [refreshingLogos, setRefreshingLogos] = useState(false);
 
   // Collapsible Forms (Progressive Disclosure)
   const [showPlaidKeys, setShowPlaidKeys] = useState(false);
@@ -299,6 +301,24 @@ export default function SettingsView({
       notify(err.message);
     } finally {
       setSyncing(false);
+    }
+  }
+
+  async function handleRefreshLogos() {
+    setRefreshingLogos(true);
+    try {
+      const res = await api.refreshInstitutionLogos(true);
+      notify(
+        res.updated > 0
+          ? `Updated ${res.updated} bank logo${res.updated === 1 ? '' : 's'} from Plaid`
+          : 'All bank logos are already up to date'
+      );
+      await loadSettingsData();
+      if (onDataChanged) await onDataChanged();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setRefreshingLogos(false);
     }
   }
 
@@ -728,6 +748,17 @@ export default function SettingsView({
                 >
                   {syncing ? 'Syncing…' : 'Sync Daily Now'}
                 </button>
+                {instInfo?.plaid_configured && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={refreshingLogos}
+                    title="Fetch official bank icons from Plaid ($0 metadata lookup)"
+                    onClick={handleRefreshLogos}
+                  >
+                    {refreshingLogos ? 'Refreshing…' : 'Refresh Logos'}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -872,6 +903,7 @@ export default function SettingsView({
                       : 'Never synced';
                     return (
                       <div key={inst.id} className="institution-row">
+                        <AccountIcon institution={inst} size={36} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <span style={{ fontWeight: 700, fontSize: 14.5 }}>{inst.name}</span>
@@ -1169,6 +1201,7 @@ export default function SettingsView({
                             style={{ opacity: isClosed ? 0.65 : a.is_hidden ? 0.55 : 1 }}
                           >
                             <div className="account-card-header">
+                              <AccountIcon account={a} size={36} />
                               <div className="account-card-identity">
                                 <div className="account-card-title-row">
                                   <span className="account-card-name" title={a.name}>

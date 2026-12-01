@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
 import { BALANCE_SERIES_COLORS } from '../categoryMeta';
+import AccountIcon from '../components/AccountIcon';
 import { BalanceHistoryChart } from '../components/Charts';
 import { useConfirm } from '../components/ConfirmDialog';
 
@@ -415,9 +416,14 @@ export default function AccountHistoryView({
       {/* Main Balance History Chart Panel */}
       <section className="panel">
         <div className="panel-header">
-          <div style={{ minWidth: 0 }}>
-            <h2 className="panel-title">{chartTitle}</h2>
-            <p className="panel-subtitle">{chartSubtitle}</p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            {selection.type === 'account' && activeAccount && (
+              <AccountIcon account={activeAccount} size={38} />
+            )}
+            <div style={{ minWidth: 0 }}>
+              <h2 className="panel-title">{chartTitle}</h2>
+              <p className="panel-subtitle">{chartSubtitle}</p>
+            </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {isSingleZillow && (
@@ -629,9 +635,10 @@ export default function AccountHistoryView({
                     }
                   }}
                 >
+                  <AccountIcon account={acct} size={34} />
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span style={{ width: 9, height: 9, borderRadius: 99, background: color, flexShrink: 0 }} />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <span style={{ width: 8, height: 8, borderRadius: 99, background: color, flexShrink: 0 }} />
                       <span style={{ fontWeight: 700, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {acct.name}
                       </span>
@@ -641,7 +648,7 @@ export default function AccountHistoryView({
                         </span>
                       )}
                     </div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2, paddingLeft: 17 }}>
+                    <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
                       {acct.zillow_zpid ? 'Zillow' : acct.institution_name || 'Manual'} · {acct.sync_cadence} · {sharePct.toFixed(1)}% share
                     </div>
                   </div>

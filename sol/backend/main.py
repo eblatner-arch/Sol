@@ -98,6 +98,7 @@ from .sync_service import (
     get_plaid_trial_slot_status,
     link_plaid_institution,
     nightly_sync_scheduler_loop,
+    refresh_all_institution_logos,
     sync_single_institution,
     takeover_manual_account_with_plaid,
     utc_now_iso,
@@ -171,6 +172,19 @@ def publish_data_changed(source: str = "api", detail: str = "") -> int:
     return _DATA_VERSION
 
 
+async def _startup_backfill_institution_logos() -> None:
+    def _run() -> Dict[str, int]:
+        with get_db() as conn:
+            return refresh_all_institution_logos(conn, force=False)
+
+    try:
+        res = await asyncio.to_thread(_run)
+        if res.get("updated", 0) > 0:
+            publish_data_changed(source="logos", detail="startup_backfill")
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -179,20 +193,23 @@ async def lifespan(app: FastAPI):
         backfill_linked_transfer_accounts(conn)
     stop_event = asyncio.Event()
     scheduler_task = asyncio.create_task(nightly_sync_scheduler_loop(stop_event))
+    logo_task = asyncio.create_task(_startup_backfill_institution_logos())
     try:
         yield
     finally:
         stop_event.set()
         scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+        logo_task.cancel()
+        for t in (scheduler_task, logo_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.32.2",
+    version="1.33.0",
     lifespan=lifespan,
 )
 
@@ -602,6 +619,8 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             a.*,
             i.name AS institution_name,
             i.provider AS institution_provider,
+            i.logo_base64 AS institution_logo,
+            i.primary_color AS institution_color,
             i.status AS institution_status,
             i.last_error AS institution_error,
             ab.current_balance AS current_balance,
@@ -637,6 +656,7 @@ def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
         for r in conn.execute(
             """
             SELECT id, provider, name, external_item_id, plaid_institution_id, product_scope,
+                   logo_base64, primary_color,
                    status, last_error, last_synced_at, created_at
             FROM institutions
             ORDER BY id ASC
@@ -1364,6 +1384,12 @@ def api_mark_reauth_complete(institution_id: int):
             err_detail = str(exc)
     _set_service_error("plaid_last_error", err_detail)
     raise HTTPException(status_code=400, detail=err_detail)
+
+
+@app.post("/api/institutions/refresh-logos")
+def api_refresh_institution_logos(force: bool = Query(default=False)):
+    with get_db() as conn:
+        return refresh_all_institution_logos(conn, force=force)
 
 
 @app.post("/api/institutions/{institution_id}/disconnect")

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.33.0
+
+- **Circular Bank & Institution Logos (Monarch-Style):** Added a reusable circular `AccountIcon` across **Home → Accounts**, **Settings → Accounts & Sync** (connected banks and account cards), **Balance History**, and **Account Picker**.
+- **Automatic Official Plaid Logos ($0 Metadata):** Added `logo_base64` and `primary_color` caching on `institutions` using Plaid's free `/institutions/get_by_id` and `/institutions/search` endpoints (`include_optional_metadata: true`). Sol automatically fetches official 152×152 bank logos on startup for existing Plaid and manual banks, on every new link/sync, and on demand via **Refresh Logos** (`POST /api/institutions/refresh-logos`).
+- **Crisp Built-In Fallbacks:** Added a circular Zillow Blue SVG icon for Zillow properties, recognizable brand circles for 35+ major US banks and brokerages, and clean account-type icons for custom manual accounts.
+
 ## 1.32.2
 
 - **Instant Background Tab Prefetching:** Added an in-memory GET prefetch cache and in-flight deduplication in `api.js` that automatically preloads **Transactions**, **Duplicates**, **Reports**, **Settings** (institutions, rules, merchants), and **Balance History** in the background right after the Home screen loads (and re-warms automatically on month switch or live SSE updates), so switching tabs renders immediately with zero blank flash.

@@ -242,6 +242,8 @@ export const api = {
     request('/plaid/simulate', { method: 'POST', body: JSON.stringify(payload) }),
   disconnectInstitution: (id) =>
     request(`/institutions/${id}/disconnect`, { method: 'POST' }),
+  refreshInstitutionLogos: (force = false) =>
+    request(`/institutions/refresh-logos?force=${force ? 'true' : 'false'}`, { method: 'POST' }),
   completeReauthSync: (instId) =>
     request(`/institutions/${instId}/mark-reauth-complete`, { method: 'POST' }),
   runSync: (payload = {}) =>

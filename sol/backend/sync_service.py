@@ -151,6 +151,7 @@ def link_plaid_institution(
         ),
     )
     inst_id = int(cur.lastrowid)
+    ensure_institution_logo(conn, inst_id, provider=plaid)
     sync_summary = sync_single_institution(conn, inst_id, provider=plaid, force_write=True)
     return {"institution_id": inst_id, "item_id": exchanged["item_id"], "initial_sync": sync_summary}
 
@@ -228,6 +229,76 @@ def disconnect_plaid_institution(
         "plaid_item_removed": plaid_removed,
         "converted_accounts": converted_accounts,
     }
+
+
+def ensure_institution_logo(
+    conn: sqlite3.Connection,
+    institution_id: int,
+    provider: Optional[PlaidProvider] = None,
+    force: bool = False,
+) -> bool:
+    """
+    Fetches and caches official 152x152 PNG logo & primary brand color from Plaid's
+    free `/institutions/get_by_id` or `/institutions/search` endpoints.
+    Safe no-op if Plaid is unconfigured, simulated, Zillow, or already cached.
+    """
+    row = conn.execute("SELECT * FROM institutions WHERE id = ?", (int(institution_id),)).fetchone()
+    if not row:
+        return False
+    inst = dict(row)
+    if not force and (inst.get("logo_base64") or "").strip():
+        return False
+    ext_id = str(inst.get("external_item_id") or "")
+    name = (inst.get("name") or "").strip()
+    if ext_id.startswith("sim_") or name.lower() in ("", "zillow", "manual", "other"):
+        return False
+
+    plaid = provider if isinstance(provider, PlaidProvider) else PlaidProvider()
+    if not plaid.is_configured:
+        return False
+
+    try:
+        meta = plaid.fetch_institution_metadata(
+            plaid_institution_id=inst.get("plaid_institution_id"),
+            institution_name=name,
+        )
+    except Exception as exc:
+        logger.debug("Could not fetch logo for institution %s (%s): %s", institution_id, name, exc)
+        return False
+
+    logo = meta.get("logo_base64")
+    color = meta.get("primary_color")
+    if not logo and not color:
+        return False
+
+    conn.execute(
+        """
+        UPDATE institutions
+        SET logo_base64 = COALESCE(?, logo_base64),
+            primary_color = COALESCE(?, primary_color),
+            plaid_institution_id = COALESCE(plaid_institution_id, ?)
+        WHERE id = ?
+        """,
+        (logo, color, meta.get("plaid_institution_id"), int(institution_id)),
+    )
+    return True
+
+
+def refresh_all_institution_logos(
+    conn: sqlite3.Connection,
+    provider: Optional[PlaidProvider] = None,
+    force: bool = False,
+) -> Dict[str, int]:
+    plaid = provider if isinstance(provider, PlaidProvider) else PlaidProvider()
+    if not plaid.is_configured:
+        return {"checked": 0, "updated": 0}
+    where = "" if force else "WHERE COALESCE(TRIM(logo_base64), '') = ''"
+    rows = conn.execute(f"SELECT id FROM institutions {where} ORDER BY id ASC").fetchall()
+    updated = 0
+    for r in rows:
+        if ensure_institution_logo(conn, int(r["id"]), provider=plaid, force=force):
+            updated += 1
+    return {"checked": len(rows), "updated": updated}
 
 
 def _upsert_synced_transaction(
@@ -843,6 +914,8 @@ def sync_single_institution(
         return {"institution_id": institution_id, "status": "error", "error": "Missing encrypted credentials"}
 
     sync_provider = provider or PlaidProvider()
+    if not (inst.get("logo_base64") or "").strip() and isinstance(sync_provider, PlaidProvider):
+        ensure_institution_logo(conn, institution_id, provider=sync_provider)
     res = sync_provider.sync_institution(
         decrypted_credential=decrypted_token,
         sync_cursor=inst.get("sync_cursor"),

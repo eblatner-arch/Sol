@@ -34,6 +34,8 @@ ALLOWED_PLAID_ENDPOINTS = frozenset(
         "/transactions/sync",
         "/investments/holdings/get",
         "/accounts/get",
+        "/institutions/get_by_id",  # Free ($0) metadata endpoint for official bank logos & colors
+        "/institutions/search",     # Free ($0) metadata endpoint for matching manual bank logos
     }
 )
 
@@ -223,6 +225,71 @@ class PlaidProvider(SyncProvider):
                 "Switch Plaid Plan to Production (Unlimited) in Settings to disconnect Items."
             )
         return self._post("/item/remove", {"access_token": access_token}, allow_item_remove=True)
+
+    def fetch_institution_metadata(
+        self,
+        plaid_institution_id: Optional[str] = None,
+        institution_name: Optional[str] = None,
+    ) -> Dict[str, Optional[str]]:
+        """
+        Fetches official 152x152 PNG logo (base64) and primary brand color using FREE ($0)
+        Plaid `/institutions/get_by_id` or `/institutions/search` metadata endpoints.
+        """
+        logo: Optional[str] = None
+        primary_color: Optional[str] = None
+        resolved_id: Optional[str] = (plaid_institution_id or "").strip() or None
+
+        if resolved_id:
+            try:
+                resp = self._post(
+                    "/institutions/get_by_id",
+                    {
+                        "institution_id": resolved_id,
+                        "country_codes": ["US"],
+                        "options": {"include_optional_metadata": True},
+                    },
+                )
+                inst = resp.get("institution") or {}
+                logo = inst.get("logo") or None
+                primary_color = inst.get("primary_color") or None
+            except Exception:
+                pass
+
+        clean_name = (institution_name or "").strip()
+        if not logo and clean_name:
+            try:
+                resp = self._post(
+                    "/institutions/search",
+                    {
+                        "query": clean_name,
+                        "products": None,
+                        "country_codes": ["US"],
+                        "options": {"include_optional_metadata": True},
+                    },
+                )
+                candidates = resp.get("institutions") or []
+                lower_target = clean_name.lower()
+                # Prefer exact name match with a logo, then first candidate with a logo
+                chosen = next(
+                    (c for c in candidates if (c.get("name") or "").strip().lower() == lower_target and c.get("logo")),
+                    None,
+                )
+                if chosen is None:
+                    chosen = next((c for c in candidates if c.get("logo")), None)
+                if chosen is None and candidates:
+                    chosen = candidates[0]
+                if chosen:
+                    logo = chosen.get("logo") or logo
+                    primary_color = chosen.get("primary_color") or primary_color
+                    resolved_id = resolved_id or chosen.get("institution_id")
+            except Exception:
+                pass
+
+        return {
+            "logo_base64": logo,
+            "primary_color": primary_color,
+            "plaid_institution_id": resolved_id,
+        }
 
     def fetch_free_accounts(self, access_token: str) -> List[NormalizedAccount]:
         """

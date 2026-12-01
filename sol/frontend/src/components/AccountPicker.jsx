@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { getAccountGroupLabel } from '../categoryMeta';
+import AccountIcon from './AccountIcon';
 import SheetModal from './SheetModal';
 
 const GROUP_ORDER = [
@@ -106,8 +107,11 @@ export default function AccountPicker({
           ...(compact ? { padding: '6px 10px', fontSize: 13, minWidth: 130 } : {}),
         }}
       >
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {selectedLabel}
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, overflow: 'hidden' }}>
+          {selectedAccount && <AccountIcon account={selectedAccount} size={compact ? 18 : 20} />}
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {selectedLabel}
+          </span>
         </span>
         <span aria-hidden="true" style={{ fontSize: 11, color: 'var(--ink-muted)', flexShrink: 0 }}>
           ▾
@@ -205,6 +209,7 @@ export default function AccountPicker({
                           textAlign: 'left',
                         }}
                       >
+                        <AccountIcon account={acct} size={28} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {acct.name}

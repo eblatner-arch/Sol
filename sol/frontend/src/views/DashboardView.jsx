@@ -6,6 +6,7 @@ import {
   getGroupVisual,
   getMonthPacePercent,
 } from '../categoryMeta';
+import AccountIcon from '../components/AccountIcon';
 import { CategoryPickerSheet } from '../components/CategoryPicker';
 import { NetWorthChart, PaceProgressBar } from '../components/Charts';
 import SwipeableTxRow from '../components/SwipeableTxRow';
@@ -543,6 +544,7 @@ export default function DashboardView({
                                 </button>
                               </div>
                             )}
+                            <AccountIcon account={acct} size={36} />
                             <div style={{ minWidth: 0, flex: 1 }}>
                               <div style={{ fontWeight: 700, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {acct.name}
