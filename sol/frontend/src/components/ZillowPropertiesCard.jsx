@@ -29,7 +29,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
   const [propForm, setPropForm] = useState({
     zillow_zpid: '',
     name: '',
-    sync_cadence: 'monthly',
+    sync_cadence: 'weekly',
     sync_day: 1,
     initial_balance: '',
   });
@@ -80,7 +80,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
         initial_balance: propForm.initial_balance !== '' ? Number(propForm.initial_balance) : undefined,
         fetch_now: true,
       });
-      setPropForm({ zillow_zpid: '', name: '', sync_cadence: 'monthly', sync_day: 1, initial_balance: '' });
+      setPropForm({ zillow_zpid: '', name: '', sync_cadence: 'weekly', sync_day: 1, initial_balance: '' });
       setShowAddForm(false);
       if (res.sync?.zestimate != null) {
         if (notify) notify(`Added "${res.name}" · Zestimate ${formatMoney(res.sync.zestimate, { decimals: 0 })}`);
@@ -151,7 +151,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
             </span>
           </div>
           <p className="panel-subtitle">
-            Tracks home Zestimates as asset accounts (automatically offsets your mortgage in Net Worth) · 1 API call/month per property.
+            Tracks home Zestimates as asset accounts (automatically offsets your mortgage in Net Worth) · ~4 API calls/month per property.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -244,6 +244,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                 value={propForm.sync_cadence}
                 onChange={(e) => setPropForm({ ...propForm, sync_cadence: e.target.value })}
               >
+                <option value="weekly">Weekly (~4 calls/mo)</option>
                 <option value="monthly">Monthly (1 call/mo)</option>
                 <option value="manual">Manual only</option>
               </select>
@@ -386,13 +387,14 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                     <select
                       className="select"
                       style={{ height: 32, fontSize: 12, width: 'auto' }}
-                      value={acct.sync_cadence === 'manual' ? 'manual' : 'monthly'}
+                      value={acct.sync_cadence === 'manual' ? 'manual' : acct.sync_cadence === 'monthly' ? 'monthly' : 'weekly'}
                       onChange={(e) => handleScheduleChange(acct, e.target.value, acct.sync_day || 1)}
                     >
+                      <option value="weekly">Auto-refresh Weekly</option>
                       <option value="monthly">Auto-refresh Monthly</option>
                       <option value="manual">Manual only</option>
                     </select>
-                    {acct.sync_cadence !== 'manual' && (
+                    {acct.sync_cadence === 'monthly' && (
                       <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--ink-muted)' }}>
                         Day
                         <input

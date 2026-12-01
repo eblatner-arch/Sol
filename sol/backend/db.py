@@ -39,17 +39,18 @@ CREATE TABLE IF NOT EXISTS accounts (
     mask TEXT,
     account_type TEXT NOT NULL,          -- 'checking' | 'savings' | 'credit' | 'investment' | 'loan' | 'asset'
     tracking_mode TEXT DEFAULT 'transactions', -- 'transactions' | 'balance_only'
-    sync_cadence TEXT DEFAULT 'daily',   -- 'daily' | 'monthly' | 'manual'
+    sync_cadence TEXT DEFAULT 'daily',   -- 'daily' | 'weekly' | 'monthly' | 'manual'
     sync_day INTEGER DEFAULT 1,          -- Day of month (1-28) when sync_cadence = 'monthly'
     sync_start_date TEXT,                -- Optional 'YYYY-MM-DD' cutoff; Plaid skips older transactions
     last_written_month TEXT,             -- 'YYYY-MM' for catch-up logic if sync_day fails
+    last_written_date TEXT,              -- 'YYYY-MM-DD' for weekly 7-day cadence tracking
     owner TEXT DEFAULT 'Joint',
     is_hidden INTEGER DEFAULT 0,
     is_closed INTEGER NOT NULL DEFAULT 0,
     closed_at TEXT,                      -- Optional 'YYYY-MM-DD' date the account was closed
     pre_close_state TEXT,                -- JSON snapshot of prior sync_cadence & same-day balance for clean reopen
     sort_order INTEGER NOT NULL DEFAULT 0,
-    zillow_zpid TEXT,                    -- Optional Zillow ZPID for automated monthly Zestimate sync
+    zillow_zpid TEXT,                    -- Optional Zillow ZPID for automated weekly Zestimate sync
     zillow_url TEXT,                     -- Optional Zillow property URL
     property_meta TEXT,                  -- Optional JSON metadata (address, specs, rent_zestimate, last_sold_price)
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -494,6 +495,7 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "accounts", "zillow_zpid", "TEXT")
         _ensure_column(conn, "accounts", "zillow_url", "TEXT")
         _ensure_column(conn, "accounts", "property_meta", "TEXT")
+        _ensure_column(conn, "accounts", "last_written_date", "TEXT")
         _ensure_column(conn, "category_groups", "icon", "TEXT")
         _ensure_column(conn, "category_groups", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "categories", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")
@@ -534,3 +536,22 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "rules", "set_is_reviewed", "INTEGER")
         _ensure_column(conn, "monthly_budgets", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")
         _ensure_column(conn, "monthly_budgets", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE CASCADE")
+
+        # One-time migration: switch existing Zillow properties from monthly -> weekly (~4 calls/mo)
+        migrated = conn.execute(
+            "SELECT 1 FROM app_settings WHERE key = 'zillow_weekly_default_v1'"
+        ).fetchone()
+        if not migrated:
+            conn.execute(
+                """
+                UPDATE accounts
+                SET sync_cadence = 'weekly'
+                WHERE zillow_zpid IS NOT NULL
+                  AND TRIM(zillow_zpid) != ''
+                  AND COALESCE(is_closed, 0) = 0
+                  AND sync_cadence = 'monthly'
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('zillow_weekly_default_v1', '1')"
+            )

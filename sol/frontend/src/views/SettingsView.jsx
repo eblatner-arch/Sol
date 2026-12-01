@@ -1174,7 +1174,9 @@ export default function SettingsView({
                         const cadenceLabel = isZillow
                           ? a.sync_cadence === 'manual'
                             ? 'Manual'
-                            : `Monthly (Day ${a.sync_day || 1})`
+                            : a.sync_cadence === 'monthly'
+                              ? `Monthly (Day ${a.sync_day || 1})`
+                              : 'Weekly'
                           : isPlaid
                             ? a.sync_cadence === 'daily'
                               ? 'Daily sync'
@@ -1408,9 +1410,10 @@ export default function SettingsView({
                                           <label>Zillow Refresh</label>
                                           <select
                                             className="select"
-                                            value={a.sync_cadence === 'manual' ? 'manual' : 'monthly'}
+                                            value={a.sync_cadence === 'manual' ? 'manual' : a.sync_cadence === 'monthly' ? 'monthly' : 'weekly'}
                                             onChange={(e) => patchAccount(a.id, { sync_cadence: e.target.value })}
                                           >
+                                            <option value="weekly">Weekly</option>
                                             <option value="monthly">Monthly</option>
                                             <option value="manual">Manual only</option>
                                           </select>

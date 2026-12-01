@@ -1618,7 +1618,7 @@ def api_bulk_create_accounts(payload: BulkAccountCreatePayload):
             if acct_type not in ("checking", "savings", "credit", "investment", "loan", "asset"):
                 acct_type = "checking"
             tracking = item.tracking_mode if item.tracking_mode in ("transactions", "balance_only") else "transactions"
-            cadence = item.sync_cadence if item.sync_cadence in ("daily", "monthly", "manual") else "manual"
+            cadence = item.sync_cadence if item.sync_cadence in ("daily", "weekly", "monthly", "manual") else "manual"
 
             next_sort += 10
             cur = conn.execute(
@@ -1774,7 +1774,7 @@ class ZillowSettingsPayload(BaseModel):
 class ZillowPropertyCreatePayload(BaseModel):
     name: Optional[str] = None
     zillow_zpid: str
-    sync_cadence: str = "monthly"  # 'monthly' | 'manual'
+    sync_cadence: str = "weekly"  # 'weekly' | 'monthly' | 'manual'
     sync_day: int = Field(default=1, ge=1, le=28)
     owner: str = "Joint"
     initial_balance: Optional[float] = None
@@ -1817,7 +1817,7 @@ def api_zillow_create_property(payload: ZillowPropertyCreatePayload):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    cadence = payload.sync_cadence if payload.sync_cadence in ("monthly", "manual") else "monthly"
+    cadence = payload.sync_cadence if payload.sync_cadence in ("weekly", "monthly", "manual") else "weekly"
     zillow_url = f"https://www.zillow.com/homedetails/{zpid_clean}_zpid/"
     acct_name = (payload.name or "").strip() or f"Home (ZPID {zpid_clean})"
 
@@ -2031,9 +2031,9 @@ def api_reopen_account(account_id: int):
                 saved_state = {}
 
         restored_cadence = saved_state.get("sync_cadence")
-        if restored_cadence not in ("daily", "monthly", "manual"):
+        if restored_cadence not in ("daily", "weekly", "monthly", "manual"):
             if (acct.get("zillow_zpid") or "").strip():
-                restored_cadence = "monthly"
+                restored_cadence = "weekly"
             elif acct.get("institution_provider") == "plaid":
                 restored_cadence = (
                     "monthly"
@@ -2154,8 +2154,8 @@ def api_balance_checkin(payload: BalanceCheckinPayload):
                 ),
             )
             conn.execute(
-                "UPDATE accounts SET last_written_month = ? WHERE id = ?",
-                (cur_month, item.account_id),
+                "UPDATE accounts SET last_written_month = ?, last_written_date = ? WHERE id = ?",
+                (cur_month, snap_date, item.account_id),
             )
             saved += 1
     return {"saved": saved, "balance_date": snap_date}

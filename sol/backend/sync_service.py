@@ -27,6 +27,9 @@ def utc_now_iso() -> str:
 def should_write_account_update(account: Dict[str, Any], today: Optional[date] = None) -> bool:
     """
     Determines whether an account should write a synced update on `today`.
+    Weekly rule:
+      For sync_cadence == 'weekly', write whenever at least 7 days have elapsed
+      since `last_written_date` (or on first sync if never written).
     Monthly catch-up rule (Spec Section 4):
       For sync_cadence == 'monthly', write whenever today.day >= sync_day
       AND last_written_month != current_month ('YYYY-MM') so a temporary hiccup
@@ -40,6 +43,28 @@ def should_write_account_update(account: Dict[str, Any], today: Optional[date] =
         return False
     if cadence == "daily":
         return True
+    if cadence == "weekly":
+        last_date_str = (account.get("last_written_date") or "").strip()
+        if not last_date_str:
+            last_date_str = (account.get("latest_balance_date") or "").strip()
+        if not last_date_str:
+            raw_meta = account.get("property_meta")
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    import json as _json
+
+                    raw_meta = _json.loads(raw_meta)
+                except Exception:
+                    raw_meta = {}
+            if isinstance(raw_meta, dict):
+                last_date_str = str(raw_meta.get("last_zestimate_at") or "").strip()
+        if not last_date_str:
+            return True
+        try:
+            last_d = date.fromisoformat(last_date_str[:10])
+        except ValueError:
+            return True
+        return (d - last_d).days >= 7
     if cadence == "monthly":
         sync_day = max(1, min(28, int(account.get("sync_day") or 1)))
         cur_month = d.strftime("%Y-%m")
@@ -1043,8 +1068,8 @@ def sync_single_institution(
                 ),
             )
             conn.execute(
-                "UPDATE accounts SET last_written_month = ? WHERE id = ?",
-                (cur_month, acct_id),
+                "UPDATE accounts SET last_written_month = ?, last_written_date = ? WHERE id = ?",
+                (cur_month, today_str, acct_id),
             )
             balances_written += 1
 

@@ -1436,7 +1436,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "name": {"type": "string"},
             "account_type": {"type": "string", "description": "checking | savings | credit | investment | loan | asset."},
             "tracking_mode": {"type": "string", "description": "transactions | balance_only."},
-            "sync_cadence": {"type": "string", "description": "manual | monthly | daily."},
+            "sync_cadence": {"type": "string", "description": "manual | weekly | monthly | daily."},
             "sync_day": {"type": "integer"},
             "sync_start_date": {"type": "string"},
             "owner": {"type": "string"},

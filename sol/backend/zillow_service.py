@@ -3,8 +3,8 @@ Zillow Property Valuation integration via RapidAPI (`zillow-scraper-api2`).
 
 Tracks a household property as a standard `asset` account (`tracking_mode = 'balance_only'`)
 so its Zestimate automatically balances against your mortgage loan inside Net Worth.
-Respects `sync_cadence = 'monthly'` (default: 1st of month) so each property uses
-strictly 1 API call per month automatically, plus 1-tap manual refresh anytime.
+Defaults to `sync_cadence = 'weekly'` (~4 API calls per month, well under the 20/mo
+RapidAPI limit), plus 1-tap manual refresh anytime.
 """
 
 from __future__ import annotations
@@ -255,10 +255,10 @@ def sync_zillow_account(
     conn.execute(
         """
         UPDATE accounts
-        SET zillow_url = ?, property_meta = ?, last_written_month = ?
+        SET zillow_url = ?, property_meta = ?, last_written_month = ?, last_written_date = ?
         WHERE id = ?
         """,
-        (info["zillow_url"], json.dumps(meta), cur_month, int(account_id)),
+        (info["zillow_url"], json.dumps(meta), cur_month, today_str, int(account_id)),
     )
 
     return {

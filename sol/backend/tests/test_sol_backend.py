@@ -2355,7 +2355,7 @@ def test_close_and_reopen_account_lifecycle(tmp_path, monkeypatch):
 
         z_reopen = client.post(f"/api/accounts/{z_acct_id}/reopen")
         assert z_reopen.status_code == 200
-        assert z_reopen.json()["sync_cadence"] == "monthly"
+        assert z_reopen.json()["sync_cadence"] == "weekly"
         assert z_reopen.json()["current_balance"] == 350000.0
 
         with get_db(str(db_file)) as conn:
@@ -3916,3 +3916,66 @@ def test_plaid_production_redirect_uri_unlimited_and_disconnect(tmp_path: Path, 
         assert acct["external_account_id"] is None
         assert acct["sync_cadence"] == "manual"
         assert acct["institution_id"] is not None
+
+
+def test_zillow_weekly_cadence_default_and_7_day_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies Zillow properties default to weekly sync (~4 calls/month, under 20/mo RapidAPI limit),
+    skipping days 1..6 after a sync and firing again on day 7.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend import zillow_service
+    from sol.backend.main import app
+
+    db_file = str(tmp_path / "zillow_weekly.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    calls = {"n": 0}
+
+    def fake_zillow_http(method, url, headers=None, timeout=25):
+        calls["n"] += 1
+        return 200, json.dumps({
+            "data": {
+                "zpid": "39075378",
+                "url": "https://www.zillow.com/homedetails/39075378_zpid/",
+                "property": {"zestimate": 640000 + calls["n"] * 1000, "street_address": "3 Park Gate Dr"},
+            }
+        }).encode("utf-8")
+
+    monkeypatch.setattr(zillow_service, "_default_http", fake_zillow_http)
+
+    with TestClient(app) as client:
+        assert client.put("/api/zillow/settings", json={"rapidapi_key": "test-key"}).status_code == 200
+        r = client.post("/api/zillow/properties", json={"zillow_zpid": "39075378", "fetch_now": False})
+        assert r.status_code == 200
+        acct_id = r.json()["id"]
+
+        acct = next(a for a in client.get("/api/accounts").json()["accounts"] if a["id"] == acct_id)
+        assert acct["sync_cadence"] == "weekly"
+
+    settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        rapidapi_key="test-key",
+        sync_enabled=False,
+    )
+    with get_db(db_file) as conn:
+        # Day 1: fires (1st call)
+        r1 = zillow_service.sync_all_zillow_accounts(conn, settings=settings, today=date(2026, 11, 1), force=False)
+        assert r1[0]["status"] == "ok"
+        assert calls["n"] == 1
+
+        # Days 2..7 (1 to 6 days later): skipped_cadence
+        for offset in range(1, 7):
+            r_skip = zillow_service.sync_all_zillow_accounts(conn, settings=settings, today=date(2026, 11, 1 + offset), force=False)
+            assert r_skip[0]["status"] == "skipped_cadence"
+        assert calls["n"] == 1
+
+        # Day 8 (7 days later): fires (2nd call)
+        r2 = zillow_service.sync_all_zillow_accounts(conn, settings=settings, today=date(2026, 11, 8), force=False)
+        assert r2[0]["status"] == "ok"
+        assert calls["n"] == 2
+
