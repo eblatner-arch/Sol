@@ -1,5 +1,5 @@
 name: "Sol Household Budget"
-version: "1.35.0"
+version: "1.35.1"
 slug: "sol"
 description: "Self-hosted household budget, CSV ledger, top bills & subscriptions, custom category groups, Plaid sync, Zillow property tracking, and Google Drive daily backups."
 url: "https://github.com/eblatner-arch/Sol"
@@ -22,7 +22,7 @@ options:
   sync_hour: 3
   sync_minute: 17
   daily_sync_interval_minutes: 60
-  timezone: "America/Los_Angeles"
+  timezone: "America/New_York"
   google_client_id: ""
   google_client_secret: ""
   drive_folder: "Sol Budget (Home Assistant)"

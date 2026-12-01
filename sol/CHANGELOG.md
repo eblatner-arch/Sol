@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.35.1
+
+- **Mobile Connected Banks Layout Fix:** Grouped the institution icon and status/timestamp text inside `.institution-row` with `flex: 1 1 220px` so the `Reconnect` / `Sync` / `Disconnect` buttons wrap cleanly onto a second row on narrow phone screens instead of squeezing the text column.
+- **Default Timezone Update:** Changed the default `timezone` in `sol/config.yaml` from `America/Los_Angeles` to `America/New_York` so nightly syncs and Google Drive backup date folders match Eastern Time by default.
+
 ## 1.35.0
 
 - **60-Minute Background Syncs for Daily Plaid Items ($0):** Added configurable `daily_sync_interval_minutes` (default **60 minutes**, selectable `30m / 60m / 2h / 4h / Nightly only` in **Settings → Accounts & Sync → API Keys & Schedule** and HAOS add-on options) so `daily` Plaid items refresh hourly in the background and push live SSE updates without touching `monthly`/`manual` 2FA institutions.

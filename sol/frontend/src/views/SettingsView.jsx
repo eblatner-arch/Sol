@@ -1014,35 +1014,37 @@ export default function SettingsView({
                     const consentBadge = getConsentBadge(inst.consent_expiration_time);
                     return (
                       <div key={inst.id} className="institution-row">
-                        <AccountIcon institution={inst} size={36} />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <span style={{ fontWeight: 700, fontSize: 14.5 }}>{inst.name}</span>
-                            <span className={`badge ${inst.status === 'ok' ? 'badge-income' : 'badge-danger'}`}>
-                              {statusLabel}
-                            </span>
-                            {consentBadge && (
-                              <span
-                                className={`badge ${consentBadge.urgent ? 'badge-danger' : 'badge-neutral'}`}
-                                style={
-                                  consentBadge.urgent
-                                    ? { background: 'rgba(217, 119, 6, 0.14)', color: '#d97706' }
-                                    : undefined
-                                }
-                              >
-                                {consentBadge.label}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: '1 1 220px', minWidth: 0 }}>
+                          <AccountIcon institution={inst} size={36} />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 700, fontSize: 14.5 }}>{inst.name}</span>
+                              <span className={`badge ${inst.status === 'ok' ? 'badge-income' : 'badge-danger'}`}>
+                                {statusLabel}
                               </span>
-                            )}
-                          </div>
-                          <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 3 }}>
-                            {inst.product_scope === 'investments' ? 'Brokerage' : 'Bank / Card'} · Sol synced:{' '}
-                            <span className="mono" style={{ fontSize: 11.5 }}>{syncedPretty}</span>
-                            {bankUpdatedPretty && (
-                              <>
-                                {' '}· Bank updated:{' '}
-                                <span className="mono" style={{ fontSize: 11.5 }}>{bankUpdatedPretty}</span>
-                              </>
-                            )}
+                              {consentBadge && (
+                                <span
+                                  className={`badge ${consentBadge.urgent ? 'badge-danger' : 'badge-neutral'}`}
+                                  style={
+                                    consentBadge.urgent
+                                      ? { background: 'rgba(217, 119, 6, 0.14)', color: '#d97706' }
+                                      : undefined
+                                  }
+                                >
+                                  {consentBadge.label}
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 3 }}>
+                              {inst.product_scope === 'investments' ? 'Brokerage' : 'Bank / Card'} · Sol synced:{' '}
+                              <span className="mono" style={{ fontSize: 11.5 }}>{syncedPretty}</span>
+                              {bankUpdatedPretty && (
+                                <>
+                                  {' '}· Bank updated:{' '}
+                                  <span className="mono" style={{ fontSize: 11.5 }}>{bankUpdatedPretty}</span>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
