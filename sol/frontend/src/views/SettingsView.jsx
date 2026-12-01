@@ -836,6 +836,15 @@ export default function SettingsView({
                 </button>
                 <button
                   type="button"
+                  className="btn btn-sm"
+                  disabled={!instInfo?.plaid_configured}
+                  title="Connect a brokerage, 401(k), or invested HSA via Plaid Investments Holdings"
+                  onClick={() => handleConnectPlaid('investments')}
+                >
+                  + Add Investment
+                </button>
+                <button
+                  type="button"
                   className="btn btn-subtle btn-sm"
                   disabled={syncing || plaidInstitutions.length === 0}
                   title="Syncs daily accounts only (skips monthly & manual accounts to avoid 2FA prompts)"

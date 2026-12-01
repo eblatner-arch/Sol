@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.35.2
+
+- **+ Add Investment Button:** Restored a dedicated **+ Add Investment** button next to **+ Add Bank** in **Settings → Accounts & Sync** (`product_scope: "investments"` via `/investments/holdings/get`) for connecting brokerages, 401(k)s, and invested HSAs.
+
 ## 1.35.1
 
 - **Mobile Connected Banks Layout Fix:** Grouped the institution icon and status/timestamp text inside `.institution-row` with `flex: 1 1 220px` so the `Reconnect` / `Sync` / `Disconnect` buttons wrap cleanly onto a second row on narrow phone screens instead of squeezing the text column.
