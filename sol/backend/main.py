@@ -217,7 +217,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.10",
+    version="1.35.11",
     lifespan=lifespan,
 )
 
@@ -4072,6 +4072,8 @@ def api_apply_rules(only_uncategorized: bool = Query(default=False)):
 def api_reports(
     start_month: Optional[str] = Query(default=None),
     end_month: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
     spending_filter: str = Query(default="all"),
     search: Optional[str] = Query(default=None),
     account_id: Optional[int] = Query(default=None),
@@ -4083,6 +4085,8 @@ def api_reports(
             conn,
             start_month=start_month,
             end_month=end_month,
+            start_date=start_date,
+            end_date=end_date,
             spending_filter=spending_filter,
             search=search,
             account_id=account_id,
@@ -4872,6 +4876,8 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_reports(
             start_month=args.get("start_month"),
             end_month=args.get("end_month"),
+            start_date=args.get("start_date"),
+            end_date=args.get("end_date"),
             spending_filter=args.get("spending_filter") or "all",
             search=args.get("search"),
             account_id=args.get("account_id"),

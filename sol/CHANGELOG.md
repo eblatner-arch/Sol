@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.35.11
+
+- **Reports Category & Group Picker:** Replaced the native **All Category Groups** dropdown in **Reports** with Sol's searchable **CategoryPicker** so you can filter cleanly by an entire group (**All <Group>**) or drill down to a specific subcategory.
+- **Reports Custom Date Range Picker:** Added a **Dates** toggle button (`From` / `To`) in **Reports** alongside the **1M | Last Month | 3M | 6M | YTD | 1Y** presets, backed by `start_date` and `end_date` filtering on `/api/reports`.
+
 ## 1.35.10
 
 - **Month Stepper Restricted to Spending Plan & Recurring:** Removed the top-right month picker from **Home**, **Transactions**, and **Reports** so it only appears on **Spending Plan** and **Recurring** where a monthly selector makes sense.

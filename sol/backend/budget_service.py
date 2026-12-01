@@ -808,6 +808,8 @@ def get_reports_view(
     conn: sqlite3.Connection,
     start_month: Optional[str] = None,
     end_month: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     spending_filter: str = "all",  # 'all' | 'non_bills' | 'bills_only'
     search: Optional[str] = None,
     account_id: Optional[int] = None,
@@ -823,10 +825,10 @@ def get_reports_view(
     cur_m = current_month_str()
     s_month = start_month or cur_m
     e_month = end_month or cur_m
+    s_date = start_date.strip() or None if isinstance(start_date, str) else None
+    e_date = end_date.strip() or None if isinstance(end_date, str) else None
 
     clauses = [
-        "strftime('%Y-%m', t.tx_date) >= ?",
-        "strftime('%Y-%m', t.tx_date) <= ?",
         "t.is_hidden = 0",
         "COALESCE(t.exclude_from_reports, 0) = 0",
         "COALESCE(b.exclude_from_reports, 0) = 0",
@@ -835,7 +837,18 @@ def get_reports_view(
         "COALESCE(c.budget_bucket, '') != 'ignored'",
         "((t.is_transfer = 0 AND COALESCE(c.budget_bucket, '') != 'transfer') OR ((COALESCE(t.include_transfer_in_reports, 0) = 1 OR COALESCE(b.include_transfer_in_reports, 0) = 1) AND (t.bill_id IS NULL OR t.amount < 0)))",
     ]
-    params: List[Any] = [s_month, e_month]
+    params: List[Any] = []
+    if s_date or e_date:
+        if s_date:
+            clauses.append("t.tx_date >= ?")
+            params.append(s_date)
+        if e_date:
+            clauses.append("t.tx_date <= ?")
+            params.append(e_date)
+    else:
+        clauses.append("strftime('%Y-%m', t.tx_date) >= ?")
+        clauses.append("strftime('%Y-%m', t.tx_date) <= ?")
+        params.extend([s_month, e_month])
 
     if account_id is not None:
         clauses.append("t.account_id = ?")
@@ -1110,6 +1123,8 @@ def get_reports_view(
     return {
         "start_month": s_month,
         "end_month": e_month,
+        "start_date": s_date,
+        "end_date": e_date,
         "spending_filter": spending_filter,
         "summary": {
             "total_income": round(total_income, 2),

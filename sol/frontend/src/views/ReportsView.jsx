@@ -2,9 +2,22 @@ import { useEffect, useState } from 'react';
 import { api, formatMoney, shiftMonth } from '../api';
 import { getCategoryIcon, getGroupVisual } from '../categoryMeta';
 import AccountPicker from '../components/AccountPicker';
+import CategoryPicker from '../components/CategoryPicker';
 import { CashFlowBarChart, CategoryDonutChart } from '../components/Charts';
 import SwipeableTxRow from '../components/SwipeableTxRow';
 import TransactionInspector from '../components/TransactionInspector';
+
+function formatShortRange(start, end) {
+  const fmt = (d) => {
+    if (!d) return '';
+    const dt = new Date(`${d}T12:00:00`);
+    return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  };
+  if (start && end) return `${fmt(start)} – ${fmt(end)}`;
+  if (start) return `From ${fmt(start)}`;
+  if (end) return `Until ${fmt(end)}`;
+  return 'Dates';
+}
 
 export default function ReportsView({
   month,
@@ -21,6 +34,10 @@ export default function ReportsView({
   const [search, setSearch] = useState(initialFilter.search || '');
   const [accountId, setAccountId] = useState('');
   const [groupId, setGroupId] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [showDateStrip, setShowDateStrip] = useState(false);
   const [selectedDonutGroup, setSelectedDonutGroup] = useState(null);
   const now = new Date();
   const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -38,30 +55,39 @@ export default function ReportsView({
               ? `${currentMonth.slice(0, 4)}-01`
               : shiftMonth(currentMonth, -11);
   const endMonth = rangePreset === 'last_m' ? lastMonth : currentMonth;
+  const hasDateRange = Boolean(startDate || endDate);
 
-  const [report, setReport] = useState(
-    () =>
-      api.getCachedReports({
-        start_month: startMonth,
-        end_month: endMonth,
+  function buildReportParams() {
+    if (hasDateRange) {
+      return {
+        start_date: startDate,
+        end_date: endDate,
         spending_filter: spendingFilter,
         search,
         account_id: accountId,
         group_id: groupId,
-      }) || null
+        category_id: categoryId,
+      };
+    }
+    return {
+      start_month: startMonth,
+      end_month: endMonth,
+      spending_filter: spendingFilter,
+      search,
+      account_id: accountId,
+      group_id: groupId,
+      category_id: categoryId,
+    };
+  }
+
+  const [report, setReport] = useState(
+    () => api.getCachedReports(buildReportParams()) || null
   );
   const [inspectorState, setInspectorState] = useState(null);
 
   function fetchReport() {
     return api
-      .getReports({
-        start_month: startMonth,
-        end_month: endMonth,
-        spending_filter: spendingFilter,
-        search,
-        account_id: accountId,
-        group_id: groupId,
-      })
+      .getReports(buildReportParams())
       .then((data) => {
         setReport(data);
       })
@@ -80,15 +106,27 @@ export default function ReportsView({
 
   useEffect(() => {
     let active = true;
+    const params = hasDateRange
+      ? {
+          start_date: startDate,
+          end_date: endDate,
+          spending_filter: spendingFilter,
+          search,
+          account_id: accountId,
+          group_id: groupId,
+          category_id: categoryId,
+        }
+      : {
+          start_month: startMonth,
+          end_month: endMonth,
+          spending_filter: spendingFilter,
+          search,
+          account_id: accountId,
+          group_id: groupId,
+          category_id: categoryId,
+        };
     api
-      .getReports({
-        start_month: startMonth,
-        end_month: endMonth,
-        spending_filter: spendingFilter,
-        search,
-        account_id: accountId,
-        group_id: groupId,
-      })
+      .getReports(params)
       .then((data) => {
         if (active) {
           setReport(data);
@@ -101,7 +139,7 @@ export default function ReportsView({
     return () => {
       active = false;
     };
-  }, [endMonth, startMonth, spendingFilter, search, accountId, groupId, notify, liveTick]);
+  }, [hasDateRange, startDate, endDate, endMonth, startMonth, spendingFilter, search, accountId, groupId, categoryId, notify, liveTick]);
 
   if (!report) return null;
 
@@ -116,8 +154,6 @@ export default function ReportsView({
   const displayedDrilldownTxs = selectedDonutGroup
     ? matchingTxs.filter((t) => (t.group_name || t.category_group_name) === selectedDonutGroup)
     : matchingTxs;
-
-  const expenseGroupOptions = (categoriesTree?.groups || []).filter((g) => g.section === 'expense');
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -144,18 +180,22 @@ export default function ReportsView({
               onChange={(val) => setAccountId(val)}
             />
 
-            <select
-              className="select"
-              value={groupId}
-              onChange={(e) => setGroupId(e.target.value)}
-            >
-              <option value="">All Category Groups</option>
-              {expenseGroupOptions.map((g) => (
-                <option key={g.id} value={g.id}>{g.name}</option>
-              ))}
-            </select>
+            <CategoryPicker
+              categoriesTree={categoriesTree}
+              categoryId={categoryId}
+              groupId={groupId}
+              placeholder="All Categories"
+              allowTransferAccounts={false}
+              showSuggestions={false}
+              allowGroupSelect
+              compact
+              onChange={({ category_id, group_id }) => {
+                setCategoryId(category_id || '');
+                setGroupId(group_id || '');
+              }}
+            />
 
-            {(search || accountId || groupId || selectedDonutGroup) && (
+            {(search || accountId || groupId || categoryId || hasDateRange || selectedDonutGroup) && (
               <button
                 type="button"
                 className="btn btn-subtle btn-sm"
@@ -163,6 +203,10 @@ export default function ReportsView({
                   setSearch('');
                   setAccountId('');
                   setGroupId('');
+                  setCategoryId('');
+                  setStartDate('');
+                  setEndDate('');
+                  setShowDateStrip(false);
                   setSelectedDonutGroup(null);
                 }}
               >
@@ -173,10 +217,18 @@ export default function ReportsView({
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-              Showing <strong>{startMonth === endMonth ? endMonth : `${startMonth} → ${endMonth}`}</strong> · Includes Top Bills &amp; Subscriptions (unless hidden from Reports)
+              Showing{' '}
+              <strong>
+                {hasDateRange
+                  ? `${startDate || 'Start'} → ${endDate || 'Today'}`
+                  : startMonth === endMonth
+                    ? endMonth
+                    : `${startMonth} → ${endMonth}`}
+              </strong>{' '}
+              · Includes Top Bills &amp; Subscriptions (unless hidden from Reports)
             </div>
 
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <div className="segmented">
                 {[
                   ['1m', '1M'],
@@ -189,13 +241,30 @@ export default function ReportsView({
                   <button
                     key={val}
                     type="button"
-                    className={rangePreset === val ? 'active' : ''}
-                    onClick={() => setRangePreset(val)}
+                    className={!hasDateRange && rangePreset === val ? 'active' : ''}
+                    onClick={() => {
+                      setStartDate('');
+                      setEndDate('');
+                      setShowDateStrip(false);
+                      setRangePreset(val);
+                    }}
                   >
                     {lbl}
                   </button>
                 ))}
               </div>
+
+              <button
+                type="button"
+                className={`filter-pill ${hasDateRange || showDateStrip ? 'active' : ''}`}
+                onClick={() => setShowDateStrip((v) => !v)}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <rect x="3" y="4" width="18" height="18" rx="3" />
+                  <path d="M16 2v4M8 2v4M3 10h18" />
+                </svg>
+                {formatShortRange(startDate, endDate)}
+              </button>
 
               <div className="segmented">
                 {[
@@ -215,6 +284,58 @@ export default function ReportsView({
               </div>
             </div>
           </div>
+
+          {showDateStrip && (
+            <div
+              style={{
+                paddingTop: 10,
+                borderTop: '1px solid var(--border-hairline)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 130px' }}>
+                <label htmlFor="reports-date-from" style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-muted)' }}>
+                  From
+                </label>
+                <input
+                  id="reports-date-from"
+                  type="date"
+                  className="input mono"
+                  style={{ flex: 1, padding: '6px 9px', fontSize: 13 }}
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 130px' }}>
+                <label htmlFor="reports-date-to" style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-muted)' }}>
+                  To
+                </label>
+                <input
+                  id="reports-date-to"
+                  type="date"
+                  className="input mono"
+                  style={{ flex: 1, padding: '6px 9px', fontSize: 13 }}
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                />
+              </div>
+              {hasDateRange && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() => {
+                    setStartDate('');
+                    setEndDate('');
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </section>
 

@@ -4837,6 +4837,80 @@ def test_delete_plaid_account_permanently_removes_account_and_keeps_institution(
         assert conn.execute("SELECT 1 FROM institutions WHERE id = ?", (inst_id,)).fetchone() is not None
 
 
+def test_reports_custom_date_range_and_category_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = str(tmp_path / "reports_date_cat.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        acct_id = int(
+            conn.execute(
+                "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('Chase Card', 'credit', 'transactions', 'manual')"
+            ).lastrowid
+        )
+        grp_id = int(
+            conn.execute(
+                "INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Food', 'expense', 'flex')"
+            ).lastrowid
+        )
+        groceries_id = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Food', 'Groceries', 'flex')",
+                (grp_id,),
+            ).lastrowid
+        )
+        dining_id = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Food', 'Dining Out', 'flex')",
+                (grp_id,),
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id)
+            VALUES
+              (?, '2026-11-05', -40.0, 'Early Mart', 'Early Mart', ?),
+              (?, '2026-11-12', -100.0, 'Whole Foods', 'Whole Foods', ?),
+              (?, '2026-11-15', -50.0, 'Local Cafe', 'Local Cafe', ?),
+              (?, '2026-11-25', -75.0, 'Late Mart', 'Late Mart', ?)
+            """,
+            (acct_id, groceries_id, acct_id, groceries_id, acct_id, dining_id, acct_id, groceries_id),
+        )
+
+    with TestClient(app) as client:
+        # Custom mid-month date range across the whole group
+        r_grp = client.get(
+            "/api/reports",
+            params={"start_date": "2026-11-10", "end_date": "2026-11-20", "group_id": grp_id},
+        )
+        assert r_grp.status_code == 200
+        d_grp = r_grp.json()
+        assert d_grp["start_date"] == "2026-11-10"
+        assert d_grp["end_date"] == "2026-11-20"
+        assert d_grp["summary"]["total_spending"] == pytest.approx(150.0)
+        assert d_grp["summary"]["tx_count"] == 2
+
+        # Filter down to a single subcategory inside that custom date range
+        r_cat = client.get(
+            "/api/reports",
+            params={"start_date": "2026-11-10", "end_date": "2026-11-20", "category_id": groceries_id},
+        )
+        assert r_cat.status_code == 200
+        d_cat = r_cat.json()
+        assert d_cat["summary"]["total_spending"] == pytest.approx(100.0)
+        assert d_cat["summary"]["tx_count"] == 1
+        assert d_cat["matching_transactions"][0]["merchant_clean"] == "Whole Foods"
+
+
+
 
 
 

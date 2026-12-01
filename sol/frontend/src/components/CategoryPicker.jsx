@@ -15,10 +15,12 @@ export function CategoryPickerSheet({
   accounts = [],
   excludeAccountId = null,
   categoryId = '',
+  groupId = '',
   transferAccountId = '',
   placeholder = 'Uncategorized',
   txContext = null,
   allowTransferAccounts = true,
+  allowGroupSelect = false,
   showSuggestions = true,
   zIndex = 80,
   onSelect,
@@ -119,13 +121,24 @@ export function CategoryPickerSheet({
   }, [groups, query, sectionFilter]);
 
   function selectNone() {
-    onSelect({ category_id: '', transfer_account_id: '', is_transfer: false });
+    onSelect({ category_id: '', group_id: '', transfer_account_id: '', is_transfer: false });
+    onClose();
+  }
+
+  function selectGroup(grp) {
+    onSelect({
+      category_id: '',
+      group_id: String(grp.id),
+      transfer_account_id: '',
+      is_transfer: false,
+    });
     onClose();
   }
 
   function selectTransferAccount(acctId) {
     onSelect({
       category_id: '',
+      group_id: '',
       transfer_account_id: String(acctId),
       is_transfer: true,
     });
@@ -136,6 +149,7 @@ export function CategoryPickerSheet({
     const isTransferBucket = String(cat.budget_bucket || '').toLowerCase() === 'transfer';
     onSelect({
       category_id: String(cat.id),
+      group_id: '',
       transfer_account_id: '',
       is_transfer: isTransferBucket,
     });
@@ -183,18 +197,17 @@ export function CategoryPickerSheet({
     </div>
   );
 
-  const groupsBlock = matchingGroups.map((g) => (
-    <div key={g.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-      <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--ink-muted)', padding: '2px 4px' }}>
-        {g.name}
-      </div>
-      {g.subcategories.map((cat) => {
-        const active = !transferAccountId && String(categoryId) === String(cat.id);
-        return (
+  const groupsBlock = matchingGroups.map((g) => {
+    const grpActive = !categoryId && !transferAccountId && String(groupId) === String(g.id);
+    return (
+      <div key={g.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--ink-muted)', padding: '2px 4px' }}>
+          {g.name}
+        </div>
+        {allowGroupSelect && (
           <button
-            key={cat.id}
             type="button"
-            onClick={() => selectCategory(cat)}
+            onClick={() => selectGroup(g)}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -202,24 +215,61 @@ export function CategoryPickerSheet({
               gap: 8,
               padding: '9px 12px',
               borderRadius: 10,
-              border: active ? '1px solid var(--accent-sol)' : '1px solid var(--border-hairline)',
-              background: active ? 'var(--accent-sol-soft)' : 'var(--bg-canvas)',
+              border: grpActive ? '1px solid var(--accent-sol)' : '1px solid var(--border-hairline)',
+              background: grpActive ? 'var(--accent-sol-soft)' : 'var(--bg-subtle)',
               color: 'var(--ink-primary)',
               fontSize: 13.5,
-              fontWeight: active ? 700 : 500,
+              fontWeight: grpActive ? 700 : 600,
               cursor: 'pointer',
               textAlign: 'left',
             }}
           >
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {cat.name}
+              All {g.name}
             </span>
-            {active && <span style={{ color: 'var(--accent-sol)', flexShrink: 0 }}>✓</span>}
+            {grpActive && <span style={{ color: 'var(--accent-sol)', flexShrink: 0 }}>✓</span>}
           </button>
-        );
-      })}
-    </div>
-  ));
+        )}
+        {g.subcategories.map((cat) => {
+          const active = !transferAccountId && String(categoryId) === String(cat.id);
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => selectCategory(cat)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '9px 12px',
+                borderRadius: 10,
+                border: active ? '1px solid var(--accent-sol)' : '1px solid var(--border-hairline)',
+                background: active ? 'var(--accent-sol-soft)' : 'var(--bg-canvas)',
+                color: 'var(--ink-primary)',
+                fontSize: 13.5,
+                fontWeight: active ? 700 : 500,
+                cursor: 'pointer',
+                textAlign: 'left',
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {cat.name}
+              </span>
+              {active && <span style={{ color: 'var(--accent-sol)', flexShrink: 0 }}>✓</span>}
+            </button>
+          );
+        })}
+      </div>
+    );
+  });
+
+  const sectionOptions = [
+    ['all', 'All'],
+    ['expense', 'Expenses'],
+    ...(allowTransferAccounts ? [['transfer', 'Transfers']] : []),
+    ['income', 'Income'],
+  ];
 
   return (
     <SheetModal
@@ -234,18 +284,13 @@ export function CategoryPickerSheet({
           <input
             type="search"
             className="input"
-            placeholder="Search categories or Transfer - Account…"
+            placeholder={allowTransferAccounts ? 'Search categories or Transfer - Account…' : 'Search categories…'}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
 
           <div className="pill-rail">
-            {[
-              ['all', 'All'],
-              ['expense', 'Expenses'],
-              ['transfer', 'Transfers'],
-              ['income', 'Income'],
-            ].map(([key, label]) => (
+            {sectionOptions.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
@@ -344,7 +389,7 @@ export function CategoryPickerSheet({
                 padding: '9px 12px',
                 borderRadius: 10,
                 border: '1px solid var(--border-hairline)',
-                background: !categoryId && !transferAccountId ? 'var(--bg-subtle)' : 'var(--bg-canvas)',
+                background: !categoryId && !groupId && !transferAccountId ? 'var(--bg-subtle)' : 'var(--bg-canvas)',
                 color: 'var(--ink-secondary)',
                 fontSize: 13.5,
                 fontWeight: 600,
@@ -389,16 +434,19 @@ export default function CategoryPicker({
   accounts = [],
   excludeAccountId = null,
   categoryId = '',
+  groupId = '',
   transferAccountId = '',
   placeholder = 'Uncategorized',
   txContext = null,
   allowTransferAccounts = true,
+  allowGroupSelect = false,
   showSuggestions = true,
   compact = false,
   onChange,
 }) {
   const [open, setOpen] = useState(false);
 
+  const allGroups = useMemo(() => categoriesTree?.groups || [], [categoriesTree]);
   const allCats = useMemo(() => categoriesTree?.categories || [], [categoriesTree]);
 
   const selectedLabel = useMemo(() => {
@@ -412,8 +460,14 @@ export default function CategoryPicker({
         return cat.group_name ? `${cat.group_name} › ${cat.name}` : cat.name;
       }
     }
+    if (groupId) {
+      const grp = allGroups.find((g) => String(g.id) === String(groupId));
+      if (grp) {
+        return `All ${grp.name}`;
+      }
+    }
     return placeholder;
-  }, [transferAccountId, categoryId, accounts, allCats, placeholder]);
+  }, [transferAccountId, categoryId, groupId, accounts, allCats, allGroups, placeholder]);
 
   return (
     <>
@@ -428,7 +482,7 @@ export default function CategoryPicker({
           gap: 8,
           textAlign: 'left',
           cursor: 'pointer',
-          color: transferAccountId || categoryId ? 'var(--ink-primary)' : 'var(--ink-muted)',
+          color: transferAccountId || categoryId || groupId ? 'var(--ink-primary)' : 'var(--ink-muted)',
           ...(compact ? { padding: '6px 10px', fontSize: 13, minWidth: 130 } : {}),
         }}
       >
@@ -447,10 +501,12 @@ export default function CategoryPicker({
           accounts={accounts}
           excludeAccountId={excludeAccountId}
           categoryId={categoryId}
+          groupId={groupId}
           transferAccountId={transferAccountId}
           placeholder={placeholder}
           txContext={txContext}
           allowTransferAccounts={allowTransferAccounts}
+          allowGroupSelect={allowGroupSelect}
           showSuggestions={showSuggestions}
           zIndex={82}
           onSelect={onChange}
