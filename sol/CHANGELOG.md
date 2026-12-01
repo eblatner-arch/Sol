@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.35.10
+
+- **Month Stepper Restricted to Spending Plan & Recurring:** Removed the top-right month picker from **Home**, **Transactions**, and **Reports** so it only appears on **Spending Plan** and **Recurring** where a monthly selector makes sense.
+- **Unfiltered Transactions Ledger:** Removed automatic month filtering on **Transactions** (and the *Show all months* filter checkbox) so the ledger always shows your full transaction stream unless you explicitly filter by date range, search, account, or category.
+- **Standalone Reports Range Presets:** Anchored **Reports** directly to the current calendar month with **1M**, **Last Month**, **3M**, **6M**, **YTD**, and **1Y** range presets.
+
 ## 1.35.9
 
 - **Permanent Account Delete Button:** Added a **Delete** button directly on every account card in **Settings → Accounts** (including Plaid and closed accounts) so duplicate or unwanted accounts and their snapshots, transactions, and holdings can be permanently deleted from Sol.

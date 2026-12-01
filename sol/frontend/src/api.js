@@ -296,7 +296,7 @@ export const api = {
 
   prefetchBackground: (month) => {
     const tasks = [
-      () => api.getTransactions({ month, include_hidden: false, limit: 500 }),
+      () => api.getTransactions({ include_hidden: false, limit: 500 }),
       () => api.findDuplicates({}),
       () => api.getReports({ start_month: month, end_month: month, spending_filter: 'all' }),
       () => api.getInstitutions(),

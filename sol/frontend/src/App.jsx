@@ -21,7 +21,7 @@ function isStandalonePwa() {
   );
 }
 
-const MONTH_TABS = new Set(['dashboard', 'budget', 'recurring', 'transactions', 'reports']);
+const MONTH_TABS = new Set(['budget', 'recurring']);
 const ACCOUNT_HISTORY_META = {
   id: 'account_history',
   label: 'Balance History',

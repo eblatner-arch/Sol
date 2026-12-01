@@ -41,7 +41,6 @@ export default function TransactionsView({
   notify,
 }) {
   const confirm = useConfirm();
-  const [scopeAllMonths, setScopeAllMonths] = useState(Boolean(initialFilter.review_status));
   const [startDate, setStartDate] = useState(initialFilter.start_date || '');
   const [endDate, setEndDate] = useState(initialFilter.end_date || '');
   const [showDateStrip, setShowDateStrip] = useState(Boolean(initialFilter.start_date || initialFilter.end_date));
@@ -52,24 +51,20 @@ export default function TransactionsView({
   const [reviewStatus, setReviewStatus] = useState(initialFilter.review_status || '');
   const [includeHidden, setIncludeHidden] = useState(false);
 
-  const [txData, setTxData] = useState(() => {
-    const usingRange = Boolean(initialFilter.start_date || initialFilter.end_date);
-    const allM = Boolean(initialFilter.review_status);
-    return (
-      api.getCachedTransactions({
-        month: usingRange || allM ? '' : month,
-        start_date: initialFilter.start_date || '',
-        end_date: initialFilter.end_date || '',
-        search: initialFilter.search || '',
-        account_id: initialFilter.account_id || '',
-        category_id: initialFilter.category_id || '',
-        bucket: initialFilter.bucket || '',
-        review_status: initialFilter.review_status || '',
-        include_hidden: false,
-        limit: 500,
-      }) || { total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] }
-    );
-  });
+  const [txData, setTxData] = useState(() => (
+    api.getCachedTransactions({
+      month: '',
+      start_date: initialFilter.start_date || '',
+      end_date: initialFilter.end_date || '',
+      search: initialFilter.search || '',
+      account_id: initialFilter.account_id || '',
+      category_id: initialFilter.category_id || '',
+      bucket: initialFilter.bucket || '',
+      review_status: initialFilter.review_status || '',
+      include_hidden: false,
+      limit: 500,
+    }) || { total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] }
+  ));
   const [loading, setLoading] = useState(false);
 
   // Sheets & Modals
@@ -112,7 +107,7 @@ export default function TransactionsView({
 
   function buildFilterParams(extra = {}) {
     return {
-      month: hasDateRange || scopeAllMonths ? '' : month,
+      month: '',
       start_date: startDate || '',
       end_date: endDate || '',
       search,
@@ -157,10 +152,9 @@ export default function TransactionsView({
 
   useEffect(() => {
     let active = true;
-    const usingRange = Boolean(startDate || endDate);
     api
       .getTransactions({
-        month: usingRange || scopeAllMonths ? '' : month,
+        month: '',
         start_date: startDate || '',
         end_date: endDate || '',
         search,
@@ -180,7 +174,7 @@ export default function TransactionsView({
     return () => {
       active = false;
     };
-  }, [month, scopeAllMonths, startDate, endDate, search, accountId, categoryId, bucket, reviewStatus, includeHidden, notify, liveTick]);
+  }, [startDate, endDate, search, accountId, categoryId, bucket, reviewStatus, includeHidden, notify, liveTick]);
 
   useEffect(() => {
     let active = true;
@@ -307,7 +301,7 @@ export default function TransactionsView({
 
   async function handleReviewAll() {
     try {
-      const res = await api.reviewAllTransactions(scopeAllMonths || hasDateRange ? '' : month);
+      const res = await api.reviewAllTransactions('');
       notify(`Marked ${res.reviewed} transaction(s) reviewed`);
       await loadTransactions();
       if (onDataChanged) onDataChanged();
@@ -411,7 +405,6 @@ export default function TransactionsView({
     setBucket('');
     setReviewStatus('');
     setIncludeHidden(false);
-    setScopeAllMonths(false);
     setSelectedIds([]);
   }
 
@@ -421,8 +414,7 @@ export default function TransactionsView({
     (categoryId ? 1 : 0) +
     (bucket && bucket !== 'uncategorized' ? 1 : 0) +
     (hasDateRange ? 1 : 0) +
-    (includeHidden ? 1 : 0) +
-    (scopeAllMonths && !hasDateRange ? 1 : 0);
+    (includeHidden ? 1 : 0);
 
   const selectedAccountName = accountId ? accounts.find((a) => String(a.id) === String(accountId))?.name : '';
   const selectedCategoryName = categoryId
@@ -975,12 +967,6 @@ export default function TransactionsView({
             </div>
 
             <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', fontSize: 13.5 }}>
-              {!hasDateRange && (
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={scopeAllMonths} onChange={(e) => setScopeAllMonths(e.target.checked)} />
-                  Show all months
-                </label>
-              )}
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
                 <input type="checkbox" checked={includeHidden} onChange={(e) => setIncludeHidden(e.target.checked)} />
                 Include hidden

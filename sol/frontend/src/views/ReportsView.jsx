@@ -22,20 +22,28 @@ export default function ReportsView({
   const [accountId, setAccountId] = useState('');
   const [groupId, setGroupId] = useState('');
   const [selectedDonutGroup, setSelectedDonutGroup] = useState(null);
+  const now = new Date();
+  const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const lastMonth = shiftMonth(currentMonth, -1);
   const startMonth =
     rangePreset === '1m'
-      ? month
-      : rangePreset === '3m'
-        ? shiftMonth(month, -2)
-        : rangePreset === '6m'
-          ? shiftMonth(month, -5)
-          : shiftMonth(month, -11);
+      ? currentMonth
+      : rangePreset === 'last_m'
+        ? lastMonth
+        : rangePreset === '3m'
+          ? shiftMonth(currentMonth, -2)
+          : rangePreset === '6m'
+            ? shiftMonth(currentMonth, -5)
+            : rangePreset === 'ytd'
+              ? `${currentMonth.slice(0, 4)}-01`
+              : shiftMonth(currentMonth, -11);
+  const endMonth = rangePreset === 'last_m' ? lastMonth : currentMonth;
 
   const [report, setReport] = useState(
     () =>
       api.getCachedReports({
         start_month: startMonth,
-        end_month: month,
+        end_month: endMonth,
         spending_filter: spendingFilter,
         search,
         account_id: accountId,
@@ -48,7 +56,7 @@ export default function ReportsView({
     return api
       .getReports({
         start_month: startMonth,
-        end_month: month,
+        end_month: endMonth,
         spending_filter: spendingFilter,
         search,
         account_id: accountId,
@@ -75,7 +83,7 @@ export default function ReportsView({
     api
       .getReports({
         start_month: startMonth,
-        end_month: month,
+        end_month: endMonth,
         spending_filter: spendingFilter,
         search,
         account_id: accountId,
@@ -93,7 +101,7 @@ export default function ReportsView({
     return () => {
       active = false;
     };
-  }, [month, startMonth, spendingFilter, search, accountId, groupId, notify, liveTick]);
+  }, [endMonth, startMonth, spendingFilter, search, accountId, groupId, notify, liveTick]);
 
   if (!report) return null;
 
@@ -165,15 +173,17 @@ export default function ReportsView({
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-              Showing <strong>{startMonth === month ? month : `${startMonth} → ${month}`}</strong> · Includes Top Bills &amp; Subscriptions (unless hidden from Reports)
+              Showing <strong>{startMonth === endMonth ? endMonth : `${startMonth} → ${endMonth}`}</strong> · Includes Top Bills &amp; Subscriptions (unless hidden from Reports)
             </div>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <div className="segmented">
                 {[
                   ['1m', '1M'],
+                  ['last_m', 'Last Month'],
                   ['3m', '3M'],
                   ['6m', '6M'],
+                  ['ytd', 'YTD'],
                   ['12m', '1Y'],
                 ].map(([val, lbl]) => (
                   <button
