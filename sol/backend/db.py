@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS institutions (
     status TEXT DEFAULT 'ok',            -- 'ok' | 'needs_reauth' | 'error'
     last_error TEXT,
     last_synced_at TEXT,
+    plaid_last_update_at TEXT,
+    plaid_last_failed_at TEXT,
+    consent_expiration_time TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -150,6 +153,10 @@ CREATE TABLE IF NOT EXISTS transactions (
     split_parent_id INTEGER REFERENCES transactions(id) ON DELETE CASCADE,
     tags TEXT DEFAULT '',
     notes TEXT,
+    merchant_logo_url TEXT,
+    merchant_website TEXT,
+    counterparty_name TEXT,
+    payment_channel TEXT,
     raw_payload TEXT,                    -- Original JSON/CSV row for safe re-parsing
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
@@ -484,6 +491,9 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "institutions", "product_scope", "TEXT DEFAULT 'transactions'")
         _ensure_column(conn, "institutions", "logo_base64", "TEXT")
         _ensure_column(conn, "institutions", "primary_color", "TEXT")
+        _ensure_column(conn, "institutions", "plaid_last_update_at", "TEXT")
+        _ensure_column(conn, "institutions", "plaid_last_failed_at", "TEXT")
+        _ensure_column(conn, "institutions", "consent_expiration_time", "TEXT")
         _ensure_column(conn, "accounts", "official_name", "TEXT")
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")
@@ -528,6 +538,10 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "transactions", "is_split_parent", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "split_parent_id", "INTEGER REFERENCES transactions(id) ON DELETE CASCADE")
         _ensure_column(conn, "transactions", "tags", "TEXT DEFAULT ''")
+        _ensure_column(conn, "transactions", "merchant_logo_url", "TEXT")
+        _ensure_column(conn, "transactions", "merchant_website", "TEXT")
+        _ensure_column(conn, "transactions", "counterparty_name", "TEXT")
+        _ensure_column(conn, "transactions", "payment_channel", "TEXT")
         _ensure_column(conn, "rules", "set_is_bill", "INTEGER")
         _ensure_column(conn, "rules", "set_bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")
         _ensure_column(conn, "rules", "set_tags", "TEXT")

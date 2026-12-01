@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.35.0
+
+- **60-Minute Background Syncs for Daily Plaid Items ($0):** Added configurable `daily_sync_interval_minutes` (default **60 minutes**, selectable `30m / 60m / 2h / 4h / Nightly only` in **Settings → Accounts & Sync → API Keys & Schedule** and HAOS add-on options) so `daily` Plaid items refresh hourly in the background and push live SSE updates without touching `monthly`/`manual` 2FA institutions.
+- **Merchant Logos, Counterparties & Payment Channel ($0):** Extracted free `logo_url`, `website`, `counterparties[]` (e.g., `via DoorDash` / `via PayPal`), and `payment_channel` (`In Store` / `Online`) from `/transactions/sync` with startup backfill for existing Plaid rows, historical merchant-name logo propagation onto older CSV transactions, `onError` monogram fallbacks across **Transactions**, **Transaction Inspector**, and **Settings → Merchants**.
+- **Bank Sync Health & OAuth Consent Countdown ($0):** Added free `/item/get` polling during sync to track Plaid's `last_successful_update`, `last_failed_update`, and `consent_expiration_time`, surfacing **Bank updated** timestamps and consent countdown badges in **Settings → Accounts & Sync** plus a 14-day expiring-consent warning alert in the topbar bell.
+- **Credit Card Limits & Utilization Bars ($0):** Surfaced `credit_used` and `utilization_pct` from cached `/accounts/get` limits, adding a group utilization summary pill (`X% of $Yk`) and per-card 4px color-coded utilization bars in **Home → Accounts → Credit Cards** and **Settings → Accounts**.
+
 ## 1.34.1
 
 - Auto-created transfer counterparts (`manual_xfer_*`) now adopt Plaid's merchant name, raw description, and posted date when Plaid downloads the real transaction.

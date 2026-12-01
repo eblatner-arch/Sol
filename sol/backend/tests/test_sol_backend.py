@@ -3982,3 +3982,282 @@ def test_zillow_weekly_cadence_default_and_7_day_interval(tmp_path: Path, monkey
         assert r2[0]["status"] == "ok"
         assert calls["n"] == 2
 
+
+def test_plaid_item_get_allowed_and_paid_endpoints_still_blocked(tmp_path: Path):
+    settings = Settings(
+        database_path=str(tmp_path / "guardrail.db"),
+        secret_key_path=str(tmp_path / ".secret_key"),
+        plaid_client_id="cid",
+        plaid_secret="csec",
+        plaid_env="production",
+        sync_enabled=True,
+        sync_hour=3,
+        sync_minute=17,
+    )
+    plaid = PlaidProvider(settings=settings)
+    plaid._assert_endpoint_allowed("/item/get")
+    for blocked in (
+        "/accounts/balance/get",
+        "/transactions/refresh",
+        "/liabilities/get",
+        "/transactions/recurring/get",
+    ):
+        with pytest.raises(PlaidBillingGuardrailError):
+            plaid._assert_endpoint_allowed(blocked)
+
+
+def test_plaid_tx_metadata_extraction_backfill_and_csv_logo_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from sol.backend.main import _attach_tx_brand, _build_merchant_logo_map
+    from sol.backend.providers.plaid_provider import extract_plaid_tx_metadata
+    from sol.backend.sync_service import backfill_transaction_plaid_metadata
+
+    db_file = str(tmp_path / "tx_meta.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    sample_ptx = {
+        "transaction_id": "plaid_tx_wendys_1",
+        "account_id": "acct_1",
+        "date": "2026-11-10",
+        "amount": 14.25,
+        "name": "DD *DOORDASH WENDYS",
+        "merchant_name": "Wendy's",
+        "logo_url": None,
+        "website": None,
+        "payment_channel": "Online",
+        "counterparties": [
+            {"name": "DoorDash", "type": "marketplace", "logo_url": "https://cdn.plaid.com/doordash.png", "website": "https://doordash.com"},
+            {"name": "Wendy's", "type": "merchant", "logo_url": "https://cdn.plaid.com/wendys.png", "website": "https://wendys.com"},
+        ],
+    }
+    meta = extract_plaid_tx_metadata(sample_ptx, merchant_clean="Wendy's")
+    assert meta["merchant_logo_url"] == "https://cdn.plaid.com/wendys.png"
+    assert meta["merchant_website"] == "https://doordash.com"
+    assert meta["counterparty_name"] == "DoorDash"
+    assert meta["payment_channel"] == "online"
+
+    with get_db(db_file) as conn:
+        cur_inst = conn.execute("INSERT INTO institutions (provider, name, status) VALUES ('manual', 'Chase', 'ok')")
+        cur_acct = conn.execute(
+            "INSERT INTO accounts (institution_id, name, account_type) VALUES (?, 'Sapphire', 'credit')",
+            (int(cur_inst.lastrowid),),
+        )
+        acct_id = int(cur_acct.lastrowid)
+        # Existing Plaid row missing new metadata columns
+        conn.execute(
+            """
+            INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, raw_payload)
+            VALUES (?, 'plaid_tx_wendys_1', '2026-11-10', -14.25, 'DD *DOORDASH WENDYS', 'Wendy''s', ?)
+            """,
+            (acct_id, json.dumps(sample_ptx)),
+        )
+        # Older CSV row for the same merchant with no raw_payload
+        conn.execute(
+            """
+            INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, raw_payload)
+            VALUES (?, 'csv_wendys_old', '2025-05-01', -9.50, 'WENDYS #1234', 'Wendy''s', '')
+            """,
+            (acct_id,),
+        )
+        updated = backfill_transaction_plaid_metadata(conn)
+        assert updated == 1
+
+        logo_map = _build_merchant_logo_map(conn)
+        assert logo_map.get("wendy's") == "https://cdn.plaid.com/wendys.png"
+
+        old_csv_row = dict(
+            conn.execute("SELECT * FROM transactions WHERE external_tx_id = 'csv_wendys_old'").fetchone()
+        )
+        enriched = _attach_tx_brand(old_csv_row, logo_map=logo_map)
+        assert enriched["merchant_logo_url"] == "https://cdn.plaid.com/wendys.png"
+
+
+def test_plaid_item_status_persistence_and_consent_expiry_alert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime, timedelta, timezone
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.main import _collect_system_alerts
+    from sol.backend.providers.base import NormalizedAccount, ProviderSyncResult, SyncProvider
+    from sol.backend.sync_service import sync_single_institution
+
+    db_file = str(tmp_path / "item_status.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    exp_soon = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    class _MockItemStatusProvider(SyncProvider):
+        provider_name = "plaid"
+
+        def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+            return ProviderSyncResult(
+                accounts=[
+                    NormalizedAccount(
+                        external_account_id="ext_chase_1",
+                        name="Chase Checking",
+                        official_name="Chase Total Checking",
+                        mask="1234",
+                        account_type="checking",
+                        current_balance=2500.0,
+                    )
+                ],
+                next_cursor="cursor_next_1",
+                status="ok",
+                plaid_last_update_at="2026-11-30T10:00:00Z",
+                plaid_last_failed_at="2026-11-29T04:00:00Z",
+                consent_expiration_time=exp_soon,
+            )
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-token-123", key_file)
+        cur = conn.execute(
+            """
+            INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status)
+            VALUES ('plaid', 'item_chase_1', 'Chase', ?, 'ok')
+            """,
+            (enc,),
+        )
+        inst_id = int(cur.lastrowid)
+        res = sync_single_institution(conn, inst_id, provider=_MockItemStatusProvider(), force_write=True)
+        assert res["status"] == "ok"
+        assert res["plaid_last_update_at"] == "2026-11-30T10:00:00Z"
+        assert res["consent_expiration_time"] == exp_soon
+
+        row = conn.execute("SELECT * FROM institutions WHERE id = ?", (inst_id,)).fetchone()
+        assert row["plaid_last_update_at"] == "2026-11-30T10:00:00Z"
+        assert row["plaid_last_failed_at"] == "2026-11-29T04:00:00Z"
+        assert row["consent_expiration_time"] == exp_soon
+
+        alerts_pack = _collect_system_alerts(conn)
+        consent_alerts = [a for a in alerts_pack["alerts"] if a["id"] == f"plaid-consent-{inst_id}"]
+        assert len(consent_alerts) == 1
+        assert consent_alerts[0]["severity"] == "warning"
+        assert "Chase bank consent expires" in consent_alerts[0]["title"]
+
+
+def test_credit_card_utilization_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from sol.backend.main import _list_accounts_with_latest_balance
+
+    db_file = str(tmp_path / "credit_util.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        cur_cc = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Sapphire', 'credit')")
+        cc_id = int(cur_cc.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, available_balance, credit_limit, source)
+            VALUES (?, '2026-12-01', -1200.0, 8800.0, 10000.0, 'sync')
+            """,
+            (cc_id,),
+        )
+        cur_nolim = conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Amex Charge', 'credit')")
+        nolim_id = int(cur_nolim.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, available_balance, credit_limit, source)
+            VALUES (?, '2026-12-01', -500.0, NULL, NULL, 'sync')
+            """,
+            (nolim_id,),
+        )
+
+        accts = {a["id"]: a for a in _list_accounts_with_latest_balance(conn)}
+        assert accts[cc_id]["credit_used"] == 1200.0
+        assert accts[cc_id]["utilization_pct"] == 12.0
+        assert accts[nolim_id]["credit_used"] == 500.0
+        assert accts[nolim_id]["utilization_pct"] is None
+
+
+def test_sync_all_institutions_daily_only_and_interval_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from sol.backend.config import get_settings
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.providers.base import NormalizedAccount, ProviderSyncResult, SyncProvider
+    from sol.backend.sync_service import sync_all_institutions
+
+    db_file = str(tmp_path / "daily_all.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    # Verify config clamping preserves 0 and clamps non-zero to 15..1440
+    monkeypatch.setenv("DAILY_SYNC_INTERVAL_MINUTES", "0")
+    assert get_settings(db_file).daily_sync_interval_minutes == 0
+    monkeypatch.setenv("DAILY_SYNC_INTERVAL_MINUTES", "5")
+    assert get_settings(db_file).daily_sync_interval_minutes == 15
+    monkeypatch.setenv("DAILY_SYNC_INTERVAL_MINUTES", "60")
+    assert get_settings(db_file).daily_sync_interval_minutes == 60
+
+    called_tokens = []
+
+    class _TrackingProvider(SyncProvider):
+        provider_name = "plaid"
+
+        def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+            called_tokens.append(decrypted_credential)
+            return ProviderSyncResult(
+                accounts=[
+                    NormalizedAccount(
+                        external_account_id=f"ext_{decrypted_credential}",
+                        name="Daily Checking",
+                        official_name="Daily Checking",
+                        mask="1111",
+                        account_type="checking",
+                        current_balance=1000.0,
+                    )
+                ],
+                status="ok",
+            )
+
+    with get_db(db_file) as conn:
+        enc_daily = encrypt_secret("tok_daily", key_file)
+        enc_monthly = encrypt_secret("tok_monthly", key_file)
+        enc_manual = encrypt_secret("tok_manual", key_file)
+
+        i_daily = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_d', 'Daily Bank', ?, 'ok')",
+                (enc_daily,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_tok_daily', 'Daily Checking', 'checking', 'daily')",
+            (i_daily,),
+        )
+
+        i_monthly = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_m', 'Vanguard', ?, 'ok')",
+                (enc_monthly,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_tok_monthly', '401k', 'investment', 'monthly')",
+            (i_monthly,),
+        )
+
+        i_manual = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_man', 'Paused Bank', ?, 'ok')",
+                (enc_manual,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_tok_manual', 'Savings', 'savings', 'manual')",
+            (i_manual,),
+        )
+
+        results = sync_all_institutions(conn, provider=_TrackingProvider(), force_write=False, daily_only=True)
+        by_id = {r["institution_id"]: r for r in results}
+        assert by_id[i_daily]["status"] == "ok"
+        assert by_id[i_monthly]["status"] == "skipped_cadence"
+        assert by_id[i_manual]["status"] == "skipped_cadence"
+        assert called_tokens == ["tok_daily"]
+
+

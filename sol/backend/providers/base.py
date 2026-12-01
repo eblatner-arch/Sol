@@ -25,6 +25,10 @@ class NormalizedTransaction:
     merchant_clean: Optional[str] = None
     is_pending: bool = False
     pending_external_tx_id: Optional[str] = None
+    merchant_logo_url: Optional[str] = None
+    merchant_website: Optional[str] = None
+    counterparty_name: Optional[str] = None
+    payment_channel: Optional[str] = None
     raw_payload: str = "{}"
 
 
@@ -37,6 +41,9 @@ class ProviderSyncResult:
     next_cursor: Optional[str] = None
     status: str = "ok"  # 'ok' | 'needs_reauth' | 'error'
     error_message: Optional[str] = None
+    plaid_last_update_at: Optional[str] = None
+    plaid_last_failed_at: Optional[str] = None
+    consent_expiration_time: Optional[str] = None
 
 
 class SyncProvider(ABC):

@@ -1206,6 +1206,8 @@ def get_balance_history(
             i.logo_base64 AS institution_logo,
             i.primary_color AS institution_color,
             ab.current_balance AS current_balance,
+            ab.available_balance AS available_balance,
+            ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,
             ab.source AS latest_balance_source,
             (SELECT COUNT(*) FROM account_balances ab_c WHERE ab_c.account_id = a.id) AS snapshot_count

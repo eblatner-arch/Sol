@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatMoney } from '../api';
+import { getMerchantAvatar } from '../categoryMeta';
 import AccountPicker from './AccountPicker';
 import CategoryPicker from './CategoryPicker';
 import { useConfirm } from './ConfirmDialog';
@@ -25,6 +26,21 @@ export default function TransactionInspector({
   const [mode, setMode] = useState(initialMode);
   const [merchantSummary, setMerchantSummary] = useState(null);
   const [transferCandidates, setTransferCandidates] = useState([]);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [tx.merchant_logo_url]);
+
+  const avatar = getMerchantAvatar(tx);
+  const channelLabel =
+    tx.payment_channel === 'in store'
+      ? 'In Store'
+      : tx.payment_channel === 'online'
+        ? 'Online'
+        : tx.payment_channel === 'other'
+          ? 'Other'
+          : null;
 
   const origClean = tx.merchant_clean || tx.merchant_raw || '';
   const [draft, setDraft] = useState({
@@ -300,11 +316,48 @@ export default function TransactionInspector({
       onClose={onClose}
       maxWidth={560}
       title={
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {tx.merchant_logo_url && !imgFailed ? (
+            <img
+              src={tx.merchant_logo_url}
+              alt={origClean || 'Merchant'}
+              onError={() => setImgFailed(true)}
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 10,
+                background: '#ffffff',
+                objectFit: 'contain',
+                padding: 3,
+                border: '1px solid var(--border-hairline)',
+                flexShrink: 0,
+              }}
+            />
+          ) : (
+            <span
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 10,
+                background: avatar.color,
+                color: '#ffffff',
+                fontWeight: 800,
+                fontSize: avatar.badge.length > 2 ? 10 : 12,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              {avatar.badge}
+            </span>
+          )}
           <span className={`num ${tx.amount > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 22, fontWeight: 800 }}>
             {formatMoney(tx.amount, { signed: tx.amount > 0 })}
           </span>
           {tx.transfer_peer_tx_id && <span className="badge badge-flex">⇄ Transfer</span>}
+          {tx.counterparty_name && <span className="badge badge-neutral">via {tx.counterparty_name}</span>}
+          {channelLabel && <span className="badge badge-neutral">{channelLabel}</span>}
         </span>
       }
       subtitle={`${tx.tx_date} · ${tx.account_name}${tx.merchant_raw ? ` · ${tx.merchant_raw}` : ''}`}

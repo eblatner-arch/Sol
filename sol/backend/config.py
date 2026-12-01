@@ -46,12 +46,13 @@ def _load_db_app_settings(db_path: str) -> Dict[str, str]:
 class Settings:
     database_path: str
     secret_key_path: str
-    plaid_client_id: str
-    plaid_secret: str
-    plaid_env: str  # 'production' | 'sandbox'
-    sync_enabled: bool
-    sync_hour: int
-    sync_minute: int
+    plaid_client_id: str = ""
+    plaid_secret: str = ""
+    plaid_env: str = "production"  # 'production' | 'sandbox'
+    sync_enabled: bool = True
+    sync_hour: int = 3
+    sync_minute: int = 17
+    daily_sync_interval_minutes: int = 60
     plaid_trial_item_cap: int = 10
     plaid_redirect_uri: str = ""
     google_client_id: str = ""
@@ -143,6 +144,16 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         or db_cfg.get("sync_minute")
         or ha_opts.get("sync_minute", 17)
     )
+    raw_daily_interval: Any = os.environ.get("DAILY_SYNC_INTERVAL_MINUTES")
+    if raw_daily_interval is None or str(raw_daily_interval).strip() == "":
+        raw_daily_interval = db_cfg.get("daily_sync_interval_minutes")
+    if raw_daily_interval is None or str(raw_daily_interval).strip() == "":
+        raw_daily_interval = ha_opts.get("daily_sync_interval_minutes", 60)
+    try:
+        parsed_daily = int(raw_daily_interval)
+        daily_sync_interval_minutes = 0 if parsed_daily <= 0 else max(15, min(1440, parsed_daily))
+    except (TypeError, ValueError):
+        daily_sync_interval_minutes = 60
     raw_trial_cap: Any = os.environ.get("PLAID_TRIAL_ITEM_CAP")
     if raw_trial_cap is None or str(raw_trial_cap).strip() == "":
         raw_trial_cap = db_cfg.get("plaid_trial_item_cap")
@@ -219,6 +230,7 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
         sync_enabled=sync_enabled,
         sync_hour=max(0, min(23, sync_hour)),
         sync_minute=max(0, min(59, sync_minute)),
+        daily_sync_interval_minutes=daily_sync_interval_minutes,
         plaid_trial_item_cap=trial_cap,
         plaid_redirect_uri=plaid_redirect_uri,
         google_client_id=google_client_id,

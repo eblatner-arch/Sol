@@ -429,6 +429,24 @@ export default function DashboardView({
                   const isInvestmentGroup = groupTitle === 'Investments & Retirement';
                   const isRealEstateGroup = groupTitle === 'Real Estate & Assets';
                   const isLoansGroup = groupTitle === 'Loans & Mortgages';
+                  const isCreditGroup = groupTitle === 'Credit Cards';
+                  const creditLimitCards = isCreditGroup
+                    ? list.filter((a) => Number(a.credit_limit) > 0)
+                    : [];
+                  const totalCreditLimit = creditLimitCards.reduce(
+                    (acc, a) => acc + Number(a.credit_limit || 0),
+                    0
+                  );
+                  const totalCreditUsed = creditLimitCards.reduce(
+                    (acc, a) => acc + Number(a.credit_used ?? Math.max(0, -Number(a.current_balance || 0))),
+                    0
+                  );
+                  const groupUtilPct =
+                    totalCreditLimit > 0 ? Math.round((totalCreditUsed / totalCreditLimit) * 100) : null;
+                  const compactLimitLabel =
+                    totalCreditLimit >= 1000
+                      ? `$${totalCreditLimit >= 10000 ? Math.round(totalCreditLimit / 1000) : (totalCreditLimit / 1000).toFixed(1).replace(/\.0$/, '')}k`
+                      : formatMoney(totalCreditLimit, { decimals: 0 });
                   const showGroupGraph =
                     !reorderMode && (isInvestmentGroup || isRealEstateGroup || isLoansGroup);
 
@@ -484,9 +502,19 @@ export default function DashboardView({
                             </button>
                           </div>
                         ) : (
-                          <span className="num" style={{ color: 'var(--ink-primary)' }}>
-                            {formatMoney(sum, { decimals: 0 })}
-                          </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            {isCreditGroup && groupUtilPct !== null && (
+                              <span
+                                className="badge badge-neutral num"
+                                style={{ fontSize: 10.5, padding: '1px 7px', fontWeight: 700 }}
+                              >
+                                {groupUtilPct}% of {compactLimitLabel}
+                              </span>
+                            )}
+                            <span className="num" style={{ color: 'var(--ink-primary)' }}>
+                              {formatMoney(sum, { decimals: 0 })}
+                            </span>
+                          </div>
                         )}
                       </div>
                       {list.map((acct, acctIdx) => {
@@ -553,6 +581,45 @@ export default function DashboardView({
                               <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
                                 {acct.zillow_zpid ? 'Zillow' : acct.institution_name || 'Manual'} · {acct.sync_cadence}
                               </div>
+                              {isCreditGroup && Number(acct.credit_limit) > 0 && (() => {
+                                const limit = Number(acct.credit_limit);
+                                const used = Number(acct.credit_used ?? Math.max(0, -Number(acct.current_balance || 0)));
+                                const pct = acct.utilization_pct !== null && acct.utilization_pct !== undefined
+                                  ? Number(acct.utilization_pct)
+                                  : Math.round((used / limit) * 1000) / 10;
+                                const barColor =
+                                  pct >= 70
+                                    ? 'var(--accent-danger)'
+                                    : pct >= 30
+                                      ? '#d97706'
+                                      : 'var(--accent-income)';
+                                return (
+                                  <div style={{ marginTop: 5 }}>
+                                    <div
+                                      style={{
+                                        height: 4,
+                                        width: '100%',
+                                        maxWidth: 190,
+                                        borderRadius: 99,
+                                        background: 'var(--border-hairline)',
+                                        overflow: 'hidden',
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          height: '100%',
+                                          width: `${Math.min(100, Math.max(0, pct))}%`,
+                                          background: barColor,
+                                          borderRadius: 99,
+                                        }}
+                                      />
+                                    </div>
+                                    <div className="num" style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>
+                                      {formatMoney(used, { decimals: 0 })} / {formatMoney(limit, { decimals: 0 })} · {Math.round(pct)}%
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </div>
                             <span className={`num ${Number(acct.current_balance || 0) >= 0 ? 'amt-positive' : ''}`} style={{ fontWeight: 700, flexShrink: 0 }}>
                               {acct.current_balance !== null && acct.current_balance !== undefined

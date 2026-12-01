@@ -31,6 +31,7 @@ ALLOWED_PLAID_ENDPOINTS = frozenset(
     {
         "/link/token/create",
         "/item/public_token/exchange",
+        "/item/get",                # Free ($0) endpoint for sync health & OAuth consent expiration
         "/transactions/sync",
         "/investments/holdings/get",
         "/accounts/get",
@@ -94,6 +95,92 @@ def normalize_plaid_tx_amount(plaid_amount: float) -> float:
     # Sol convention: negative = outflow/expense, positive = inflow/deposit!
     flipped = round(-float(plaid_amount), 2)
     return 0.0 if flipped == 0.0 else flipped
+
+
+_INTERMEDIARY_COUNTERPARTY_TYPES = frozenset(
+    {"marketplace", "payment_app", "payment_terminal", "financial_institution"}
+)
+
+
+def extract_plaid_tx_metadata(
+    raw_payload: Any,
+    merchant_clean: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """
+    Extracts free ($0) merchant logo URL, website, intermediary counterparty
+    (e.g. DoorDash, PayPal, Square), and payment_channel from a Plaid transaction payload.
+    """
+    empty: Dict[str, Optional[str]] = {
+        "merchant_logo_url": None,
+        "merchant_website": None,
+        "counterparty_name": None,
+        "payment_channel": None,
+    }
+    if not raw_payload:
+        return empty
+    ptx: Any = raw_payload
+    if isinstance(raw_payload, str):
+        stripped = raw_payload.strip()
+        if not stripped.startswith("{"):
+            return empty
+        try:
+            ptx = json.loads(stripped)
+        except Exception:
+            return empty
+    if not isinstance(ptx, dict):
+        return empty
+
+    counterparties = [
+        cp for cp in (ptx.get("counterparties") or []) if isinstance(cp, dict)
+    ]
+
+    logo_url = (ptx.get("logo_url") or "").strip() or None
+    if not logo_url:
+        for cp in counterparties:
+            if (cp.get("type") or "").strip().lower() == "merchant":
+                cp_logo = (cp.get("logo_url") or "").strip()
+                if cp_logo:
+                    logo_url = cp_logo
+                    break
+    if not logo_url:
+        for cp in counterparties:
+            cp_logo = (cp.get("logo_url") or "").strip()
+            if cp_logo:
+                logo_url = cp_logo
+                break
+
+    website = (ptx.get("website") or "").strip() or None
+    if not website:
+        for cp in counterparties:
+            cp_site = (cp.get("website") or "").strip()
+            if cp_site:
+                website = cp_site
+                break
+
+    merchant_ref = (
+        merchant_clean
+        or ptx.get("merchant_name")
+        or ptx.get("name")
+        or ""
+    ).strip().lower()
+    counterparty_name: Optional[str] = None
+    for cp in counterparties:
+        cp_type = (cp.get("type") or "").strip().lower()
+        cp_name = (cp.get("name") or "").strip()
+        if cp_type in _INTERMEDIARY_COUNTERPARTY_TYPES and cp_name:
+            if not merchant_ref or cp_name.lower() not in merchant_ref:
+                counterparty_name = cp_name
+                break
+
+    raw_channel = (ptx.get("payment_channel") or "").strip().lower()
+    payment_channel = raw_channel or None
+
+    return {
+        "merchant_logo_url": logo_url,
+        "merchant_website": website,
+        "counterparty_name": counterparty_name,
+        "payment_channel": payment_channel,
+    }
 
 
 class PlaidProvider(SyncProvider):
@@ -291,6 +378,24 @@ class PlaidProvider(SyncProvider):
             "plaid_institution_id": resolved_id,
         }
 
+    def fetch_item_status(self, access_token: str, product_scope: str = "transactions") -> Dict[str, Optional[str]]:
+        """
+        Calls FREE /item/get ($0) to read Plaid's last successful/failed bank update
+        timestamps and OAuth consent_expiration_time.
+        """
+        resp = self._post("/item/get", {"access_token": access_token})
+        item = resp.get("item") or {}
+        status_block = resp.get("status") or {}
+        scope_key = "investments" if product_scope == "investments" else "transactions"
+        prod_status = status_block.get(scope_key) or status_block.get("transactions") or {}
+        if not isinstance(prod_status, dict):
+            prod_status = {}
+        return {
+            "plaid_last_update_at": (prod_status.get("last_successful_update") or "").strip() or None,
+            "plaid_last_failed_at": (prod_status.get("last_failed_update") or "").strip() or None,
+            "consent_expiration_time": (item.get("consent_expiration_time") or "").strip() or None,
+        }
+
     def fetch_free_accounts(self, access_token: str) -> List[NormalizedAccount]:
         """
         Calls FREE /accounts/get ($0) to read cached daily balances.
@@ -363,6 +468,7 @@ class PlaidProvider(SyncProvider):
             tx_date = ptx["date"]
         merchant_raw = ptx.get("name") or ptx.get("merchant_name") or "Unknown"
         merchant_clean = ptx.get("merchant_name") or merchant_raw
+        meta = extract_plaid_tx_metadata(ptx, merchant_clean=merchant_clean)
         return NormalizedTransaction(
             external_tx_id=ptx["transaction_id"],
             external_account_id=ptx["account_id"],
@@ -372,6 +478,10 @@ class PlaidProvider(SyncProvider):
             merchant_clean=merchant_clean,
             is_pending=bool(ptx.get("pending", False)),
             pending_external_tx_id=ptx.get("pending_transaction_id"),
+            merchant_logo_url=meta["merchant_logo_url"],
+            merchant_website=meta["merchant_website"],
+            counterparty_name=meta["counterparty_name"],
+            payment_channel=meta["payment_channel"],
             raw_payload=json.dumps(ptx, ensure_ascii=False),
         )
 
@@ -382,6 +492,14 @@ class PlaidProvider(SyncProvider):
         product_scope: str = "transactions",
     ) -> ProviderSyncResult:
         try:
+            item_status: Dict[str, Optional[str]] = {}
+            try:
+                item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
+            except PlaidBillingGuardrailError:
+                raise
+            except Exception:
+                item_status = {}
+
             if product_scope == "investments":
                 accounts = self.fetch_investment_holdings_accounts(decrypted_credential)
                 return ProviderSyncResult(
@@ -391,6 +509,9 @@ class PlaidProvider(SyncProvider):
                     removed_external_tx_ids=[],
                     next_cursor=sync_cursor,
                     status="ok",
+                    plaid_last_update_at=item_status.get("plaid_last_update_at"),
+                    plaid_last_failed_at=item_status.get("plaid_last_failed_at"),
+                    consent_expiration_time=item_status.get("consent_expiration_time"),
                 )
 
             # Free cached account balances via /accounts/get ($0)
@@ -430,6 +551,9 @@ class PlaidProvider(SyncProvider):
                 removed_external_tx_ids=removed_ids,
                 next_cursor=cursor,
                 status="ok",
+                plaid_last_update_at=item_status.get("plaid_last_update_at"),
+                plaid_last_failed_at=item_status.get("plaid_last_failed_at"),
+                consent_expiration_time=item_status.get("consent_expiration_time"),
             )
         except PlaidApiError as exc:
             status = "needs_reauth" if exc.error_code in REAUTH_ERROR_CODES else "error"

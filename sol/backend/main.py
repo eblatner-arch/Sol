@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
@@ -94,6 +94,7 @@ from .rules import (
 )
 from .smart_enrichment import resolve_merchant_brand
 from .sync_service import (
+    backfill_transaction_plaid_metadata,
     disconnect_plaid_institution,
     get_plaid_trial_slot_status,
     link_plaid_institution,
@@ -191,8 +192,14 @@ async def lifespan(app: FastAPI):
     with get_db() as conn:
         normalize_linked_transfer_categories(conn)
         backfill_linked_transfer_accounts(conn)
+        backfill_transaction_plaid_metadata(conn)
     stop_event = asyncio.Event()
-    scheduler_task = asyncio.create_task(nightly_sync_scheduler_loop(stop_event))
+    scheduler_task = asyncio.create_task(
+        nightly_sync_scheduler_loop(
+            stop_event,
+            on_data_changed=lambda: publish_data_changed(source="plaid_sync", detail="hourly"),
+        )
+    )
     logo_task = asyncio.create_task(_startup_backfill_institution_logos())
     try:
         yield
@@ -209,7 +216,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.34.1",
+    version="1.35.0",
     lifespan=lifespan,
 )
 
@@ -575,6 +582,7 @@ class PlaidSettingsPayload(BaseModel):
     sync_enabled: Optional[bool] = None
     sync_hour: Optional[int] = Field(default=None, ge=0, le=23)
     sync_minute: Optional[int] = Field(default=None, ge=0, le=59)
+    daily_sync_interval_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
 
 
 class PlaidLinkTokenRequest(BaseModel):
@@ -605,10 +613,37 @@ class SyncRunRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Helper Queries & Brand Enrichment
 # ---------------------------------------------------------------------------
-def _attach_tx_brand(tx_dict: Dict[str, Any]) -> Dict[str, Any]:
-    brand = resolve_merchant_brand(tx_dict.get("merchant_clean") or tx_dict.get("merchant_raw") or "")
+def _build_merchant_logo_map(conn: sqlite3.Connection) -> Dict[str, str]:
+    rows = conn.execute(
+        """
+        SELECT lower(TRIM(merchant_clean)) AS merchant_key, merchant_logo_url
+        FROM transactions
+        WHERE COALESCE(TRIM(merchant_clean), '') != ''
+          AND COALESCE(TRIM(merchant_logo_url), '') != ''
+        ORDER BY tx_date DESC, id DESC
+        """
+    ).fetchall()
+    logo_map: Dict[str, str] = {}
+    for r in rows:
+        key = r["merchant_key"]
+        if key and key not in logo_map:
+            logo_map[key] = r["merchant_logo_url"]
+    return logo_map
+
+
+def _attach_tx_brand(tx_dict: Dict[str, Any], logo_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    merchant_label = tx_dict.get("merchant_clean") or tx_dict.get("merchant_raw") or ""
+    brand = resolve_merchant_brand(merchant_label)
     tx_dict["brand_badge"] = brand["badge"]
     tx_dict["brand_color"] = brand["color"]
+    own_logo = (tx_dict.get("merchant_logo_url") or "").strip()
+    if own_logo:
+        tx_dict["merchant_logo_url"] = own_logo
+    elif logo_map:
+        key = (tx_dict.get("merchant_clean") or tx_dict.get("merchant_raw") or "").strip().lower()
+        tx_dict["merchant_logo_url"] = logo_map.get(key)
+    else:
+        tx_dict["merchant_logo_url"] = None
     return tx_dict
 
 
@@ -623,6 +658,9 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             i.primary_color AS institution_color,
             i.status AS institution_status,
             i.last_error AS institution_error,
+            i.plaid_last_update_at AS plaid_last_update_at,
+            i.plaid_last_failed_at AS plaid_last_failed_at,
+            i.consent_expiration_time AS consent_expiration_time,
             ab.current_balance AS current_balance,
             ab.available_balance AS available_balance,
             ab.credit_limit AS credit_limit,
@@ -646,6 +684,15 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
     for r in rows:
         item = dict(r)
         item["property_meta"] = parse_property_meta(item.get("property_meta"))
+        if (item.get("account_type") or "").lower() == "credit":
+            credit_used = round(max(0.0, -float(item.get("current_balance") or 0.0)), 2)
+            item["credit_used"] = credit_used
+            limit_val = item.get("credit_limit")
+            item["utilization_pct"] = (
+                round((credit_used / float(limit_val)) * 100.0, 1)
+                if limit_val is not None and float(limit_val) > 0
+                else None
+            )
         out.append(item)
     return out
 
@@ -657,7 +704,9 @@ def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
             """
             SELECT id, provider, name, external_item_id, plaid_institution_id, product_scope,
                    logo_base64, primary_color,
-                   status, last_error, last_synced_at, created_at
+                   status, last_error, last_synced_at,
+                   plaid_last_update_at, plaid_last_failed_at, consent_expiration_time,
+                   created_at
             FROM institutions
             ORDER BY id ASC
             """
@@ -824,6 +873,58 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
                 "dismissible": True,
             }
         )
+
+    consent_rows = conn.execute(
+        """
+        SELECT i.id, i.name, i.consent_expiration_time
+        FROM institutions i
+        WHERE i.provider = 'plaid'
+          AND COALESCE(TRIM(i.consent_expiration_time), '') != ''
+          AND (
+              NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id)
+              OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
+          )
+        ORDER BY i.id ASC
+        """
+    ).fetchall()
+    now_utc = datetime.now(timezone.utc)
+    for crow in consent_rows:
+        raw_exp = (crow["consent_expiration_time"] or "").strip()
+        try:
+            exp_dt = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            exp_dt = exp_dt.astimezone(timezone.utc)
+        except Exception:
+            continue
+        days_left = int((exp_dt - now_utc).total_seconds() // 86400)
+        if days_left <= 14:
+            if days_left < 0:
+                title = f"{crow['name']} bank consent has expired"
+            elif days_left == 0:
+                title = f"{crow['name']} bank consent expires today"
+            elif days_left == 1:
+                title = f"{crow['name']} bank consent expires in 1 day"
+            else:
+                title = f"{crow['name']} bank consent expires in {days_left} days"
+            alerts.append(
+                {
+                    "id": f"plaid-consent-{crow['id']}",
+                    "source": "plaid",
+                    "source_label": "Plaid",
+                    "severity": "warning",
+                    "title": title,
+                    "detail": (
+                        f"Consent expires on {exp_dt.strftime('%Y-%m-%d')} UTC. "
+                        "Reconnect via Plaid Update Mode before syncing stops."
+                    ),
+                    "action_label": "Reconnect in Accounts & Sync",
+                    "action_tab": "settings",
+                    "action_subtab": "plaid",
+                    "dismissible": False,
+                    "institution_id": int(crow["id"]),
+                }
+            )
 
     # 2. RapidAPI / Zillow property alerts + global RapidAPI error
     zillow_rows = conn.execute(
@@ -1040,6 +1141,7 @@ def api_dashboard(month: Optional[str] = Query(default=None)):
         net_worth = get_net_worth_history(conn)
         accounts = _list_accounts_with_latest_balance(conn)
         account_group_order = _get_account_group_order(conn)
+        logo_map = _build_merchant_logo_map(conn)
         recent_rows = conn.execute(
             f"""
             {TX_JOINED_SELECT}
@@ -1079,8 +1181,8 @@ def api_dashboard(month: Optional[str] = Query(default=None)):
         "net_worth": net_worth,
         "accounts": accounts,
         "account_group_order": account_group_order,
-        "recent_transactions": [_attach_tx_brand(dict(r)) for r in recent_rows],
-        "needs_review_transactions": [_attach_tx_brand(dict(r)) for r in needs_review_rows],
+        "recent_transactions": [_attach_tx_brand(dict(r), logo_map=logo_map) for r in recent_rows],
+        "needs_review_transactions": [_attach_tx_brand(dict(r), logo_map=logo_map) for r in needs_review_rows],
         "needs_review_count": int(needs_review_total),
     }
 
@@ -1120,6 +1222,7 @@ def api_list_institutions():
         "sync_enabled": settings.sync_enabled,
         "sync_hour": settings.sync_hour,
         "sync_minute": settings.sync_minute,
+        "daily_sync_interval_minutes": settings.daily_sync_interval_minutes,
         "plaid_trial_slots": slots,
         "institutions": health["institutions"],
         "sync_logs": logs,
@@ -1153,6 +1256,10 @@ def api_save_plaid_settings(payload: PlaidSettingsPayload):
             _upsert_app_setting(conn, "sync_hour", str(payload.sync_hour))
         if payload.sync_minute is not None:
             _upsert_app_setting(conn, "sync_minute", str(payload.sync_minute))
+        if payload.daily_sync_interval_minutes is not None:
+            raw_iv = int(payload.daily_sync_interval_minutes)
+            clamped_iv = 0 if raw_iv <= 0 else max(15, min(1440, raw_iv))
+            _upsert_app_setting(conn, "daily_sync_interval_minutes", str(clamped_iv))
         _upsert_app_setting(conn, "plaid_last_error", "")
     updated = get_settings()
     return {
@@ -1160,6 +1267,7 @@ def api_save_plaid_settings(payload: PlaidSettingsPayload):
         "plaid_configured": bool(updated.plaid_client_id and updated.plaid_secret),
         "plaid_env": updated.plaid_env,
         "sync_schedule": f"{updated.sync_hour:02d}:{updated.sync_minute:02d}",
+        "daily_sync_interval_minutes": updated.daily_sync_interval_minutes,
     }
 
 
@@ -3103,12 +3211,13 @@ def api_list_transactions(
                 params,
             ).fetchall()
             matching_ids = [int(r["id"]) for r in id_rows]
+        logo_map = _build_merchant_logo_map(conn)
 
     out = {
         "total_count": int(stats["cnt"]),
         "needs_review_count": int(stats["unreviewed_cnt"] or 0),
         "net_sum": round(float(stats["net_sum"]), 2),
-        "transactions": [_attach_tx_brand(dict(r)) for r in rows],
+        "transactions": [_attach_tx_brand(dict(r), logo_map=logo_map) for r in rows],
     }
     if matching_ids is not None:
         out["matching_ids"] = matching_ids
@@ -3651,12 +3760,14 @@ def api_list_merchants():
             LIMIT 200
             """
         ).fetchall()
+        logo_map = _build_merchant_logo_map(conn)
     out = []
     for r in rows:
         d = dict(r)
         brand = resolve_merchant_brand(d["merchant"])
         d["brand_badge"] = brand["badge"]
         d["brand_color"] = brand["color"]
+        d["merchant_logo_url"] = logo_map.get((d["merchant"] or "").strip().lower())
         out.append(d)
     return {"merchants": out}
 
@@ -3960,7 +4071,8 @@ def api_reports(
             group_id=group_id,
             category_id=category_id,
         )
-    rep["matching_transactions"] = [_attach_tx_brand(tx) for tx in rep.get("matching_transactions", [])]
+        logo_map = _build_merchant_logo_map(conn)
+    rep["matching_transactions"] = [_attach_tx_brand(tx, logo_map=logo_map) for tx in rep.get("matching_transactions", [])]
     return rep
 
 

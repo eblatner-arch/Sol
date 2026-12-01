@@ -1,8 +1,8 @@
 import asyncio
 import logging
 import sqlite3
-from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional
 
 from .config import get_settings
 from .crypto import decrypt_secret, encrypt_secret
@@ -14,7 +14,7 @@ from .dedup_service import (
     lookup_alias,
 )
 from .providers.base import NormalizedTransaction, SyncProvider
-from .providers.plaid_provider import PlaidProvider
+from .providers.plaid_provider import PlaidProvider, extract_plaid_tx_metadata
 from .rules import evaluate_transaction_enrichment
 
 logger = logging.getLogger("sol.sync")
@@ -392,6 +392,10 @@ def _upsert_synced_transaction(
                 amount = ?,
                 is_pending = ?,
                 merchant_raw = ?,
+                merchant_logo_url = COALESCE(?, merchant_logo_url),
+                merchant_website = COALESCE(?, merchant_website),
+                counterparty_name = COALESCE(?, counterparty_name),
+                payment_channel = COALESCE(?, payment_channel),
                 raw_payload = ?
             WHERE id = ?
             """,
@@ -400,6 +404,10 @@ def _upsert_synced_transaction(
                 ntx.amount,
                 1 if ntx.is_pending else 0,
                 ntx.merchant_raw,
+                ntx.merchant_logo_url,
+                ntx.merchant_website,
+                ntx.counterparty_name,
+                ntx.payment_channel,
                 ntx.raw_payload,
                 existing["id"],
             ),
@@ -438,6 +446,10 @@ def _upsert_synced_transaction(
                     WHEN (? AND NOT ?) OR merchant_clean IS NULL OR TRIM(merchant_clean) = '' THEN ?
                     ELSE merchant_clean
                 END,
+                merchant_logo_url = COALESCE(?, merchant_logo_url),
+                merchant_website = COALESCE(?, merchant_website),
+                counterparty_name = COALESCE(?, counterparty_name),
+                payment_channel = COALESCE(?, payment_channel),
                 raw_payload = CASE WHEN ? AND ? IS NOT NULL THEN ? ELSE COALESCE(raw_payload, ?) END
             WHERE id = ?
             """,
@@ -452,6 +464,10 @@ def _upsert_synced_transaction(
                 1 if is_manual_xfer else 0,
                 1 if is_reviewed else 0,
                 ntx.merchant_clean or ntx.merchant_raw,
+                ntx.merchant_logo_url,
+                ntx.merchant_website,
+                ntx.counterparty_name,
+                ntx.payment_channel,
                 1 if is_manual_xfer else 0,
                 ntx.raw_payload,
                 ntx.raw_payload,
@@ -512,8 +528,10 @@ def _upsert_synced_transaction(
             is_bill, bill_id, is_pending, is_reviewed,
             is_transfer, transfer_unlinked, is_hidden,
             exclude_from_budget, exclude_from_reports,
-            tags, notes, raw_payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            tags, notes,
+            merchant_logo_url, merchant_website, counterparty_name, payment_channel,
+            raw_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             account_id,
@@ -535,12 +553,54 @@ def _upsert_synced_transaction(
             candidate["exclude_from_reports"],
             candidate["tags"],
             candidate["notes"],
+            ntx.merchant_logo_url,
+            ntx.merchant_website,
+            ntx.counterparty_name,
+            ntx.payment_channel,
             ntx.raw_payload,
         ),
     )
     for al in inherited_aliases:
         add_alias(conn, al, int(cur.lastrowid))
     return "added"
+
+
+def backfill_transaction_plaid_metadata(conn: sqlite3.Connection) -> int:
+    """
+    Populates merchant_logo_url, merchant_website, counterparty_name, and payment_channel
+    for existing Plaid-synced transactions from their stored raw_payload JSON ($0).
+    """
+    rows = conn.execute(
+        """
+        SELECT id, merchant_clean, raw_payload
+        FROM transactions
+        WHERE raw_payload LIKE '{%'
+          AND merchant_logo_url IS NULL
+        """
+    ).fetchall()
+    updated = 0
+    for r in rows:
+        meta = extract_plaid_tx_metadata(r["raw_payload"], merchant_clean=r["merchant_clean"])
+        if any(meta.values()):
+            conn.execute(
+                """
+                UPDATE transactions
+                SET merchant_logo_url = COALESCE(?, merchant_logo_url),
+                    merchant_website = COALESCE(?, merchant_website),
+                    counterparty_name = COALESCE(?, counterparty_name),
+                    payment_channel = COALESCE(?, payment_channel)
+                WHERE id = ?
+                """,
+                (
+                    meta["merchant_logo_url"],
+                    meta["merchant_website"],
+                    meta["counterparty_name"],
+                    meta["payment_channel"],
+                    int(r["id"]),
+                ),
+            )
+            updated += 1
+    return updated
 
 
 def _cleanup_orphan_manual_institution(conn: sqlite3.Connection, inst_id: Optional[int]) -> None:
@@ -822,6 +882,10 @@ def takeover_manual_account_with_plaid(
                             WHEN (? AND NOT ?) OR merchant_clean IS NULL OR TRIM(merchant_clean) = '' THEN ?
                             ELSE merchant_clean
                         END,
+                        merchant_logo_url = COALESCE(?, merchant_logo_url),
+                        merchant_website = COALESCE(?, merchant_website),
+                        counterparty_name = COALESCE(?, counterparty_name),
+                        payment_channel = COALESCE(?, payment_channel),
                         raw_payload = CASE WHEN ? AND ? IS NOT NULL THEN ? ELSE COALESCE(raw_payload, ?) END
                     WHERE id = ?
                     """,
@@ -836,6 +900,10 @@ def takeover_manual_account_with_plaid(
                         1 if is_manual_xfer else 0,
                         1 if is_reviewed else 0,
                         ptx.get("merchant_clean") or ptx.get("merchant_raw"),
+                        ptx.get("merchant_logo_url"),
+                        ptx.get("merchant_website"),
+                        ptx.get("counterparty_name"),
+                        ptx.get("payment_channel"),
                         1 if is_manual_xfer else 0,
                         ptx.get("raw_payload"),
                         ptx.get("raw_payload"),
@@ -1215,10 +1283,20 @@ def sync_single_institution(
         SET sync_cursor = ?,
             status = 'ok',
             last_error = NULL,
-            last_synced_at = ?
+            last_synced_at = ?,
+            plaid_last_update_at = COALESCE(?, plaid_last_update_at),
+            plaid_last_failed_at = COALESCE(?, plaid_last_failed_at),
+            consent_expiration_time = COALESCE(?, consent_expiration_time)
         WHERE id = ?
         """,
-        (res.next_cursor, finished, institution_id),
+        (
+            res.next_cursor,
+            finished,
+            res.plaid_last_update_at,
+            res.plaid_last_failed_at,
+            res.consent_expiration_time,
+            institution_id,
+        ),
     )
     msg_parts = ["Synced cleanly"]
     if accounts_taken_over:
@@ -1253,6 +1331,9 @@ def sync_single_institution(
         "tx_removed": tx_removed,
         "balances_written": balances_written,
         "last_synced_at": finished,
+        "plaid_last_update_at": res.plaid_last_update_at,
+        "plaid_last_failed_at": res.plaid_last_failed_at,
+        "consent_expiration_time": res.consent_expiration_time,
     }
 
 
@@ -1261,6 +1342,7 @@ def sync_all_institutions(
     provider: Optional[SyncProvider] = None,
     today: Optional[date] = None,
     force_write: bool = False,
+    daily_only: bool = False,
 ) -> List[Dict[str, Any]]:
     rows = conn.execute(
         "SELECT id FROM institutions WHERE provider != 'manual' ORDER BY id ASC"
@@ -1274,16 +1356,48 @@ def sync_all_institutions(
                 provider=provider,
                 today=today,
                 force_write=force_write,
+                daily_only=daily_only,
             )
         )
     return results
 
 
-async def nightly_sync_scheduler_loop(stop_event: asyncio.Event) -> None:
+def _parse_utc_iso(raw_ts: Optional[str]) -> Optional[datetime]:
+    val = (raw_ts or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _did_sync_change_data(results: List[Dict[str, Any]]) -> bool:
+    return any(
+        r.get("status") == "ok"
+        and (
+            r.get("tx_added")
+            or r.get("tx_modified")
+            or r.get("tx_removed")
+            or r.get("balances_written")
+        )
+        for r in (results or [])
+    )
+
+
+async def nightly_sync_scheduler_loop(
+    stop_event: asyncio.Event,
+    on_data_changed: Optional[Callable[[], None]] = None,
+) -> None:
     """
     Lightweight background asyncio loop running inside the FastAPI process.
-    Triggers `sync_all_institutions` and (when connected) the daily Google Drive
-    rolling backup once per day at `SYNC_HOUR:SYNC_MINUTE` (default 03:17).
+    - Runs periodic `daily_only=True` Plaid syncs every `daily_sync_interval_minutes`
+      (default 60m) without touching monthly/manual 2FA items.
+    - Triggers full `sync_all_institutions`, Zillow, and (when connected) the daily
+      Google Drive rolling backup once per day at `SYNC_HOUR:SYNC_MINUTE` (default 03:17).
     """
     from .gdrive_service import is_connected as gdrive_is_connected
     from .gdrive_service import run_google_drive_backup
@@ -1292,6 +1406,31 @@ async def nightly_sync_scheduler_loop(stop_event: asyncio.Event) -> None:
     last_sync_date: Optional[str] = None
     last_zillow_date: Optional[str] = None
     last_backup_date: Optional[str] = None
+    last_daily_sync_at: Optional[datetime] = None
+
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(i.last_synced_at) AS latest
+                FROM institutions i
+                WHERE i.provider = 'plaid'
+                  AND i.last_synced_at IS NOT NULL
+                  AND (
+                      NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id)
+                      OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
+                  )
+                """
+            ).fetchone()
+            if row and row["latest"]:
+                last_daily_sync_at = _parse_utc_iso(row["latest"])
+    except Exception:
+        last_daily_sync_at = None
+
+    def _run_plaid_sync(daily_only: bool) -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            return sync_all_institutions(conn, force_write=False, daily_only=daily_only)
+
     while not stop_event.is_set():
         try:
             settings = get_settings()
@@ -1301,9 +1440,36 @@ async def nightly_sync_scheduler_loop(stop_event: asyncio.Event) -> None:
 
             if is_scheduled_window and settings.sync_enabled and last_sync_date != today_str:
                 last_sync_date = today_str
+                last_daily_sync_at = datetime.now(timezone.utc)
                 logger.info("Starting scheduled nightly Plaid sync for %s", today_str)
-                with get_db() as conn:
-                    sync_all_institutions(conn, force_write=False)
+                sres = await asyncio.to_thread(_run_plaid_sync, False)
+                if _did_sync_change_data(sres) and on_data_changed is not None:
+                    try:
+                        on_data_changed()
+                    except Exception:
+                        pass
+
+            now_utc = datetime.now(timezone.utc)
+            interval_min = int(getattr(settings, "daily_sync_interval_minutes", 60) or 0)
+            if (
+                settings.sync_enabled
+                and interval_min > 0
+                and (
+                    last_daily_sync_at is None
+                    or (now_utc - last_daily_sync_at) >= timedelta(minutes=interval_min)
+                )
+            ):
+                last_daily_sync_at = now_utc
+                logger.info("Starting periodic daily Plaid sync (interval=%dm)", interval_min)
+                try:
+                    dres = await asyncio.to_thread(_run_plaid_sync, True)
+                    if _did_sync_change_data(dres) and on_data_changed is not None:
+                        try:
+                            on_data_changed()
+                        except Exception:
+                            pass
+                except Exception as dexc:
+                    logger.exception("Periodic daily Plaid sync error: %s", dexc)
 
             if is_scheduled_window and settings.rapidapi_key and last_zillow_date != today_str:
                 last_zillow_date = today_str

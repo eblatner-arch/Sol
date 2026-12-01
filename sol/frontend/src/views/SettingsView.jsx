@@ -19,6 +19,97 @@ import SheetModal from '../components/SheetModal';
 import ZillowPropertiesCard from '../components/ZillowPropertiesCard';
 import { openPlaidLinkModal } from '../plaidLink';
 
+function formatDailyIntervalLabel(minutes) {
+  const m = Number(minutes);
+  if (!Number.isFinite(m) || m <= 0) return 'Nightly only';
+  if (m === 60) return 'Every 60 min';
+  if (m < 60) return `Every ${m} min`;
+  if (m % 60 === 0) {
+    const hrs = m / 60;
+    return hrs === 1 ? 'Every 1 hour' : `Every ${hrs} hours`;
+  }
+  return `Every ${m} min`;
+}
+
+function formatSyncTimestamp(iso) {
+  if (!iso) return 'Never';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) {
+    return String(iso).replace('T', ' ').replace('Z', '');
+  }
+  const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
+  if (diffSec < 60 && diffSec >= 0) return 'Just now';
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec >= 86400 && diffSec < 604800) return `${Math.floor(diffSec / 86400)}d ago`;
+  return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function getConsentBadge(iso) {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return null;
+  const daysLeft = Math.floor((dt.getTime() - Date.now()) / 86400000);
+  if (daysLeft < 0) {
+    return { label: 'Consent expired', urgent: true };
+  }
+  if (daysLeft === 0) {
+    return { label: 'Consent expires today', urgent: true };
+  }
+  return {
+    label: `Consent expires in ${daysLeft}d`,
+    urgent: daysLeft <= 14,
+  };
+}
+
+function MerchantLogoAvatar({ merchant }) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [merchant.merchant_logo_url]);
+
+  if (merchant.merchant_logo_url && !imgFailed) {
+    return (
+      <img
+        src={merchant.merchant_logo_url}
+        alt={merchant.merchant}
+        loading="lazy"
+        onError={() => setImgFailed(true)}
+        style={{
+          width: 32,
+          height: 32,
+          borderRadius: 10,
+          background: '#ffffff',
+          objectFit: 'contain',
+          padding: 3,
+          border: '1px solid var(--border-hairline)',
+          flexShrink: 0,
+        }}
+      />
+    );
+  }
+  return (
+    <span
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 10,
+        background: merchant.brand_color,
+        color: '#fff',
+        fontWeight: 800,
+        fontSize: 11.5,
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+      }}
+    >
+      {merchant.brand_badge}
+    </span>
+  );
+}
+
 export default function SettingsView({
   accounts = [],
   categoriesTree,
@@ -50,6 +141,7 @@ export default function SettingsView({
       plaid_trial_item_cap: cached?.plaid_trial_item_cap ?? 0,
       sync_hour: cached?.sync_hour ?? 3,
       sync_minute: cached?.sync_minute ?? 17,
+      daily_sync_interval_minutes: cached?.daily_sync_interval_minutes ?? 60,
     };
   });
 
@@ -110,6 +202,7 @@ export default function SettingsView({
           plaid_trial_item_cap: instRes.plaid_trial_item_cap ?? 10,
           sync_hour: instRes.sync_hour ?? 3,
           sync_minute: instRes.sync_minute ?? 17,
+          daily_sync_interval_minutes: instRes.daily_sync_interval_minutes ?? 60,
         }));
       })
       .catch((err) => notify(err.message));
@@ -130,6 +223,7 @@ export default function SettingsView({
           plaid_trial_item_cap: instRes.plaid_trial_item_cap ?? 10,
           sync_hour: instRes.sync_hour ?? 3,
           sync_minute: instRes.sync_minute ?? 17,
+          daily_sync_interval_minutes: instRes.daily_sync_interval_minutes ?? 60,
         }));
       })
       .catch((err) => {
@@ -151,6 +245,7 @@ export default function SettingsView({
         plaid_trial_item_cap: Number(plaidForm.plaid_trial_item_cap || 0),
         sync_hour: Number(plaidForm.sync_hour),
         sync_minute: Number(plaidForm.sync_minute),
+        daily_sync_interval_minutes: Number(plaidForm.daily_sync_interval_minutes),
       });
       setPlaidForm({ ...plaidForm, plaid_secret: '' });
       setShowPlaidKeys(false);
@@ -840,6 +935,20 @@ export default function SettingsView({
                       />
                     </div>
                   </div>
+                  <div className="field">
+                    <label>Daily Bank Sync Interval</label>
+                    <select
+                      className="select"
+                      value={String(plaidForm.daily_sync_interval_minutes ?? 60)}
+                      onChange={(e) => setPlaidForm({ ...plaidForm, daily_sync_interval_minutes: Number(e.target.value) })}
+                    >
+                      <option value="60">Every 60 minutes</option>
+                      <option value="30">Every 30 minutes</option>
+                      <option value="120">Every 2 hours</option>
+                      <option value="240">Every 4 hours</option>
+                      <option value="0">Nightly only</option>
+                    </select>
+                  </div>
                 </div>
                 <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowPlaidKeys(false)}>Cancel</button>
@@ -860,7 +969,7 @@ export default function SettingsView({
                     )}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
-                    Environment: <strong className="mono">{instInfo?.plaid_env || 'production'}</strong> · API Keys: <strong>{instInfo?.plaid_configured ? 'Saved ✓' : 'Not set'}</strong>{instInfo?.plaid_redirect_uri ? ' · OAuth Redirect: Saved ✓' : ''} · Nightly sync: <strong className="mono">{String(instInfo?.sync_hour ?? 3).padStart(2, '0')}:{String(instInfo?.sync_minute ?? 17).padStart(2, '0')}</strong>
+                    Environment: <strong className="mono">{instInfo?.plaid_env || 'production'}</strong> · API Keys: <strong>{instInfo?.plaid_configured ? 'Saved ✓' : 'Not set'}</strong>{instInfo?.plaid_redirect_uri ? ' · OAuth Redirect: Saved ✓' : ''} · Nightly sync: <strong className="mono">{String(instInfo?.sync_hour ?? 3).padStart(2, '0')}:{String(instInfo?.sync_minute ?? 17).padStart(2, '0')}</strong> · Daily sync: <strong>{formatDailyIntervalLabel(instInfo?.daily_sync_interval_minutes ?? 60)}</strong>
                   </div>
                 </div>
 
@@ -898,9 +1007,11 @@ export default function SettingsView({
                         : inst.status === 'needs_reauth'
                           ? 'Reconnect Needed'
                           : 'Sync Error';
-                    const syncedPretty = inst.last_synced_at
-                      ? inst.last_synced_at.replace('T', ' ').replace('Z', '')
-                      : 'Never synced';
+                    const syncedPretty = formatSyncTimestamp(inst.last_synced_at);
+                    const bankUpdatedPretty = inst.plaid_last_update_at
+                      ? formatSyncTimestamp(inst.plaid_last_update_at)
+                      : null;
+                    const consentBadge = getConsentBadge(inst.consent_expiration_time);
                     return (
                       <div key={inst.id} className="institution-row">
                         <AccountIcon institution={inst} size={36} />
@@ -910,10 +1021,28 @@ export default function SettingsView({
                             <span className={`badge ${inst.status === 'ok' ? 'badge-income' : 'badge-danger'}`}>
                               {statusLabel}
                             </span>
+                            {consentBadge && (
+                              <span
+                                className={`badge ${consentBadge.urgent ? 'badge-danger' : 'badge-neutral'}`}
+                                style={
+                                  consentBadge.urgent
+                                    ? { background: 'rgba(217, 119, 6, 0.14)', color: '#d97706' }
+                                    : undefined
+                                }
+                              >
+                                {consentBadge.label}
+                              </span>
+                            )}
                           </div>
                           <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 3 }}>
-                            {inst.product_scope === 'investments' ? 'Brokerage' : 'Bank / Card'} · Last synced{' '}
+                            {inst.product_scope === 'investments' ? 'Brokerage' : 'Bank / Card'} · Sol synced:{' '}
                             <span className="mono" style={{ fontSize: 11.5 }}>{syncedPretty}</span>
+                            {bankUpdatedPretty && (
+                              <>
+                                {' '}· Bank updated:{' '}
+                                <span className="mono" style={{ fontSize: 11.5 }}>{bankUpdatedPretty}</span>
+                              </>
+                            )}
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
@@ -1241,6 +1370,47 @@ export default function SettingsView({
                                   )}
                                   <span>{metaParts.join(' · ')}</span>
                                 </div>
+                                {!isClosed && a.account_type === 'credit' && Number(a.credit_limit) > 0 && (() => {
+                                  const limit = Number(a.credit_limit);
+                                  const used = Number(a.credit_used ?? Math.max(0, -Number(a.current_balance || 0)));
+                                  const pct = a.utilization_pct !== null && a.utilization_pct !== undefined
+                                    ? Number(a.utilization_pct)
+                                    : Math.round((used / limit) * 1000) / 10;
+                                  const barColor =
+                                    pct >= 70
+                                      ? 'var(--accent-danger)'
+                                      : pct >= 30
+                                        ? '#d97706'
+                                        : 'var(--accent-income)';
+                                  const hasAvail = a.available_balance !== null && a.available_balance !== undefined;
+                                  return (
+                                    <div style={{ marginTop: 6 }}>
+                                      <div
+                                        style={{
+                                          height: 4,
+                                          width: '100%',
+                                          maxWidth: 220,
+                                          borderRadius: 99,
+                                          background: 'var(--border-hairline)',
+                                          overflow: 'hidden',
+                                        }}
+                                      >
+                                        <div
+                                          style={{
+                                            height: '100%',
+                                            width: `${Math.min(100, Math.max(0, pct))}%`,
+                                            background: barColor,
+                                            borderRadius: 99,
+                                          }}
+                                        />
+                                      </div>
+                                      <div className="num" style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 3 }}>
+                                        {Math.round(pct)}% used · {formatMoney(limit, { decimals: 0 })} limit
+                                        {hasAvail ? ` · ${formatMoney(a.available_balance, { decimals: 0 })} avail` : ''}
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
                               </div>
                             </div>
 
@@ -1860,22 +2030,7 @@ export default function SettingsView({
                     <tr key={m.merchant}>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                          <span
-                            style={{
-                              width: 32,
-                              height: 32,
-                              borderRadius: 10,
-                              background: m.brand_color,
-                              color: '#fff',
-                              fontWeight: 800,
-                              fontSize: 11.5,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            {m.brand_badge}
-                          </span>
+                          <MerchantLogoAvatar merchant={m} />
                           <span style={{ fontWeight: 700 }}>{m.merchant}</span>
                         </div>
                       </td>

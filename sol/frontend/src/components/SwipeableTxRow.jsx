@@ -21,10 +21,15 @@ export default function SwipeableTxRow({
 }) {
   const [offsetX, setOffsetX] = useState(0);
   const [swiping, setSwiping] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
   const rowRef = useRef(null);
   const offsetRef = useRef(0);
   const onToggleReviewedRef = useRef(onToggleReviewed);
   const txRef = useRef(tx);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [tx.merchant_logo_url]);
 
   useEffect(() => {
     onToggleReviewedRef.current = onToggleReviewed;
@@ -286,25 +291,44 @@ export default function SwipeableTxRow({
             />
           )}
 
-          {/* Brand Monogram Avatar + Corner Category Badge */}
+          {/* Brand Logo or Monogram Avatar + Corner Category Badge */}
           <div style={{ position: 'relative', flexShrink: 0 }}>
-            <div
-              style={{
-                width: 38,
-                height: 38,
-                borderRadius: 12,
-                background: avatar.color,
-                color: '#ffffff',
-                fontWeight: 800,
-                fontSize: avatar.badge.length > 2 ? 10.5 : 12.5,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                letterSpacing: '-0.02em',
-              }}
-            >
-              {avatar.badge}
-            </div>
+            {tx.merchant_logo_url && !imgFailed ? (
+              <img
+                src={tx.merchant_logo_url}
+                alt={tx.merchant_clean || tx.merchant_raw || 'Merchant'}
+                loading="lazy"
+                onError={() => setImgFailed(true)}
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: 12,
+                  background: '#ffffff',
+                  objectFit: 'contain',
+                  padding: 3,
+                  border: '1px solid var(--border-hairline)',
+                  display: 'block',
+                }}
+              />
+            ) : (
+              <div
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: 12,
+                  background: avatar.color,
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: avatar.badge.length > 2 ? 10.5 : 12.5,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  letterSpacing: '-0.02em',
+                }}
+              >
+                {avatar.badge}
+              </div>
+            )}
             <span
               style={{
                 position: 'absolute',
@@ -383,6 +407,9 @@ export default function SwipeableTxRow({
               <span style={{ color: 'var(--ink-muted)' }}>
                 {tx.account_name}{tx.account_mask ? ` ··${tx.account_mask}` : ''}
               </span>
+              {tx.counterparty_name && (
+                <span style={{ color: 'var(--ink-muted)' }}> · via {tx.counterparty_name}</span>
+              )}
               {tx.notes ? ` · "${tx.notes}"` : ''}
             </div>
           </div>
