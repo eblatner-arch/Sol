@@ -4550,5 +4550,85 @@ def test_investment_holdings_sync_takeover_and_balance_history(tmp_path: Path, m
         assert hist_after["holdings"][0]["ticker_symbol"] == "VTI"
 
 
+def test_market_data_ticker_returns_and_api_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime as _dt
+    from datetime import timezone as _tz
+    from fastapi.testclient import TestClient
+    from sol.backend import market_data
+    from sol.backend.main import app
+
+    market_data.clear_ticker_returns_cache()
+
+    # 1. Direct _compute_period_returns verification
+    dates = [
+        date(2025, 12, 31),
+        date(2026, 11, 1),
+        date(2026, 11, 30),
+        date(2026, 12, 1),
+    ]
+    closes = [100.0, 110.0, 115.0, 120.0]
+    calc = market_data._compute_period_returns(dates, closes)
+    assert calc["1D"] == round(((120.0 - 115.0) / 115.0) * 100.0, 1)
+    assert calc["1M"] == round(((120.0 - 110.0) / 110.0) * 100.0, 1)
+    assert calc["YTD"] == 20.0
+    assert calc["1Y"] is None
+
+    # 2. Mocked HTTP client for get_ticker_returns + filtering of VMFXX & RAPEQIN
+    def _ts(y: int, m: int, d: int) -> int:
+        return int(_dt(y, m, d, 21, 0, tzinfo=_tz.utc).timestamp())
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    requested_urls = []
+
+    class _FakeHttpClient:
+        def get(self, url, headers=None, timeout=6.0):
+            requested_urls.append(url)
+            if "/chart/VTI?" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "chart": {
+                            "result": [
+                                {
+                                    "timestamp": [_ts(2025, 12, 31), _ts(2026, 11, 1), _ts(2026, 11, 30), _ts(2026, 12, 1)],
+                                    "indicators": {"adjclose": [{"adjclose": [200.0, 220.0, 230.0, 240.0]}]},
+                                }
+                            ]
+                        }
+                    },
+                )
+            return _FakeResp(404, {})
+
+    res = market_data.get_ticker_returns(["vti", "VMFXX", "RAPEQIN", "VTI"], http_client=_FakeHttpClient())
+    assert "VMFXX" not in res
+    assert "RAPEQIN" not in res
+    assert res["VTI"]["YTD"] == 20.0
+    assert res["VTI"]["1M"] == 9.1
+    assert res["VTI"]["1D"] == 4.3
+    assert len(requested_urls) == 1
+
+    # 3. API endpoint smoke test (using cached VTI without hitting live network)
+    db_file = str(tmp_path / "market_api.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+
+    with TestClient(app) as client:
+        r = client.get("/api/investments/ticker-returns?tickers=VTI,VMFXX")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["returns"]["VTI"]["YTD"] == 20.0
+        assert "VMFXX" not in body["returns"]
+
+
+
 
 

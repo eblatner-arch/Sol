@@ -227,6 +227,8 @@ export const api = {
     request('/balances/checkin', { method: 'POST', body: JSON.stringify(payload) }),
   getBalanceHistory: (params = {}) => request(buildQueryPath('/balances/history', params)),
   getCachedBalanceHistory: (params = {}) => getCachedPath(buildQueryPath('/balances/history', params)),
+  getTickerReturns: (tickers = []) =>
+    request(`/investments/ticker-returns?tickers=${encodeURIComponent((tickers || []).join(','))}`),
   deleteBalanceSnapshot: (balanceId) =>
     request(`/balances/${balanceId}`, { method: 'DELETE' }),
 

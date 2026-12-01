@@ -68,6 +68,7 @@ from .dedup_service import (
     record_deleted_tombstones,
 )
 from .demo_seed import seed_sample_household
+from .market_data import get_ticker_returns
 from .gdrive_service import (
     build_full_backup_archive,
     clear_last_error as gdrive_clear_last_error,
@@ -216,7 +217,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.5",
+    version="1.35.6",
     lifespan=lifespan,
 )
 
@@ -2298,6 +2299,12 @@ def api_balance_history(
             group=group,
             include_closed=include_closed,
         )
+
+
+@app.get("/api/investments/ticker-returns")
+def api_investment_ticker_returns(tickers: str = Query(default="")):
+    symbols = [t.strip().upper() for t in tickers.split(",") if t.strip()][:40]
+    return {"returns": get_ticker_returns(symbols)}
 
 
 @app.delete("/api/balances/{balance_id}")

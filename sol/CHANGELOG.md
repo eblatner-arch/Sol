@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.35.6
+
+- **Dynamic Ticker Returns (`1D | 1M | YTD | 1Y`) + Total Portfolio Gain:** Added a `Total | 1D | 1M | YTD | 1Y` selector in the **Holdings** header (`GET /api/investments/ticker-returns`, 1-hour cached Yahoo Finance chart quotes) to view pure ticker `%` change for public ETFs/stocks without distortion from buys/sells, plus combined unrealized gain/loss in the Holdings header on **Total** (while leaving non-tickered 401(k) trusts and cash sweeps clean).
+
 ## 1.35.5
 
 - **Chase Blue Octagon Icon:** Added a crisp built-in Chase blue octagon mark in `AccountIcon` so Chase accounts and connected institutions always show the Chase logo instead of Plaid's gold-star placeholder image.

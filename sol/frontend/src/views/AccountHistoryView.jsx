@@ -76,6 +76,9 @@ export default function AccountHistoryView({
   const [enablingDaily, setEnablingDaily] = useState(false);
   const [showAllSnapshots, setShowAllSnapshots] = useState(false);
   const [snapshotsExpanded, setSnapshotsExpanded] = useState(null);
+  const [returnPeriod, setReturnPeriod] = useState('total'); // 'total' | '1D' | '1M' | 'YTD' | '1Y'
+  const [tickerReturns, setTickerReturns] = useState({});
+  const [returnsError, setReturnsError] = useState(false);
 
   const reqRef = useRef(0);
 
@@ -161,6 +164,57 @@ export default function AccountHistoryView({
     () => holdings.reduce((acc, h) => acc + Number(h.institution_value || 0), 0),
     [holdings]
   );
+
+  const holdingsCostStats = useMemo(() => {
+    let valWithBasis = 0;
+    let totalBasis = 0;
+    for (const h of holdings) {
+      const cb = Number(h.cost_basis);
+      if (Number.isFinite(cb) && cb > 0) {
+        totalBasis += cb;
+        valWithBasis += Number(h.institution_value || 0);
+      }
+    }
+    if (totalBasis <= 0) return null;
+    const gain = valWithBasis - totalBasis;
+    const pct = (gain / totalBasis) * 100;
+    return { gain, pct };
+  }, [holdings]);
+
+  const publicTickers = useMemo(() => {
+    const out = [];
+    const seen = new Set();
+    for (const h of holdings) {
+      const sym = (h.ticker_symbol || '').trim().toUpperCase();
+      if (!sym || seen.has(sym)) continue;
+      const isCash = (h.security_type || '').toLowerCase() === 'cash' || /^[A-Z]{3}XX$/.test(sym);
+      if (isCash || !/^[A-Z0-9.-]{1,6}$/.test(sym)) continue;
+      seen.add(sym);
+      out.push(sym);
+    }
+    return out;
+  }, [holdings]);
+
+  useEffect(() => {
+    if (returnPeriod === 'total' || publicTickers.length === 0) return undefined;
+    const missing = publicTickers.filter((sym) => !(sym in tickerReturns));
+    if (missing.length === 0) return undefined;
+
+    let active = true;
+    api
+      .getTickerReturns(missing)
+      .then((res) => {
+        if (!active) return;
+        setReturnsError(false);
+        setTickerReturns((prev) => ({ ...prev, ...(res?.returns || {}) }));
+      })
+      .catch(() => {
+        if (active) setReturnsError(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [returnPeriod, publicTickers, tickerReturns]);
 
   const isCombined = selection.type === 'group' && displayedAccounts.length > 1;
   const isSingleZillow =
@@ -740,15 +794,51 @@ export default function AccountHistoryView({
       {/* Investment Holdings Breakdown (from /investments/holdings/get) */}
       {!isZillowFamily && holdings.length > 0 && (
         <section className="panel">
-          <div className="panel-header">
+          <div className="panel-header" style={{ flexWrap: 'wrap', gap: 10 }}>
             <div>
               <h2 className="panel-title">Holdings</h2>
               <p className="panel-subtitle">
                 {holdings.length} position{holdings.length === 1 ? '' : 's'} · Synced via Plaid Investments
               </p>
             </div>
-            <div className="num amt-positive" style={{ fontWeight: 800, fontSize: 15 }}>
-              {formatMoney(holdingsTotal)}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              {publicTickers.length > 0 && (
+                <div className="segmented" role="tablist" aria-label="Holding return period">
+                  {[
+                    { id: 'total', label: 'Total' },
+                    { id: '1D', label: '1D' },
+                    { id: '1M', label: '1M' },
+                    { id: 'YTD', label: 'YTD' },
+                    { id: '1Y', label: '1Y' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={returnPeriod === opt.id}
+                      className={returnPeriod === opt.id ? 'active' : ''}
+                      onClick={() => setReturnPeriod(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div style={{ textAlign: 'right' }}>
+                <div className="num amt-positive" style={{ fontWeight: 800, fontSize: 15 }}>
+                  {formatMoney(holdingsTotal)}
+                </div>
+                {returnPeriod === 'total' && holdingsCostStats && (
+                  <div
+                    className={`num ${holdingsCostStats.gain >= 0 ? 'amt-positive' : 'amt-over'}`}
+                    style={{ fontSize: 11.5 }}
+                  >
+                    {formatMoney(holdingsCostStats.gain, { signed: true, decimals: 0 })} (
+                    {holdingsCostStats.pct >= 0 ? '+' : ''}
+                    {holdingsCostStats.pct.toFixed(1)}%)
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           <div>
@@ -765,6 +855,17 @@ export default function AccountHistoryView({
                 isCombined ? h.account_name : null,
               ].filter(Boolean);
               const hasGain = h.gain_loss !== null && h.gain_loss !== undefined;
+              const ticker = (h.ticker_symbol || '').trim().toUpperCase();
+              const isEligibleTicker =
+                Boolean(ticker) &&
+                (h.security_type || '').toLowerCase() !== 'cash' &&
+                !/^[A-Z]{3}XX$/.test(ticker) &&
+                /^[A-Z0-9.-]{1,6}$/.test(ticker);
+              const tickerData = isEligibleTicker ? tickerReturns[ticker] : undefined;
+              const periodPct =
+                returnPeriod !== 'total' && tickerData ? tickerData[returnPeriod] : null;
+              const isPendingQuote =
+                returnPeriod !== 'total' && isEligibleTicker && tickerData === undefined && !returnsError;
 
               return (
                 <div key={`${h.account_id}-${h.security_id}`} className="tx-feed-row" style={{ cursor: 'default' }}>
@@ -787,16 +888,33 @@ export default function AccountHistoryView({
                     <div className="num" style={{ fontWeight: 700, fontSize: 14 }}>
                       {formatMoney(h.institution_value)}
                     </div>
-                    {hasGain && (
-                      <div
-                        className={`num ${h.gain_loss >= 0 ? 'amt-positive' : 'amt-over'}`}
-                        style={{ fontSize: 11.5 }}
-                      >
-                        {formatMoney(h.gain_loss, { signed: true, decimals: 0 })}
-                        {h.gain_loss_pct !== null && h.gain_loss_pct !== undefined
-                          ? ` (${h.gain_loss_pct >= 0 ? '+' : ''}${Number(h.gain_loss_pct).toFixed(1)}%)`
-                          : ''}
+                    {returnPeriod === 'total' ? (
+                      hasGain && (
+                        <div
+                          className={`num ${h.gain_loss >= 0 ? 'amt-positive' : 'amt-over'}`}
+                          style={{ fontSize: 11.5 }}
+                        >
+                          {formatMoney(h.gain_loss, { signed: true, decimals: 0 })}
+                          {h.gain_loss_pct !== null && h.gain_loss_pct !== undefined
+                            ? ` (${h.gain_loss_pct >= 0 ? '+' : ''}${Number(h.gain_loss_pct).toFixed(1)}%)`
+                            : ''}
+                        </div>
+                      )
+                    ) : isPendingQuote ? (
+                      <div className="num" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                        …
                       </div>
+                    ) : (
+                      periodPct !== null &&
+                      periodPct !== undefined && (
+                        <div
+                          className={`num ${periodPct >= 0 ? 'amt-positive' : 'amt-over'}`}
+                          style={{ fontSize: 11.5 }}
+                        >
+                          {periodPct >= 0 ? '+' : ''}
+                          {Number(periodPct).toFixed(1)}% {returnPeriod}
+                        </div>
+                      )
                     )}
                   </div>
                 </div>
