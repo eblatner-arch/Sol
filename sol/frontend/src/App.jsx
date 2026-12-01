@@ -74,6 +74,19 @@ const NAV_ITEMS = [
     ),
   },
   {
+    id: 'investments',
+    targetTab: 'account_history',
+    targetFilter: { group: 'investments' },
+    label: 'Investments',
+    title: 'Investments',
+    icon: (
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
+        <polyline points="16 7 22 7 22 13" />
+      </svg>
+    ),
+  },
+  {
     id: 'reports',
     label: 'Reports',
     title: 'Reports',
@@ -403,7 +416,9 @@ export default function App() {
 
   const activeMeta =
     activeTab === 'account_history'
-      ? ACCOUNT_HISTORY_META
+      ? txFilter?.group === 'investments'
+        ? { id: 'investments', label: 'Investments', title: 'Investments' }
+        : ACCOUNT_HISTORY_META
       : NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
 
   useEffect(() => {
@@ -619,19 +634,35 @@ export default function App() {
         </div>
 
         <nav className="nav-list">
-          {NAV_ITEMS.map((item) => (
-            <button
-              key={`${isDrawer ? 'drw-' : ''}${item.id}`}
-              id={isDrawer ? undefined : `nav-${item.id}`}
-              type="button"
-              className={`nav-btn ${activeTab === item.id ? 'active' : ''}`}
-              aria-current={activeTab === item.id ? 'page' : undefined}
-              onClick={() => handleNavigate(item.id)}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
+          {NAV_ITEMS.map((item) => {
+            const targetTab = item.targetTab || item.id;
+            const targetFilter = item.targetFilter || {};
+            const isActive =
+              item.id === 'investments'
+                ? activeTab === 'account_history' &&
+                  txFilter?.group !== 'zillow' &&
+                  txFilter?.group !== 'properties' &&
+                  txFilter?.group !== 'real_estate' &&
+                  !accounts.some(
+                    (a) =>
+                      Number(a.id) === Number(txFilter?.account_id) &&
+                      (Boolean((a.zillow_zpid || '').trim()) || a.account_type === 'asset')
+                  )
+                : activeTab === item.id;
+            return (
+              <button
+                key={`${isDrawer ? 'drw-' : ''}${item.id}`}
+                id={isDrawer ? undefined : `nav-${item.id}`}
+                type="button"
+                className={`nav-btn ${isActive ? 'active' : ''}`}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => handleNavigate(targetTab, targetFilter)}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
         <div className="sidebar-footer">
