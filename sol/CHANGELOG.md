@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.33.1
+
+- **Weekly Zillow Property Sync Cadence:** Switched Zillow property Zestimate refreshes from monthly to **weekly** (`7`-day interval via `last_written_date`, ~4 API calls/month, well under RapidAPI's 20/month limit) and migrated existing open Zillow properties automatically.
+
 ## 1.33.0
 
 - **Circular Bank & Institution Logos (Monarch-Style):** Added a reusable circular `AccountIcon` across **Home → Accounts**, **Settings → Accounts & Sync** (connected banks and account cards), **Balance History**, and **Account Picker**.

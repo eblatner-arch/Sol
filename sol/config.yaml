@@ -1,5 +1,5 @@
 name: "Sol Household Budget"
-version: "1.33.0"
+version: "1.33.1"
 slug: "sol"
 description: "Self-hosted household budget, CSV ledger, top bills & subscriptions, custom category groups, Plaid sync, Zillow property tracking, and Google Drive daily backups."
 url: "https://github.com/eblatner-arch/Sol"
