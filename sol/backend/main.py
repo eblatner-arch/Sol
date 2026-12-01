@@ -217,7 +217,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.7",
+    version="1.35.8",
     lifespan=lifespan,
 )
 
@@ -329,6 +329,7 @@ class AccountUpdatePayload(BaseModel):
     sort_order: Optional[int] = None
     institution_name: Optional[str] = None
     zillow_zpid: Optional[str] = None
+    display_group: Optional[str] = None
 
 
 class AccountReorderPayload(BaseModel):
@@ -669,7 +670,8 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             ab.balance_date AS latest_balance_date,
             ab.source AS latest_balance_source,
             (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id AND COALESCE(t.is_split_parent, 0) = 0) AS tx_count,
-            (SELECT COUNT(*) FROM deleted_external_tx_ids d WHERE d.account_id = a.id) AS dismissed_tx_count
+            (SELECT COUNT(*) FROM deleted_external_tx_ids d WHERE d.account_id = a.id) AS dismissed_tx_count,
+            (SELECT COUNT(*) FROM investment_holdings h WHERE h.account_id = a.id) AS holdings_count
         FROM accounts a
         LEFT JOIN institutions i ON i.id = a.institution_id
         LEFT JOIN account_balances ab ON ab.id = (
@@ -1836,6 +1838,15 @@ def api_update_account(account_id: int, payload: AccountUpdatePayload):
             params.append(None)
             fields.append("zillow_url = ?")
             params.append(None)
+    if payload.display_group is not None:
+        cleaned_dg = payload.display_group.strip()
+        if cleaned_dg and cleaned_dg not in DEFAULT_ACCOUNT_GROUP_ORDER:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid display_group '{cleaned_dg}'. Allowed: {DEFAULT_ACCOUNT_GROUP_ORDER}",
+            )
+        fields.append("display_group = ?")
+        params.append(cleaned_dg or None)
 
     with get_db() as conn:
         if payload.institution_name is not None:

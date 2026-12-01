@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.35.8
+
+- **Per-Institution 60-Minute Sync Fix:** Fixed the background scheduler (`sync_due_daily_institutions`) so each open Plaid institution with `daily` accounts is evaluated against its **own** `last_synced_at` timestamp (rather than one shared global timestamp across all banks) — preventing manual syncs or add-on restarts on one bank from delaying hourly syncs on your other banks.
+- **Custom Display Group per Account:** Added a **Display Group (Home)** selector (`display_group`) in **Settings → Accounts → Edit** so any account (such as an `ML Cash MMF` money market account) can be placed in **Cash & Banking** (or any Home group) without changing its underlying `account_type` or losing its investment holdings/graph view.
+
 ## 1.35.7
 
 - **Investments Navigation Tab:** Added an **Investments** tab directly below **Transactions** in the sidebar / mobile hamburger menu that opens the combined **All Investments** balance graph and holdings view.

@@ -1494,14 +1494,77 @@ def _did_sync_change_data(results: List[Dict[str, Any]]) -> bool:
     )
 
 
+def sync_due_daily_institutions(
+    conn: sqlite3.Connection,
+    interval_minutes: int,
+    now_utc: Optional[datetime] = None,
+    last_attempted: Optional[Dict[int, datetime]] = None,
+    provider: Optional[SyncProvider] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Syncs each open Plaid institution that has at least one `daily` account
+    individually whenever `interval_minutes` have elapsed since its own
+    `last_synced_at` (or last attempt), so syncing one bank never delays others.
+    """
+    if interval_minutes <= 0:
+        return []
+    now = now_utc or datetime.now(timezone.utc)
+    threshold = timedelta(minutes=interval_minutes)
+
+    rows = conn.execute(
+        """
+        SELECT i.id, i.last_synced_at
+        FROM institutions i
+        WHERE i.provider = 'plaid'
+          AND EXISTS (
+              SELECT 1 FROM accounts a
+              WHERE a.institution_id = i.id
+                AND COALESCE(a.is_closed, 0) = 0
+                AND lower(COALESCE(a.sync_cadence, 'daily')) = 'daily'
+          )
+        ORDER BY i.id ASC
+        """
+    ).fetchall()
+
+    results: List[Dict[str, Any]] = []
+    for r in rows:
+        inst_id = int(r["id"])
+        last_dt = _parse_utc_iso(r["last_synced_at"])
+        attempted_dt = last_attempted.get(inst_id) if last_attempted is not None else None
+        if last_dt is not None and attempted_dt is not None:
+            ref_dt: Optional[datetime] = max(last_dt, attempted_dt)
+        else:
+            ref_dt = last_dt or attempted_dt
+
+        if ref_dt is not None and (now - ref_dt) < threshold:
+            continue
+
+        if last_attempted is not None:
+            last_attempted[inst_id] = now
+
+        try:
+            res = sync_single_institution(
+                conn,
+                inst_id,
+                provider=provider,
+                force_write=False,
+                daily_only=True,
+            )
+            results.append(res)
+        except Exception as exc:
+            logger.exception("Hourly daily sync failed for institution %s: %s", inst_id, exc)
+            results.append({"institution_id": inst_id, "status": "error", "error": str(exc)})
+    return results
+
+
 async def nightly_sync_scheduler_loop(
     stop_event: asyncio.Event,
     on_data_changed: Optional[Callable[[], None]] = None,
 ) -> None:
     """
     Lightweight background asyncio loop running inside the FastAPI process.
-    - Runs periodic `daily_only=True` Plaid syncs every `daily_sync_interval_minutes`
-      (default 60m) without touching monthly/manual 2FA items.
+    - Runs periodic `daily_only=True` Plaid syncs per institution every
+      `daily_sync_interval_minutes` (default 60m) without touching monthly/manual 2FA items.
     - Triggers full `sync_all_institutions`, Zillow, and (when connected) the daily
       Google Drive rolling backup once per day at `SYNC_HOUR:SYNC_MINUTE` (default 03:17).
     """
@@ -1512,30 +1575,20 @@ async def nightly_sync_scheduler_loop(
     last_sync_date: Optional[str] = None
     last_zillow_date: Optional[str] = None
     last_backup_date: Optional[str] = None
-    last_daily_sync_at: Optional[datetime] = None
-
-    try:
-        with get_db() as conn:
-            row = conn.execute(
-                """
-                SELECT MAX(i.last_synced_at) AS latest
-                FROM institutions i
-                WHERE i.provider = 'plaid'
-                  AND i.last_synced_at IS NOT NULL
-                  AND (
-                      NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id)
-                      OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
-                  )
-                """
-            ).fetchone()
-            if row and row["latest"]:
-                last_daily_sync_at = _parse_utc_iso(row["latest"])
-    except Exception:
-        last_daily_sync_at = None
+    last_attempted: Dict[int, datetime] = {}
 
     def _run_plaid_sync(daily_only: bool) -> List[Dict[str, Any]]:
         with get_db() as conn:
             return sync_all_institutions(conn, force_write=False, daily_only=daily_only)
+
+    def _run_due_daily_sync(interval_minutes: int, now_utc: datetime) -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            return sync_due_daily_institutions(
+                conn,
+                interval_minutes=interval_minutes,
+                now_utc=now_utc,
+                last_attempted=last_attempted,
+            )
 
     while not stop_event.is_set():
         try:
@@ -1546,9 +1599,12 @@ async def nightly_sync_scheduler_loop(
 
             if is_scheduled_window and settings.sync_enabled and last_sync_date != today_str:
                 last_sync_date = today_str
-                last_daily_sync_at = datetime.now(timezone.utc)
                 logger.info("Starting scheduled nightly Plaid sync for %s", today_str)
                 sres = await asyncio.to_thread(_run_plaid_sync, False)
+                now_done = datetime.now(timezone.utc)
+                for r in sres:
+                    if r.get("institution_id") is not None:
+                        last_attempted[int(r["institution_id"])] = now_done
                 if _did_sync_change_data(sres) and on_data_changed is not None:
                     try:
                         on_data_changed()
@@ -1557,18 +1613,11 @@ async def nightly_sync_scheduler_loop(
 
             now_utc = datetime.now(timezone.utc)
             interval_min = int(getattr(settings, "daily_sync_interval_minutes", 60) or 0)
-            if (
-                settings.sync_enabled
-                and interval_min > 0
-                and (
-                    last_daily_sync_at is None
-                    or (now_utc - last_daily_sync_at) >= timedelta(minutes=interval_min)
-                )
-            ):
-                last_daily_sync_at = now_utc
-                logger.info("Starting periodic daily Plaid sync (interval=%dm)", interval_min)
+            if settings.sync_enabled and interval_min > 0:
                 try:
-                    dres = await asyncio.to_thread(_run_plaid_sync, True)
+                    dres = await asyncio.to_thread(_run_due_daily_sync, interval_min, now_utc)
+                    if dres:
+                        logger.info("Periodic daily Plaid sync checked %d due institution(s)", len(dres))
                     if _did_sync_change_data(dres) and on_data_changed is not None:
                         try:
                             on_data_changed()

@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     zillow_zpid TEXT,                    -- Optional Zillow ZPID for automated weekly Zestimate sync
     zillow_url TEXT,                     -- Optional Zillow property URL
     property_meta TEXT,                  -- Optional JSON metadata (address, specs, rent_zestimate, last_sold_price)
+    display_group TEXT,                  -- Optional override for Home/Picker group label
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -523,6 +524,7 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "accounts", "zillow_zpid", "TEXT")
         _ensure_column(conn, "accounts", "zillow_url", "TEXT")
         _ensure_column(conn, "accounts", "property_meta", "TEXT")
+        _ensure_column(conn, "accounts", "display_group", "TEXT")
         _ensure_column(conn, "accounts", "last_written_date", "TEXT")
         _ensure_column(conn, "category_groups", "icon", "TEXT")
         _ensure_column(conn, "category_groups", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")

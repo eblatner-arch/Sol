@@ -1575,6 +1575,23 @@ export default function SettingsView({
                                         </select>
                                       </div>
 
+                                      <div className="field">
+                                        <label>Display Group (Home)</label>
+                                        <select
+                                          className="select"
+                                          value={a.display_group || ''}
+                                          onChange={(e) => patchAccount(a.id, { display_group: e.target.value })}
+                                        >
+                                          <option value="">Auto (by Account Type)</option>
+                                          <option value="Cash & Banking">Cash &amp; Banking</option>
+                                          <option value="Credit Cards">Credit Cards</option>
+                                          <option value="Investments & Retirement">Investments &amp; Retirement</option>
+                                          <option value="Real Estate & Assets">Real Estate &amp; Assets</option>
+                                          <option value="Loans & Mortgages">Loans &amp; Mortgages</option>
+                                          <option value="Other Accounts">Other Accounts</option>
+                                        </select>
+                                      </div>
+
                                       {isManual && (
                                         <div className="field">
                                           <label>Bank / Provider</label>

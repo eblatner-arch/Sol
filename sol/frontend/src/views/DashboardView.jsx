@@ -27,6 +27,7 @@ function opensBalanceHistory(acct) {
   return (
     acct.account_type === 'investment' ||
     acct.account_type === 'asset' ||
+    Number(acct.holdings_count || 0) > 0 ||
     Boolean((acct.zillow_zpid || '').trim()) ||
     acct.tracking_mode === 'balance_only'
   );
@@ -100,7 +101,7 @@ export default function DashboardView({
 
   const groupedMap = {};
   orderedActiveAccounts.forEach((a) => {
-    const label = getAccountGroupLabel(a.account_type);
+    const label = getAccountGroupLabel(a.account_type, a.display_group);
     if (!groupedMap[label]) groupedMap[label] = [];
     groupedMap[label].push(a);
   });

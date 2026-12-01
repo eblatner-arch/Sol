@@ -13,7 +13,7 @@ const GROUP_ORDER = [
 ];
 
 function typeFilterKey(acct) {
-  const grp = getAccountGroupLabel(acct.account_type);
+  const grp = getAccountGroupLabel(acct.account_type, acct.display_group);
   if (grp === 'Cash & Banking') return 'cash';
   if (grp === 'Credit Cards') return 'credit';
   if (grp === 'Investments & Retirement') return 'investments';
@@ -70,7 +70,7 @@ export default function AccountPicker({
         const hay = `${acct.name || ''} ${acct.mask || ''} ${acct.institution_name || ''} ${acct.account_type || ''}`.toLowerCase();
         if (!hay.includes(query)) continue;
       }
-      const grp = getAccountGroupLabel(acct.account_type);
+      const grp = getAccountGroupLabel(acct.account_type, acct.display_group);
       if (!byGroup[grp]) byGroup[grp] = [];
       byGroup[grp].push(acct);
     }

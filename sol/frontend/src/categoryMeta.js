@@ -78,7 +78,9 @@ export function getMerchantAvatar(tx) {
   return { badge, color: colors[sum % colors.length] };
 }
 
-export function getAccountGroupLabel(accountType = '') {
+export function getAccountGroupLabel(accountType = '', displayGroup = '') {
+  const override = String(displayGroup || '').trim();
+  if (override) return override;
   switch (accountType) {
     case 'checking':
     case 'savings':

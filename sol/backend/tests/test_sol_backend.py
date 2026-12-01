@@ -4629,6 +4629,141 @@ def test_market_data_ticker_returns_and_api_endpoint(tmp_path: Path, monkeypatch
         assert "VMFXX" not in body["returns"]
 
 
+def test_per_institution_hourly_sync_not_delayed_by_other_bank(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime as _dt
+    from datetime import timedelta, timezone as _tz
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.providers.base import NormalizedAccount, ProviderSyncResult, SyncProvider
+    from sol.backend.sync_service import sync_due_daily_institutions
+
+    db_file = str(tmp_path / "hourly_per_inst.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    synced_tokens = []
+
+    class _CountingProvider(SyncProvider):
+        provider_name = "plaid"
+
+        def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+            synced_tokens.append(decrypted_credential)
+            return ProviderSyncResult(
+                accounts=[
+                    NormalizedAccount(
+                        external_account_id=f"ext_{decrypted_credential}",
+                        name="Checking",
+                        official_name="Checking",
+                        mask="1000",
+                        account_type="checking",
+                        current_balance=1200.0,
+                    )
+                ],
+                status="ok",
+            )
+
+    now = _dt(2026, 12, 1, 19, 30, 0, tzinfo=_tz.utc)
+    recent_iso = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_iso = (now - timedelta(minutes=65)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with get_db(db_file) as conn:
+        enc_recent = encrypt_secret("tok_recent", key_file)
+        enc_stale = encrypt_secret("tok_stale", key_file)
+        enc_monthly = encrypt_secret("tok_monthly", key_file)
+
+        i_recent = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status, last_synced_at) VALUES ('plaid', 'item_r', 'Recent Bank', ?, 'ok', ?)",
+                (enc_recent, recent_iso),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_tok_recent', 'Recent Checking', 'checking', 'daily')",
+            (i_recent,),
+        )
+
+        i_stale = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status, last_synced_at) VALUES ('plaid', 'item_s', 'Stale Bank', ?, 'ok', ?)",
+                (enc_stale, stale_iso),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_tok_stale', 'Stale Checking', 'checking', 'daily')",
+            (i_stale,),
+        )
+
+        i_monthly = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status, last_synced_at) VALUES ('plaid', 'item_m', 'Monthly 401k', ?, 'ok', ?)",
+                (enc_monthly, stale_iso),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_tok_monthly', '401k', 'investment', 'monthly')",
+            (i_monthly,),
+        )
+
+        attempted = {}
+        res = sync_due_daily_institutions(
+            conn,
+            interval_minutes=60,
+            now_utc=now,
+            last_attempted=attempted,
+            provider=_CountingProvider(),
+        )
+        assert [r["institution_id"] for r in res] == [i_stale]
+        assert synced_tokens == ["tok_stale"]
+        assert i_stale in attempted
+
+
+def test_account_custom_display_group_and_holdings_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fastapi.testclient import TestClient
+    from sol.backend.main import _list_accounts_with_latest_balance, app
+
+    db_file = str(tmp_path / "display_group.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        acct_id = int(
+            conn.execute(
+                "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('ML Cash MMF', 'investment', 'balance_only', 'daily')"
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO investment_holdings (account_id, security_id, ticker_symbol, security_name, quantity, institution_value)
+            VALUES (?, 'sec_mmf', 'TTTXX', 'BlackRock Treasury Trust', 5817.0, 5817.0)
+            """,
+            (acct_id,),
+        )
+
+    with TestClient(app) as client:
+        r_bad = client.patch(f"/api/accounts/{acct_id}", json={"display_group": "Bogus Group"})
+        assert r_bad.status_code == 400
+
+        r_ok = client.patch(f"/api/accounts/{acct_id}", json={"display_group": "Cash & Banking"})
+        assert r_ok.status_code == 200
+
+        with get_db(db_file) as conn:
+            acct = next(a for a in _list_accounts_with_latest_balance(conn) if a["id"] == acct_id)
+            assert acct["account_type"] == "investment"
+            assert acct["display_group"] == "Cash & Banking"
+            assert acct["holdings_count"] == 1
+
+        r_clear = client.patch(f"/api/accounts/{acct_id}", json={"display_group": ""})
+        assert r_clear.status_code == 200
+        with get_db(db_file) as conn:
+            acct2 = next(a for a in _list_accounts_with_latest_balance(conn) if a["id"] == acct_id)
+            assert acct2["display_group"] is None
+
+
+
 
 
 
