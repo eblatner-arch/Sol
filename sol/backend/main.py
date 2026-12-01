@@ -216,7 +216,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.2",
+    version="1.35.3",
     lifespan=lifespan,
 )
 
@@ -341,6 +341,7 @@ class AccountGroupOrderPayload(BaseModel):
 class AccountAttachPlaidPayload(BaseModel):
     plaid_account_id: int
     sync_start_date: Optional[str] = None
+    disconnect_old_institution: bool = False
 
 
 class DuplicateMergePayload(BaseModel):
@@ -1797,6 +1798,7 @@ def api_attach_plaid_to_manual_account(manual_account_id: int, payload: AccountA
                 manual_account_id=manual_account_id,
                 plaid_account_id=payload.plaid_account_id,
                 sync_start_date=payload.sync_start_date,
+                disconnect_old_institution=payload.disconnect_old_institution,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

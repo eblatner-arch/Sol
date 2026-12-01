@@ -456,56 +456,83 @@ export default function SettingsView({
   }
 
   function openAttachModal({ manualAccount = null, plaidAccount = null }) {
-    const availableManual = accounts.filter(
-      (a) => !a.is_closed && a.institution_provider !== 'plaid' && !a.external_account_id && !a.zillow_zpid
-    );
+    const availableTargets = accounts.filter((a) => !a.is_closed && !a.zillow_zpid);
     const availablePlaid = accounts.filter(
       (a) => !a.is_closed && a.institution_provider === 'plaid' && Boolean(a.external_account_id)
     );
-    if (availableManual.length === 0 || availablePlaid.length === 0) return;
+    if (availableTargets.length < 2 || availablePlaid.length === 0) return;
 
-    const chosenManual =
-      manualAccount ||
-      availableManual.find(
-        (m) =>
-          plaidAccount &&
-          ((m.mask && plaidAccount.mask && m.mask.slice(-4) === plaidAccount.mask.slice(-4)) ||
-            m.account_type === plaidAccount.account_type)
-      ) ||
-      availableManual[0];
+    let chosenTarget = manualAccount;
+    let chosenPlaid = plaidAccount;
 
-    const chosenPlaid =
-      plaidAccount ||
-      availablePlaid.find(
-        (p) =>
-          chosenManual &&
-          ((p.mask && chosenManual.mask && p.mask.slice(-4) === chosenManual.mask.slice(-4)) ||
-            p.account_type === chosenManual.account_type)
-      ) ||
-      availablePlaid[0];
+    if (!chosenPlaid) {
+      const otherPlaid = availablePlaid.filter((p) => !chosenTarget || p.id !== chosenTarget.id);
+      chosenPlaid =
+        otherPlaid.find(
+          (p) =>
+            chosenTarget &&
+            ((p.mask && chosenTarget.mask && p.mask.slice(-4) === chosenTarget.mask.slice(-4)) ||
+              p.account_type === chosenTarget.account_type)
+        ) || otherPlaid[0];
+    }
+    if (!chosenPlaid) return;
+
+    if (!chosenTarget) {
+      const otherTargets = availableTargets.filter((t) => t.id !== chosenPlaid.id);
+      chosenTarget =
+        otherTargets.find(
+          (t) =>
+            t.mask &&
+            chosenPlaid.mask &&
+            t.mask.slice(-4) === chosenPlaid.mask.slice(-4) &&
+            t.account_type === chosenPlaid.account_type
+        ) ||
+        otherTargets.find((t) => t.account_type === chosenPlaid.account_type) ||
+        otherTargets[0];
+    }
+    if (!chosenTarget || chosenTarget.id === chosenPlaid.id) return;
+
+    const isCrossPlaid =
+      chosenTarget.institution_provider === 'plaid' &&
+      chosenTarget.institution_id &&
+      chosenTarget.institution_id !== chosenPlaid.institution_id;
 
     setAttachModal({
-      manualId: String(chosenManual.id),
+      manualId: String(chosenTarget.id),
       plaidId: String(chosenPlaid.id),
-      sync_start_date: chosenManual.sync_start_date || '',
+      sync_start_date: chosenTarget.sync_start_date || '',
+      disconnect_old_institution: Boolean(isCrossPlaid && slots.unlimited),
     });
   }
 
   async function handleConfirmAttachPlaid(e) {
     e.preventDefault();
     if (!attachModal?.manualId || !attachModal?.plaidId) return;
+    if (String(attachModal.manualId) === String(attachModal.plaidId)) {
+      notify('Choose two different accounts.');
+      return;
+    }
     setAttaching(true);
     try {
       const res = await api.attachPlaidToManualAccount(Number(attachModal.manualId), {
         plaid_account_id: Number(attachModal.plaidId),
         sync_start_date: attachModal.sync_start_date,
+        disconnect_old_institution: Boolean(attachModal.disconnect_old_institution),
       });
       const details = [];
       if (res.tx_moved) details.push(`${res.tx_moved} new`);
       if (res.tx_linked_existing) details.push(`${res.tx_linked_existing} matched existing`);
       if (res.tx_skipped_cutoff) details.push(`${res.tx_skipped_cutoff} skipped before cutoff`);
       const detailText = details.length ? ` (${details.join(', ')})` : '';
-      notify(`"${res.manual_account_name}" is now synced via Plaid${detailText}`);
+      let extraMsg = '';
+      if (res.old_institution_disconnected) {
+        extraMsg = ` · Disconnected old "${res.old_institution_name}" login`;
+      } else if (res.old_institution_disconnect_error) {
+        extraMsg = ` · Note: old login not disconnected (${res.old_institution_disconnect_error})`;
+      } else if (res.old_institution_remaining_accounts > 0 && attachModal.disconnect_old_institution) {
+        extraMsg = ` · Kept "${res.old_institution_name}" (${res.old_institution_remaining_accounts} other account(s) still linked)`;
+      }
+      notify(`"${res.manual_account_name}" is now synced via ${res.institution_name || 'Plaid'}${detailText}${extraMsg}`);
       setAttachModal(null);
       await loadSettingsData();
       if (onDataChanged) await onDataChanged();
@@ -771,12 +798,21 @@ export default function SettingsView({
   const manualAccounts = accounts.filter(
     (a) => !a.is_closed && a.institution_provider !== 'plaid' && !a.external_account_id && !a.zillow_zpid
   );
+  const takeoverTargetAccounts = accounts.filter((a) => !a.is_closed && !a.zillow_zpid);
   const selectedAttachManual = attachModal
-    ? manualAccounts.find((a) => String(a.id) === String(attachModal.manualId))
+    ? takeoverTargetAccounts.find((a) => String(a.id) === String(attachModal.manualId))
     : null;
   const selectedAttachPlaid = attachModal
     ? plaidAccounts.find((a) => String(a.id) === String(attachModal.plaidId))
     : null;
+  const showDisconnectOldOption = Boolean(
+    selectedAttachManual &&
+      selectedAttachPlaid &&
+      selectedAttachManual.institution_provider === 'plaid' &&
+      selectedAttachManual.institution_id &&
+      selectedAttachManual.institution_id !== selectedAttachPlaid.institution_id &&
+      (slots.unlimited || String(selectedAttachManual.external_account_id || '').startsWith('sim_'))
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -1474,14 +1510,14 @@ export default function SettingsView({
                                         Attach Plaid…
                                       </button>
                                     )}
-                                    {isPlaid && manualAccounts.length > 0 && (
+                                    {isPlaid && takeoverTargetAccounts.some((x) => x.id !== a.id) && (
                                       <button
                                         type="button"
                                         className="btn btn-subtle btn-sm"
-                                        title="Move this Plaid connection onto an existing manual account"
+                                        title="Move this Plaid connection onto an existing manual or Plaid account to preserve its history"
                                         onClick={() => openAttachModal({ plaidAccount: a })}
                                       >
-                                        Take Over Manual…
+                                        Take Over Account…
                                       </button>
                                     )}
                                   </div>
@@ -2218,55 +2254,109 @@ export default function SettingsView({
       {/* SUBTAB 5: AI & MCP SERVER (GEMINI WEB) */}
       {subTab === 'mcp' && <McpServerCard notify={notify} />}
 
-      {/* Attach Plaid Account -> Take Over Manual Account Modal */}
+      {/* Attach Plaid Account -> Take Over Existing Manual or Plaid Account Modal */}
       {attachModal && (
         <SheetModal
-          title="Attach Plaid to Manual Account"
+          title="Take Over Existing Account"
           maxWidth={500}
           onClose={() => !attaching && setAttachModal(null)}
         >
           <form onSubmit={handleConfirmAttachPlaid} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-              The Plaid connection will take over your manual account — keeping its <strong>name, order, type, imported transactions, balance history, and cutoff date</strong>, then removing the duplicate Plaid account.
+              The new Plaid connection will take over your existing account — keeping its <strong>name, order, type, transactions, balance history, and cutoff date</strong>, then removing the duplicate Plaid entry.
             </div>
 
             <div className="field">
-              <label>Manual Account to Keep</label>
+              <label>Existing Account to Keep (Preserves History)</label>
               <select
                 className="select"
                 value={attachModal.manualId}
                 onChange={(e) => {
                   const nextId = e.target.value;
-                  const nextManual = manualAccounts.find((a) => String(a.id) === nextId);
+                  const nextTarget = takeoverTargetAccounts.find((a) => String(a.id) === nextId);
+                  const nextIsCrossPlaid = Boolean(
+                    nextTarget &&
+                      selectedAttachPlaid &&
+                      nextTarget.institution_provider === 'plaid' &&
+                      nextTarget.institution_id &&
+                      nextTarget.institution_id !== selectedAttachPlaid.institution_id
+                  );
                   setAttachModal({
                     ...attachModal,
                     manualId: nextId,
-                    sync_start_date: nextManual?.sync_start_date || '',
+                    sync_start_date: nextTarget?.sync_start_date || '',
+                    disconnect_old_institution: Boolean(nextIsCrossPlaid && slots.unlimited),
                   });
                 }}
               >
-                {manualAccounts.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}{m.mask ? ` ··${m.mask}` : ''}{m.institution_name ? ` (${m.institution_name})` : ''}
-                  </option>
-                ))}
+                {takeoverTargetAccounts
+                  .filter((m) => String(m.id) !== String(attachModal.plaidId))
+                  .map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}{m.mask ? ` ··${m.mask}` : ''} — {m.institution_provider === 'plaid' ? `Plaid · ${m.institution_name || 'Bank'}` : `Manual${m.institution_name ? ` · ${m.institution_name}` : ''}`}
+                    </option>
+                  ))}
               </select>
             </div>
 
             <div className="field">
-              <label>Plaid Account to Attach</label>
+              <label>New Plaid Account to Attach</label>
               <select
                 className="select"
                 value={attachModal.plaidId}
-                onChange={(e) => setAttachModal({ ...attachModal, plaidId: e.target.value })}
+                onChange={(e) => {
+                  const nextPlaidId = e.target.value;
+                  const nextPlaid = plaidAccounts.find((p) => String(p.id) === nextPlaidId);
+                  const nextIsCrossPlaid = Boolean(
+                    selectedAttachManual &&
+                      nextPlaid &&
+                      selectedAttachManual.institution_provider === 'plaid' &&
+                      selectedAttachManual.institution_id &&
+                      selectedAttachManual.institution_id !== nextPlaid.institution_id
+                  );
+                  setAttachModal({
+                    ...attachModal,
+                    plaidId: nextPlaidId,
+                    disconnect_old_institution: Boolean(nextIsCrossPlaid && slots.unlimited),
+                  });
+                }}
               >
-                {plaidAccounts.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}{p.mask ? ` ··${p.mask}` : ''}{p.institution_name ? ` (${p.institution_name})` : ''}
-                  </option>
-                ))}
+                {plaidAccounts
+                  .filter((p) => String(p.id) !== String(attachModal.manualId))
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}{p.mask ? ` ··${p.mask}` : ''}{p.institution_name ? ` (${p.institution_name})` : ''}
+                    </option>
+                  ))}
               </select>
             </div>
+
+            {showDisconnectOldOption && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-hairline)',
+                  fontSize: 12.5,
+                  cursor: 'pointer',
+                  lineHeight: 1.45,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(attachModal.disconnect_old_institution)}
+                  onChange={(e) => setAttachModal({ ...attachModal, disconnect_old_institution: e.target.checked })}
+                  style={{ marginTop: 2 }}
+                />
+                <span>
+                  Disconnect old <strong>{selectedAttachManual.institution_name}</strong> Plaid login if no other accounts remain (stops monthly Plaid fee)
+                </span>
+              </label>
+            )}
 
             {selectedAttachManual?.tracking_mode !== 'balance_only' && (
               <div className="field">

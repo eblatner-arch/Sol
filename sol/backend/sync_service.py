@@ -294,18 +294,36 @@ def ensure_institution_logo(
     logo = meta.get("logo_base64")
     color = meta.get("primary_color")
     if not logo and not color:
+        if force and (inst.get("logo_base64") or "").strip():
+            conn.execute(
+                "UPDATE institutions SET logo_base64 = NULL WHERE id = ?",
+                (int(institution_id),),
+            )
+            return True
         return False
 
-    conn.execute(
-        """
-        UPDATE institutions
-        SET logo_base64 = COALESCE(?, logo_base64),
-            primary_color = COALESCE(?, primary_color),
-            plaid_institution_id = COALESCE(plaid_institution_id, ?)
-        WHERE id = ?
-        """,
-        (logo, color, meta.get("plaid_institution_id"), int(institution_id)),
-    )
+    if force:
+        conn.execute(
+            """
+            UPDATE institutions
+            SET logo_base64 = ?,
+                primary_color = COALESCE(?, primary_color),
+                plaid_institution_id = COALESCE(plaid_institution_id, ?)
+            WHERE id = ?
+            """,
+            (logo, color, meta.get("plaid_institution_id"), int(institution_id)),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE institutions
+            SET logo_base64 = COALESCE(?, logo_base64),
+                primary_color = COALESCE(?, primary_color),
+                plaid_institution_id = COALESCE(plaid_institution_id, ?)
+            WHERE id = ?
+            """,
+            (logo, color, meta.get("plaid_institution_id"), int(institution_id)),
+        )
     return True
 
 
@@ -691,12 +709,15 @@ def takeover_manual_account_with_plaid(
     manual_account_id: int,
     plaid_account_id: int,
     sync_start_date: Optional[str] = None,
+    disconnect_old_institution: bool = False,
+    provider: Optional[PlaidProvider] = None,
 ) -> Dict[str, Any]:
     """
-    Transfers a Plaid account's live connection onto an existing manual account,
-    preserving the manual account's name, type, sort order, imported transactions,
+    Transfers a Plaid account's live connection onto an existing manual OR Plaid account,
+    preserving the target account's name, type, sort order, imported/existing transactions,
     balance history, and `sync_start_date` ("Ignore Plaid Before") cutoff, then
-    removes the duplicate Plaid shell account.
+    removes the duplicate Plaid shell account and optionally disconnects the old Plaid
+    institution (`/item/remove`) when no accounts remain on it.
     """
     import re
 
@@ -713,13 +734,11 @@ def takeover_manual_account_with_plaid(
         (int(manual_account_id),),
     ).fetchone()
     if not manual_row:
-        raise ValueError("Manual account not found.")
+        raise ValueError("Target account not found.")
     manual = dict(manual_row)
 
     if manual.get("is_closed"):
         raise ValueError(f"'{manual['name']}' is closed. Reopen it before attaching Plaid.")
-    if manual.get("institution_provider") == "plaid" or manual.get("external_account_id"):
-        raise ValueError(f"'{manual['name']}' is already linked to Plaid.")
     if (manual.get("zillow_zpid") or "").strip():
         raise ValueError(f"'{manual['name']}' is a Zillow property and cannot be linked to Plaid.")
 
@@ -750,6 +769,7 @@ def takeover_manual_account_with_plaid(
         cutoff = (manual.get("sync_start_date") or "").strip()
 
     old_manual_inst_id = manual.get("institution_id")
+    old_was_plaid = manual.get("institution_provider") == "plaid"
     plaid_ext_id = plaid["external_account_id"]
     new_cadence = (
         _default_plaid_cadence(manual.get("account_type"))
@@ -806,6 +826,11 @@ def takeover_manual_account_with_plaid(
         ).fetchall()
     ]
     matcher = TxMatcher(conn, account_ids=[int(manual_account_id)], allowed_sources={"csv", "manual"})
+    provider_matcher = (
+        TxMatcher(conn, account_ids=[int(manual_account_id)], allowed_sources={"provider"})
+        if old_was_plaid
+        else None
+    )
 
     for ptx in plaid_txs:
         pid = int(ptx["id"])
@@ -849,6 +874,14 @@ def takeover_manual_account_with_plaid(
                 merchant_texts=[ptx.get("merchant_clean"), ptx.get("merchant_raw")],
                 incoming_ext_id=p_ext,
             )
+            if matched_existing is None and provider_matcher is not None:
+                matched_existing = provider_matcher.match(
+                    account_id=int(manual_account_id),
+                    tx_date=ptx["tx_date"],
+                    amount=float(ptx["amount"]),
+                    merchant_texts=[ptx.get("merchant_clean"), ptx.get("merchant_raw")],
+                    incoming_ext_id=None,
+                )
 
         if matched_existing:
             target_id = int(matched_existing["id"])
@@ -959,9 +992,28 @@ def takeover_manual_account_with_plaid(
         (int(manual_account_id), int(plaid_account_id)),
     )
 
-    # Remove the now-empty Plaid shell account and clean up any orphaned manual institution
+    # Remove the now-empty Plaid shell account and clean up / disconnect the old institution
     conn.execute("DELETE FROM accounts WHERE id = ?", (int(plaid_account_id),))
-    _cleanup_orphan_manual_institution(conn, old_manual_inst_id)
+    old_institution_disconnected = False
+    old_institution_name = manual.get("institution_name")
+    old_institution_remaining_accounts: Optional[int] = None
+    old_institution_disconnect_error: Optional[str] = None
+
+    if old_was_plaid and old_manual_inst_id and int(old_manual_inst_id) != int(plaid["institution_id"]):
+        remaining_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM accounts WHERE institution_id = ?",
+            (int(old_manual_inst_id),),
+        ).fetchone()
+        old_institution_remaining_accounts = int(remaining_row["cnt"]) if remaining_row else 0
+        if disconnect_old_institution and old_institution_remaining_accounts == 0:
+            try:
+                dres = disconnect_plaid_institution(conn, int(old_manual_inst_id), provider=provider)
+                old_institution_disconnected = True
+                old_institution_name = dres.get("institution_name") or old_institution_name
+            except Exception as exc:
+                old_institution_disconnect_error = str(exc)
+    elif not old_was_plaid:
+        _cleanup_orphan_manual_institution(conn, old_manual_inst_id)
 
     from .transfer_service import auto_link_transfers
 
@@ -982,6 +1034,10 @@ def takeover_manual_account_with_plaid(
         "tx_skipped_deleted": tx_skipped_deleted,
         "tx_skipped_balance_only": tx_skipped_balance_only,
         "balances_merged": balances_merged,
+        "old_institution_disconnected": old_institution_disconnected,
+        "old_institution_name": old_institution_name,
+        "old_institution_remaining_accounts": old_institution_remaining_accounts,
+        "old_institution_disconnect_error": old_institution_disconnect_error,
     }
 
 

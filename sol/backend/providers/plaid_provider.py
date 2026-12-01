@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -344,33 +345,56 @@ class PlaidProvider(SyncProvider):
 
         clean_name = (institution_name or "").strip()
         if not logo and clean_name:
-            try:
-                resp = self._post(
-                    "/institutions/search",
-                    {
-                        "query": clean_name,
-                        "products": None,
-                        "country_codes": ["US"],
-                        "options": {"include_optional_metadata": True},
-                    },
-                )
-                candidates = resp.get("institutions") or []
-                lower_target = clean_name.lower()
-                # Prefer exact name match with a logo, then first candidate with a logo
-                chosen = next(
-                    (c for c in candidates if (c.get("name") or "").strip().lower() == lower_target and c.get("logo")),
-                    None,
-                )
-                if chosen is None:
-                    chosen = next((c for c in candidates if c.get("logo")), None)
-                if chosen is None and candidates:
-                    chosen = candidates[0]
-                if chosen:
-                    logo = chosen.get("logo") or logo
-                    primary_color = chosen.get("primary_color") or primary_color
-                    resolved_id = resolved_id or chosen.get("institution_id")
-            except Exception:
-                pass
+            queries: List[str] = [clean_name]
+            parent_name = re.split(r"\s+(?:[-–—]|\()\s*", clean_name, maxsplit=1)[0].strip()
+            if parent_name and parent_name.lower() != clean_name.lower():
+                queries.append(parent_name)
+
+            for query in queries:
+                try:
+                    resp = self._post(
+                        "/institutions/search",
+                        {
+                            "query": query,
+                            "products": None,
+                            "country_codes": ["US"],
+                            "options": {"include_optional_metadata": True},
+                        },
+                    )
+                    candidates = resp.get("institutions") or []
+                    q_low = query.lower()
+                    word_re = re.compile(rf"\b{re.escape(q_low)}\b")
+
+                    def _score_candidate(c: Dict[str, Any]) -> int:
+                        if not c.get("logo"):
+                            return 0
+                        cname = (c.get("name") or "").strip().lower()
+                        if not cname:
+                            return 0
+                        if cname == q_low:
+                            return 4
+                        if (
+                            cname.startswith(q_low + " ")
+                            or cname.startswith(q_low + "-")
+                            or cname.startswith(q_low + "–")
+                        ):
+                            return 3
+                        if word_re.search(cname):
+                            return 2
+                        return 0
+
+                    scored = [( _score_candidate(c), c ) for c in candidates]
+                    scored = [(s, c) for s, c in scored if s > 0]
+                    scored.sort(key=lambda item: item[0], reverse=True)
+                    chosen = scored[0][1] if scored else None
+                    if chosen:
+                        logo = chosen.get("logo") or logo
+                        primary_color = chosen.get("primary_color") or primary_color
+                        resolved_id = resolved_id or chosen.get("institution_id")
+                        if logo:
+                            break
+                except Exception:
+                    pass
 
         return {
             "logo_base64": logo,

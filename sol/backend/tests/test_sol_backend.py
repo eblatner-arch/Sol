@@ -4261,3 +4261,175 @@ def test_sync_all_institutions_daily_only_and_interval_config(tmp_path: Path, mo
         assert called_tokens == ["tok_daily"]
 
 
+def test_plaid_to_plaid_takeover_and_auto_disconnect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.sync_service import takeover_manual_account_with_plaid
+
+    db_file = str(tmp_path / "plaid_takeover.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    removed_tokens = []
+
+    class _MockRemoveProvider(PlaidProvider):
+        def remove_item(self, access_token: str):
+            removed_tokens.append(access_token)
+            return {"removed": True}
+
+    settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="cid",
+        plaid_secret="csec",
+        plaid_trial_item_cap=0,
+    )
+    mock_plaid = _MockRemoveProvider(settings=settings)
+
+    with get_db(db_file) as conn:
+        enc_old_single = encrypt_secret("tok_old_schwab", key_file)
+        enc_old_multi = encrypt_secret("tok_old_multi", key_file)
+        enc_new = encrypt_secret("tok_new_workplace", key_file)
+
+        i_old_single = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_old_1', 'Charles Schwab', ?, 'ok')",
+                (enc_old_single,),
+            ).lastrowid
+        )
+        old_acct = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, mask, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_old_401k', 'United 401k', '4010', 'investment', 'balance_only', 'monthly')",
+                (i_old_single,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO account_balances (account_id, balance_date, current_balance, source) VALUES (?, '2026-01-15', 150000.0, 'csv')",
+            (old_acct,),
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, 'plaid_old_tx_1', '2026-11-01', 500.0, 'CONTRIBUTION', 'Contribution')",
+            (old_acct,),
+        )
+
+        i_new = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, product_scope, name, encrypted_credentials, status) VALUES ('plaid', 'item_new_1', 'investments', 'Charles Schwab - Retirement Plan Center', ?, 'ok')",
+                (enc_new,),
+            ).lastrowid
+        )
+        new_acct = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, mask, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_new_401k', 'Schwab Workplace 401k', '4010', 'investment', 'balance_only', 'monthly')",
+                (i_new,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO account_balances (account_id, balance_date, current_balance, source) VALUES (?, '2026-12-01', 162000.0, 'sync')",
+            (new_acct,),
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, 'plaid_new_tx_1', '2026-11-01', 500.0, 'CONTRIBUTION', 'Contribution')",
+            (new_acct,),
+        )
+
+        res = takeover_manual_account_with_plaid(
+            conn,
+            manual_account_id=old_acct,
+            plaid_account_id=new_acct,
+            disconnect_old_institution=True,
+            provider=mock_plaid,
+        )
+        assert res["status"] == "ok"
+        assert res["old_institution_disconnected"] is True
+        assert res["old_institution_name"] == "Charles Schwab"
+        assert removed_tokens == ["tok_old_schwab"]
+
+        # Old institution removed; kept account now points to new institution & retains history
+        assert conn.execute("SELECT id FROM institutions WHERE id = ?", (i_old_single,)).fetchone() is None
+        kept = conn.execute("SELECT * FROM accounts WHERE id = ?", (old_acct,)).fetchone()
+        assert kept["institution_id"] == i_new
+        assert kept["external_account_id"] == "ext_new_401k"
+        assert kept["name"] == "United 401k"
+        bals = conn.execute("SELECT balance_date FROM account_balances WHERE account_id = ? ORDER BY balance_date", (old_acct,)).fetchall()
+        assert [b["balance_date"] for b in bals] == ["2026-01-15", "2026-12-01"]
+
+        # Second scenario: if old institution still has another account, do NOT disconnect it
+        i_old_multi = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_old_m', 'Multi Bank', ?, 'ok')",
+                (enc_old_multi,),
+            ).lastrowid
+        )
+        acct_m1 = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, account_type) VALUES (?, 'ext_m1', 'Checking 1', 'checking')",
+                (i_old_multi,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type) VALUES (?, 'ext_m2', 'Savings 2', 'savings')",
+            (i_old_multi,),
+        )
+        new_m_shell = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, account_type) VALUES (?, 'ext_new_m1', 'New Checking', 'checking')",
+                (i_new,),
+            ).lastrowid
+        )
+        res2 = takeover_manual_account_with_plaid(
+            conn,
+            manual_account_id=acct_m1,
+            plaid_account_id=new_m_shell,
+            disconnect_old_institution=True,
+            provider=mock_plaid,
+        )
+        assert res2["old_institution_disconnected"] is False
+        assert res2["old_institution_remaining_accounts"] == 1
+        assert conn.execute("SELECT id FROM institutions WHERE id = ?", (i_old_multi,)).fetchone() is not None
+        assert removed_tokens == ["tok_old_schwab"]
+
+
+def test_plaid_institution_logo_parent_brand_fallback_and_strict_matching(tmp_path: Path):
+    settings = Settings(
+        database_path=str(tmp_path / "logo_match.db"),
+        secret_key_path=str(tmp_path / ".secret_key"),
+        plaid_client_id="cid",
+        plaid_secret="csec",
+    )
+    seen_queries = []
+
+    class _MockLogoProvider(PlaidProvider):
+        def _post(self, endpoint: str, payload, *, allow_item_remove: bool = False):
+            if endpoint == "/institutions/get_by_id":
+                return {"institution": {"institution_id": payload["institution_id"], "logo": None, "primary_color": None}}
+            if endpoint == "/institutions/search":
+                q = payload["query"]
+                seen_queries.append(q)
+                if q == "Charles Schwab - Retirement Plan Center":
+                    # Unrelated bank returned first by fuzzy search — must be rejected!
+                    return {
+                        "institutions": [
+                            {"institution_id": "ins_unrelated", "name": "First Plan Credit Union", "logo": "BADLOGO"},
+                        ]
+                    }
+                if q == "Charles Schwab":
+                    return {
+                        "institutions": [
+                            {"institution_id": "ins_schwab", "name": "Charles Schwab", "logo": "SCHWABLOGO", "primary_color": "#00a0df"},
+                        ]
+                    }
+            return {}
+
+    plaid = _MockLogoProvider(settings=settings)
+    meta = plaid.fetch_institution_metadata(
+        plaid_institution_id="ins_117615",
+        institution_name="Charles Schwab - Retirement Plan Center",
+    )
+    assert seen_queries == ["Charles Schwab - Retirement Plan Center", "Charles Schwab"]
+    assert meta["logo_base64"] == "SCHWABLOGO"
+    assert meta["primary_color"] == "#00a0df"
+
+
+

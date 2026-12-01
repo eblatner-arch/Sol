@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.35.3
+
+- **Plaid-to-Plaid Account Takeover + Auto-Disconnect:** `Take Over Account…` (in **Settings → Accounts**) now lets a newly connected Plaid account take over an existing Plaid account (as well as manual accounts) — preserving its name, balance history, transactions (with cross-login deduplication), bills, and rules — and optionally disconnects the old Plaid login (`/item/remove`) when no other accounts remain on it to stop the duplicate monthly Plaid fee.
+- **Smarter Bank Logo Matching:** Updated Plaid `/institutions/search` logo lookup to fall back to the parent brand name (e.g., `Charles Schwab - Retirement Plan Center` → `Charles Schwab`) and require exact, prefix, or whole-word name matches instead of accepting unrelated first search candidates.
+
 ## 1.35.2
 
 - **+ Add Investment Button:** Restored a dedicated **+ Add Investment** button next to **+ Add Bank** in **Settings → Accounts & Sync** (`product_scope: "investments"` via `/investments/holdings/get`) for connecting brokerages, 401(k)s, and invested HSAs.
