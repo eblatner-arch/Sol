@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.34.1
+
+- Auto-created transfer counterparts (`manual_xfer_*`) now adopt Plaid's merchant name, raw description, and posted date when Plaid downloads the real transaction.
+
 ## 1.34.0
 
 - **Smart Auto-Categorization (Past Merchant History + Full Plaid PFC v1/v2 Mapping):** Upgraded `smart_enrichment.py` and `sync_service.py` so incoming transactions without a custom rule or matching recurring bill now auto-categorize in order:
@@ -39,6 +43,11 @@
 - **iOS PWA Navigation & Drawer Stability:** Removed custom `useEdgeSwipeBack`, added a non-passive left-edge `touchstart` guard and standalone-mode `replaceState` history handling to prevent accidental iOS PWA swipe-back navigation, and locked `.mobile-drawer` to mobile viewports with immediate reset on navigation to eliminate overlapping double-sidebar glitches.
 - **Net Worth Chart — True Calendar Timeframe Ranges (3M, 6M, 1Y):** Replaced point-count slicing with calendar-date cutoffs relative to the latest snapshot date, updating the delta pill and x-axis labels accurately.
 - **Net Worth Chart — Smooth ALL Curve:** Added monthly/weekly downsampling for dense historical snapshots (preserving the first and latest snapshot), monotone cubic spline interpolation (`Fritsch-Carlson`), and clean hover/endpoint-only markers on dense series.
+=======
+## 1.31.2
+
+- Auto-created transfer counterparts (`manual_xfer_*`) now adopt Plaid's merchant name, raw description, and posted date when Plaid downloads the real transaction.
+>>>>>>> 6f15994 (v1.31.2: Let Plaid merchant name and posted date replace auto-created manual_xfer placeholders)
 
 ## 1.31.1
 

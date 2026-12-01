@@ -418,7 +418,9 @@ def _upsert_synced_transaction(
         incoming_ext_id=ntx.external_tx_id,
     )
     if matched_existing:
-        old_ext_id = matched_existing.get("external_tx_id")
+        old_ext_id = str(matched_existing.get("external_tx_id") or "")
+        is_manual_xfer = old_ext_id.startswith("manual_xfer_")
+        is_reviewed = bool(int(matched_existing.get("is_reviewed") or 0))
         if old_ext_id and old_ext_id != ntx.external_tx_id:
             add_alias(conn, old_ext_id, int(matched_existing["id"]))
         conn.execute(
@@ -427,18 +429,32 @@ def _upsert_synced_transaction(
             SET external_tx_id = ?,
                 pending_external_tx_id = COALESCE(?, pending_external_tx_id),
                 is_pending = ?,
+                tx_date = CASE WHEN ? THEN ? ELSE tx_date END,
                 merchant_raw = CASE
-                    WHEN merchant_raw IS NULL OR TRIM(merchant_raw) = '' THEN ?
+                    WHEN ? OR merchant_raw IS NULL OR TRIM(merchant_raw) = '' THEN ?
                     ELSE merchant_raw
                 END,
-                raw_payload = COALESCE(raw_payload, ?)
+                merchant_clean = CASE
+                    WHEN (? AND NOT ?) OR merchant_clean IS NULL OR TRIM(merchant_clean) = '' THEN ?
+                    ELSE merchant_clean
+                END,
+                raw_payload = CASE WHEN ? AND ? IS NOT NULL THEN ? ELSE COALESCE(raw_payload, ?) END
             WHERE id = ?
             """,
             (
                 ntx.external_tx_id,
                 ntx.pending_external_tx_id,
                 1 if ntx.is_pending else 0,
+                1 if is_manual_xfer else 0,
+                ntx.tx_date,
+                1 if is_manual_xfer else 0,
                 ntx.merchant_raw,
+                1 if is_manual_xfer else 0,
+                1 if is_reviewed else 0,
+                ntx.merchant_clean or ntx.merchant_raw,
+                1 if is_manual_xfer else 0,
+                ntx.raw_payload,
+                ntx.raw_payload,
                 ntx.raw_payload,
                 int(matched_existing["id"]),
             ),
@@ -789,24 +805,40 @@ def takeover_manual_account_with_plaid(
             if old_ext_id and old_ext_id != p_ext:
                 add_alias(conn, old_ext_id, target_id)
             if p_ext:
+                is_manual_xfer = str(old_ext_id or "").startswith("manual_xfer_")
+                is_reviewed = bool(int(matched_existing.get("is_reviewed") or 0))
                 conn.execute(
                     """
                     UPDATE transactions
                     SET external_tx_id = ?,
                         pending_external_tx_id = COALESCE(?, pending_external_tx_id),
                         is_pending = ?,
+                        tx_date = CASE WHEN ? THEN ? ELSE tx_date END,
                         merchant_raw = CASE
-                            WHEN merchant_raw IS NULL OR TRIM(merchant_raw) = '' THEN ?
+                            WHEN ? OR merchant_raw IS NULL OR TRIM(merchant_raw) = '' THEN ?
                             ELSE merchant_raw
                         END,
-                        raw_payload = COALESCE(raw_payload, ?)
+                        merchant_clean = CASE
+                            WHEN (? AND NOT ?) OR merchant_clean IS NULL OR TRIM(merchant_clean) = '' THEN ?
+                            ELSE merchant_clean
+                        END,
+                        raw_payload = CASE WHEN ? AND ? IS NOT NULL THEN ? ELSE COALESCE(raw_payload, ?) END
                     WHERE id = ?
                     """,
                     (
                         p_ext,
                         p_pend,
                         int(ptx.get("is_pending") or 0),
+                        1 if is_manual_xfer else 0,
+                        ptx["tx_date"],
+                        1 if is_manual_xfer else 0,
                         ptx.get("merchant_raw"),
+                        1 if is_manual_xfer else 0,
+                        1 if is_reviewed else 0,
+                        ptx.get("merchant_clean") or ptx.get("merchant_raw"),
+                        1 if is_manual_xfer else 0,
+                        ptx.get("raw_payload"),
+                        ptx.get("raw_payload"),
                         ptx.get("raw_payload"),
                         target_id,
                     ),

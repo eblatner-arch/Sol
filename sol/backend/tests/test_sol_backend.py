@@ -3178,6 +3178,9 @@ def test_simplifi_transfer_to_account_counterpart_plaid_attach_and_sync(tmp_path
             assert len(chase_rows) == 1
             assert chase_rows[0]["id"] == peer_id
             assert chase_rows[0]["external_tx_id"] == "plaid_chase_pmt_450"
+            assert chase_rows[0]["merchant_clean"] == "Payment Thank You"
+            assert chase_rows[0]["merchant_raw"] == "PAYMENT THANK YOU - WEB"
+            assert chase_rows[0]["tx_date"] == "2026-11-16"
             assert chase_rows[0]["transfer_peer_tx_id"] == tx_id
             assert chase_rows[0]["transfer_account_id"] == chk
 
