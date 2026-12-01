@@ -33,8 +33,23 @@ class NormalizedTransaction:
 
 
 @dataclass
+class NormalizedHolding:
+    external_account_id: str
+    security_id: str
+    security_name: str
+    ticker_symbol: Optional[str] = None
+    security_type: Optional[str] = None
+    quantity: float = 0.0
+    institution_price: Optional[float] = None
+    institution_value: float = 0.0
+    cost_basis: Optional[float] = None
+    iso_currency_code: str = "USD"
+
+
+@dataclass
 class ProviderSyncResult:
     accounts: List[NormalizedAccount] = field(default_factory=list)
+    holdings: List[NormalizedHolding] = field(default_factory=list)
     added: List[NormalizedTransaction] = field(default_factory=list)
     modified: List[NormalizedTransaction] = field(default_factory=list)
     removed_external_tx_ids: List[str] = field(default_factory=list)

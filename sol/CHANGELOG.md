@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.35.4
+
+- **Investment Holdings View ($0 Extra):** Persisted security holdings (`ticker_symbol`, `security_name`, `quantity`, `institution_price`, `institution_value`, `cost_basis`) from Plaid's `/investments/holdings/get` response into a new `investment_holdings` table and displayed a **Holdings** panel (with portfolio % weights and unrealized gain/loss) directly below the investment balance graph.
+- **Collapsible Balance Snapshots:** Hid the **Balance Snapshots** list by default on investment views (expandable in 1 tap via **Show Snapshots**) so holdings and the chart stay front-and-center.
+
 ## 1.35.3
 
 - **Plaid-to-Plaid Account Takeover + Auto-Disconnect:** `Take Over Account…` (in **Settings → Accounts**) now lets a newly connected Plaid account take over an existing Plaid account (as well as manual accounts) — preserving its name, balance history, transactions (with cross-login deduplication), bills, and rules — and optionally disconnects the old Plaid login (`/item/remove`) when no other accounts remain on it to stop the duplicate monthly Plaid fee.

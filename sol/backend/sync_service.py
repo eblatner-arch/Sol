@@ -991,6 +991,16 @@ def takeover_manual_account_with_plaid(
         "UPDATE rules SET match_account_id = ? WHERE match_account_id = ?",
         (int(manual_account_id), int(plaid_account_id)),
     )
+    shell_has_holdings = conn.execute(
+        "SELECT 1 FROM investment_holdings WHERE account_id = ? LIMIT 1",
+        (int(plaid_account_id),),
+    ).fetchone()
+    if shell_has_holdings:
+        conn.execute("DELETE FROM investment_holdings WHERE account_id = ?", (int(manual_account_id),))
+        conn.execute(
+            "UPDATE investment_holdings SET account_id = ? WHERE account_id = ?",
+            (int(manual_account_id), int(plaid_account_id)),
+        )
 
     # Remove the now-empty Plaid shell account and clean up / disconnect the old institution
     conn.execute("DELETE FROM accounts WHERE id = ?", (int(plaid_account_id),))
@@ -1333,6 +1343,43 @@ def sync_single_institution(
     auto_link_transfers(conn)
 
     finished = utc_now_iso()
+
+    holdings_written = 0
+    if getattr(res, "holdings", None):
+        holdings_by_acct_id: Dict[int, List[Any]] = {}
+        for nh in res.holdings:
+            acct_dict = acct_map.get(nh.external_account_id)
+            if not acct_dict or acct_dict.get("is_closed"):
+                continue
+            if daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily":
+                continue
+            holdings_by_acct_id.setdefault(int(acct_dict["id"]), []).append(nh)
+        for aid, h_list in holdings_by_acct_id.items():
+            conn.execute("DELETE FROM investment_holdings WHERE account_id = ?", (aid,))
+            for nh in h_list:
+                conn.execute(
+                    """
+                    INSERT INTO investment_holdings (
+                        account_id, security_id, ticker_symbol, security_name, security_type,
+                        quantity, institution_price, institution_value, cost_basis, iso_currency_code, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        aid,
+                        nh.security_id,
+                        nh.ticker_symbol,
+                        nh.security_name,
+                        nh.security_type,
+                        nh.quantity,
+                        nh.institution_price,
+                        nh.institution_value,
+                        nh.cost_basis,
+                        nh.iso_currency_code,
+                        finished,
+                    ),
+                )
+                holdings_written += 1
+
     conn.execute(
         """
         UPDATE institutions
@@ -1363,6 +1410,8 @@ def sync_single_institution(
         msg_parts.append(f"skipped {tx_skipped_cutoff} before cutoff")
     if tx_skipped_deleted:
         msg_parts.append(f"skipped {tx_skipped_deleted} deleted")
+    if holdings_written:
+        msg_parts.append(f"{holdings_written} holding(s)")
     log_msg = " · ".join(msg_parts)
 
     conn.execute(
@@ -1386,6 +1435,7 @@ def sync_single_institution(
         "tx_skipped_deleted": tx_skipped_deleted,
         "tx_removed": tx_removed,
         "balances_written": balances_written,
+        "holdings_written": holdings_written,
         "last_synced_at": finished,
         "plaid_last_update_at": res.plaid_last_update_at,
         "plaid_last_failed_at": res.plaid_last_failed_at,

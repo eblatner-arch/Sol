@@ -1,12 +1,13 @@
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
 from ..config import Settings, get_settings
 from .base import (
     NormalizedAccount,
+    NormalizedHolding,
     NormalizedTransaction,
     ProviderSyncResult,
     SyncProvider,
@@ -447,20 +448,68 @@ class PlaidProvider(SyncProvider):
             )
         return out
 
-    def fetch_investment_holdings_accounts(self, access_token: str) -> List[NormalizedAccount]:
+    def fetch_investment_holdings(
+        self, access_token: str
+    ) -> Tuple[List[NormalizedAccount], List[NormalizedHolding]]:
         """
-        Calls /investments/holdings/get ($0.18/item/mo) for brokerage accounts.
+        Calls /investments/holdings/get ($0.18/item/mo) for brokerage/retirement accounts
+        and returns both normalized accounts and security holdings.
         Skips $0.35/item/mo Investments Transactions.
         """
         resp = self._post("/investments/holdings/get", {"access_token": access_token})
+        securities_by_id: Dict[str, Dict[str, Any]] = {
+            s["security_id"]: s
+            for s in (resp.get("securities") or [])
+            if isinstance(s, dict) and s.get("security_id")
+        }
+
         holdings_by_acct: Dict[str, float] = {}
+        agg_holdings: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for h in resp.get("holdings", []):
             aid = h.get("account_id")
+            if not aid:
+                continue
             val = float(h.get("institution_value") or 0.0)
-            if aid:
-                holdings_by_acct[aid] = holdings_by_acct.get(aid, 0.0) + val
+            holdings_by_acct[aid] = holdings_by_acct.get(aid, 0.0) + val
 
-        out: List[NormalizedAccount] = []
+            sid = str(h.get("security_id") or "").strip()
+            if not sid:
+                continue
+            sec = securities_by_id.get(sid) or {}
+            qty = float(h.get("quantity") or 0.0)
+            price_raw = h.get("institution_price")
+            if price_raw is None:
+                price_raw = sec.get("close_price")
+            price = round(float(price_raw), 6) if price_raw is not None else None
+            cb_raw = h.get("cost_basis")
+            cb = float(cb_raw) if cb_raw is not None else None
+
+            key = (str(aid), sid)
+            if key not in agg_holdings:
+                agg_holdings[key] = {
+                    "external_account_id": str(aid),
+                    "security_id": sid,
+                    "security_name": (sec.get("name") or sec.get("ticker_symbol") or "Security").strip(),
+                    "ticker_symbol": (sec.get("ticker_symbol") or "").strip() or None,
+                    "security_type": (sec.get("type") or "").strip() or None,
+                    "quantity": qty,
+                    "institution_price": price,
+                    "institution_value": val,
+                    "cost_basis": cb,
+                    "iso_currency_code": (
+                        h.get("iso_currency_code") or sec.get("iso_currency_code") or "USD"
+                    ).strip() or "USD",
+                }
+            else:
+                entry = agg_holdings[key]
+                entry["quantity"] += qty
+                entry["institution_value"] += val
+                if cb is not None:
+                    entry["cost_basis"] = (entry["cost_basis"] or 0.0) + cb
+                if entry["institution_price"] is None and price is not None:
+                    entry["institution_price"] = price
+
+        out_accounts: List[NormalizedAccount] = []
         for acct in resp.get("accounts", []):
             aid = acct["account_id"]
             acct_type = map_plaid_account_type(acct.get("type", "investment"), acct.get("subtype"))
@@ -469,7 +518,7 @@ class PlaidProvider(SyncProvider):
             if raw_cur is None and aid in holdings_by_acct:
                 raw_cur = holdings_by_acct[aid]
             norm_current = normalize_plaid_balance(raw_cur, acct_type)
-            out.append(
+            out_accounts.append(
                 NormalizedAccount(
                     external_account_id=aid,
                     name=acct.get("name") or acct.get("official_name") or "Investment Account",
@@ -483,7 +532,31 @@ class PlaidProvider(SyncProvider):
                     credit_limit=None,
                 )
             )
-        return out
+
+        out_holdings = [
+            NormalizedHolding(
+                external_account_id=v["external_account_id"],
+                security_id=v["security_id"],
+                security_name=v["security_name"],
+                ticker_symbol=v["ticker_symbol"],
+                security_type=v["security_type"],
+                quantity=round(float(v["quantity"]), 6),
+                institution_price=v["institution_price"],
+                institution_value=round(float(v["institution_value"]), 2),
+                cost_basis=round(float(v["cost_basis"]), 2) if v["cost_basis"] is not None else None,
+                iso_currency_code=v["iso_currency_code"],
+            )
+            for v in agg_holdings.values()
+        ]
+        return out_accounts, out_holdings
+
+    def fetch_investment_holdings_accounts(self, access_token: str) -> List[NormalizedAccount]:
+        """
+        Calls /investments/holdings/get ($0.18/item/mo) for brokerage accounts.
+        Skips $0.35/item/mo Investments Transactions.
+        """
+        accounts, _ = self.fetch_investment_holdings(access_token)
+        return accounts
 
     def _map_plaid_tx(self, ptx: Dict[str, Any]) -> NormalizedTransaction:
         tx_date = ptx.get("authorized_date") or ptx.get("date") or ""
@@ -525,9 +598,10 @@ class PlaidProvider(SyncProvider):
                 item_status = {}
 
             if product_scope == "investments":
-                accounts = self.fetch_investment_holdings_accounts(decrypted_credential)
+                accounts, holdings = self.fetch_investment_holdings(decrypted_credential)
                 return ProviderSyncResult(
                     accounts=accounts,
+                    holdings=holdings,
                     added=[],
                     modified=[],
                     removed_external_tx_ids=[],

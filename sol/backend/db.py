@@ -238,6 +238,24 @@ CREATE TABLE IF NOT EXISTS sync_logs (
     balances_written INTEGER DEFAULT 0,
     message TEXT
 );
+
+CREATE TABLE IF NOT EXISTS investment_holdings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    security_id TEXT NOT NULL,
+    ticker_symbol TEXT,
+    security_name TEXT NOT NULL,
+    security_type TEXT,
+    quantity REAL NOT NULL DEFAULT 0,
+    institution_price REAL,
+    institution_value REAL NOT NULL DEFAULT 0,
+    cost_basis REAL,
+    iso_currency_code TEXT DEFAULT 'USD',
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(account_id, security_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_investment_holdings_account ON investment_holdings(account_id);
 """
 
 

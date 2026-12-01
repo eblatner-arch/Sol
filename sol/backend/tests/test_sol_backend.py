@@ -4432,4 +4432,123 @@ def test_plaid_institution_logo_parent_brand_fallback_and_strict_matching(tmp_pa
     assert meta["primary_color"] == "#00a0df"
 
 
+def test_investment_holdings_sync_takeover_and_balance_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from sol.backend.budget_service import get_balance_history
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.sync_service import sync_single_institution, takeover_manual_account_with_plaid
+
+    db_file = str(tmp_path / "inv_holdings.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    class _MockInvestmentsProvider(PlaidProvider):
+        def _post(self, endpoint: str, payload, *, allow_item_remove: bool = False):
+            if endpoint == "/item/get":
+                return {
+                    "item": {"consent_expiration_time": None},
+                    "status": {"investments": {"last_successful_update": "2026-12-01T18:00:00Z"}},
+                }
+            if endpoint == "/investments/holdings/get":
+                return {
+                    "accounts": [
+                        {
+                            "account_id": "ext_401k_1",
+                            "name": "Schwab Workplace 401k",
+                            "mask": "4010",
+                            "type": "investment",
+                            "subtype": "401k",
+                            "balances": {"current": None},
+                        }
+                    ],
+                    "securities": [
+                        {
+                            "security_id": "sec_vti",
+                            "ticker_symbol": "VTI",
+                            "name": "Vanguard Total Stock Market ETF",
+                            "type": "etf",
+                            "close_price": 280.0,
+                        },
+                        {
+                            "security_id": "sec_cash",
+                            "ticker_symbol": None,
+                            "name": "Schwab Cash Sweep",
+                            "type": "cash",
+                            "close_price": 1.0,
+                        },
+                    ],
+                    "holdings": [
+                        {
+                            "account_id": "ext_401k_1",
+                            "security_id": "sec_vti",
+                            "quantity": 100.0,
+                            "institution_price": 280.0,
+                            "institution_value": 28000.0,
+                            "cost_basis": 20000.0,
+                        },
+                        {
+                            "account_id": "ext_401k_1",
+                            "security_id": "sec_cash",
+                            "quantity": 2000.0,
+                            "institution_price": 1.0,
+                            "institution_value": 2000.0,
+                            "cost_basis": 2000.0,
+                        },
+                    ],
+                }
+            return {}
+
+    settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="cid",
+        plaid_secret="csec",
+    )
+    mock_plaid = _MockInvestmentsProvider(settings=settings)
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("tok_inv_401k", key_file)
+        inst_id = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, product_scope, name, encrypted_credentials, status) VALUES ('plaid', 'item_inv_1', 'investments', 'Charles Schwab - Retirement Plan Center', ?, 'ok')",
+                (enc,),
+            ).lastrowid
+        )
+        res = sync_single_institution(conn, inst_id, provider=mock_plaid, force_write=True)
+        assert res["status"] == "ok"
+        assert res["holdings_written"] == 2
+
+        shell_acct = conn.execute("SELECT id FROM accounts WHERE external_account_id = 'ext_401k_1'").fetchone()
+        assert shell_acct is not None
+        shell_id = int(shell_acct["id"])
+
+        hist = get_balance_history(conn, account_ids=[shell_id])
+        assert hist["summary"]["current_value"] == 30000.0
+        assert len(hist["holdings"]) == 2
+        vti = hist["holdings"][0]
+        assert vti["ticker_symbol"] == "VTI"
+        assert vti["institution_value"] == 28000.0
+        assert vti["cost_basis"] == 20000.0
+        assert vti["gain_loss"] == 8000.0
+        assert vti["gain_loss_pct"] == 40.0
+        assert vti["portfolio_pct"] == 93.3
+
+        # Verify takeover onto an older manual account moves investment_holdings cleanly
+        legacy_id = int(
+            conn.execute(
+                "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('United 401k', 'investment', 'balance_only', 'manual')"
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO account_balances (account_id, balance_date, current_balance, source) VALUES (?, '2026-01-01', 25000.0, 'csv')",
+            (legacy_id,),
+        )
+        takeover_manual_account_with_plaid(conn, manual_account_id=legacy_id, plaid_account_id=shell_id)
+        hist_after = get_balance_history(conn, account_ids=[legacy_id])
+        assert len(hist_after["holdings"]) == 2
+        assert hist_after["holdings"][0]["ticker_symbol"] == "VTI"
+
+
+
 

@@ -75,6 +75,7 @@ export default function AccountHistoryView({
   const [refreshingZillowId, setRefreshingZillowId] = useState(null);
   const [enablingDaily, setEnablingDaily] = useState(false);
   const [showAllSnapshots, setShowAllSnapshots] = useState(false);
+  const [snapshotsExpanded, setSnapshotsExpanded] = useState(null);
 
   const reqRef = useRef(0);
 
@@ -153,12 +154,19 @@ export default function AccountHistoryView({
   const displayedAccounts = useMemo(() => history?.accounts || [], [history]);
   const points = useMemo(() => history?.points || [], [history]);
   const snapshots = useMemo(() => history?.snapshots || [], [history]);
+  const holdings = useMemo(() => history?.holdings || [], [history]);
   const summary = history?.summary || {};
+
+  const holdingsTotal = useMemo(
+    () => holdings.reduce((acc, h) => acc + Number(h.institution_value || 0), 0),
+    [holdings]
+  );
 
   const isCombined = selection.type === 'group' && displayedAccounts.length > 1;
   const isSingleZillow =
     selection.type === 'account' && Boolean((activeAccount?.zillow_zpid || '').trim());
   const isZillowFamily = activeFamily === 'zillow';
+  const showSnapshots = snapshotsExpanded !== null ? snapshotsExpanded : isZillowFamily;
 
   // Detect any Plaid investment accounts currently on 'monthly' cadence
   const monthlyPlaidInvestments = useMemo(
@@ -334,7 +342,10 @@ export default function AccountHistoryView({
                 role="tab"
                 aria-selected={activeFamily === 'investments'}
                 className={activeFamily === 'investments' ? 'active' : ''}
-                onClick={() => setSelection({ type: 'group', group: 'investments' })}
+                onClick={() => {
+                  setSnapshotsExpanded(null);
+                  setSelection({ type: 'group', group: 'investments' });
+                }}
               >
                 Investments ({investmentAccounts.length})
               </button>
@@ -343,11 +354,14 @@ export default function AccountHistoryView({
                 role="tab"
                 aria-selected={activeFamily === 'zillow'}
                 className={activeFamily === 'zillow' ? 'active' : ''}
-                onClick={() =>
-                  propertyAccounts.length === 1
-                    ? setSelection({ type: 'account', accountId: propertyAccounts[0].id })
-                    : setSelection({ type: 'group', group: 'zillow' })
-                }
+                onClick={() => {
+                  setSnapshotsExpanded(null);
+                  if (propertyAccounts.length === 1) {
+                    setSelection({ type: 'account', accountId: propertyAccounts[0].id });
+                  } else {
+                    setSelection({ type: 'group', group: 'zillow' });
+                  }
+                }}
               >
                 Properties &amp; Zillow ({propertyAccounts.length})
               </button>
@@ -723,92 +737,175 @@ export default function AccountHistoryView({
         </section>
       )}
 
+      {/* Investment Holdings Breakdown (from /investments/holdings/get) */}
+      {!isZillowFamily && holdings.length > 0 && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Holdings</h2>
+              <p className="panel-subtitle">
+                {holdings.length} position{holdings.length === 1 ? '' : 's'} · Synced via Plaid Investments
+              </p>
+            </div>
+            <div className="num amt-positive" style={{ fontWeight: 800, fontSize: 15 }}>
+              {formatMoney(holdingsTotal)}
+            </div>
+          </div>
+          <div>
+            {holdings.map((h) => {
+              const qtyLabel = `${Number(h.quantity || 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} sh`;
+              const priceLabel =
+                h.institution_price !== null && h.institution_price !== undefined
+                  ? `@ ${formatMoney(h.institution_price)}`
+                  : null;
+              const subParts = [
+                qtyLabel,
+                priceLabel,
+                `${Number(h.portfolio_pct || 0).toFixed(1)}%`,
+                isCombined ? h.account_name : null,
+              ].filter(Boolean);
+              const hasGain = h.gain_loss !== null && h.gain_loss !== undefined;
+
+              return (
+                <div key={`${h.account_id}-${h.security_id}`} className="tx-feed-row" style={{ cursor: 'default' }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                      {h.ticker_symbol && (
+                        <span className="badge badge-neutral mono" style={{ fontSize: 10.5, padding: '1px 7px', fontWeight: 700 }}>
+                          {h.ticker_symbol}
+                        </span>
+                      )}
+                      <span style={{ fontWeight: 700, fontSize: 13.5 }}>
+                        {h.security_name}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+                      {subParts.join(' · ')}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                    <div className="num" style={{ fontWeight: 700, fontSize: 14 }}>
+                      {formatMoney(h.institution_value)}
+                    </div>
+                    {hasGain && (
+                      <div
+                        className={`num ${h.gain_loss >= 0 ? 'amt-positive' : 'amt-over'}`}
+                        style={{ fontSize: 11.5 }}
+                      >
+                        {formatMoney(h.gain_loss, { signed: true, decimals: 0 })}
+                        {h.gain_loss_pct !== null && h.gain_loss_pct !== undefined
+                          ? ` (${h.gain_loss_pct >= 0 ? '+' : ''}${Number(h.gain_loss_pct).toFixed(1)}%)`
+                          : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Recorded Balance Snapshots Log */}
       <section className="panel">
         <div className="panel-header">
           <div>
             <h2 className="panel-title">Balance Snapshots</h2>
             <p className="panel-subtitle">
-              Recorded daily and monthly values powering this graph
+              {snapshotsWithDelta.length} recorded value{snapshotsWithDelta.length === 1 ? '' : 's'} powering this graph
             </p>
           </div>
-          {selection.type === 'account' && activeAccount && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {selection.type === 'account' && activeAccount && (
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={() => onNavigate('transactions', { account_id: activeAccount.id })}
+              >
+                Transactions
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-subtle btn-sm"
-              onClick={() => onNavigate('transactions', { account_id: activeAccount.id })}
+              aria-expanded={showSnapshots}
+              onClick={() => setSnapshotsExpanded(!showSnapshots)}
             >
-              Transactions
+              {showSnapshots
+                ? 'Hide Snapshots'
+                : `Show Snapshots (${snapshotsWithDelta.length})`}
             </button>
-          )}
+          </div>
         </div>
 
-        {visibleSnapshots.length === 0 ? (
-          <div className="panel-body" style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
-            No balance snapshots recorded yet.
-          </div>
-        ) : (
-          <div>
-            {visibleSnapshots.map((snap) => (
-              <div key={snap.id} className="tx-feed-row" style={{ cursor: 'default' }}>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
-                      {snap.balance_date}
-                    </span>
-                    <span className="pill">{getSourceLabel(snap.source)}</span>
-                  </div>
-                  {isCombined && (
-                    <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
-                      {snap.account_name}
+        {showSnapshots && (
+          visibleSnapshots.length === 0 ? (
+            <div className="panel-body" style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
+              No balance snapshots recorded yet.
+            </div>
+          ) : (
+            <div>
+              {visibleSnapshots.map((snap) => (
+                <div key={snap.id} className="tx-feed-row" style={{ cursor: 'default' }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
+                        {snap.balance_date}
+                      </span>
+                      <span className="pill">{getSourceLabel(snap.source)}</span>
                     </div>
-                  )}
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-                  <div style={{ textAlign: 'right' }}>
-                    <div className="num" style={{ fontWeight: 700, fontSize: 14 }}>
-                      {formatMoney(snap.current_balance, {
-                        decimals: Math.abs(snap.current_balance - Math.round(snap.current_balance)) < 0.005 ? 0 : 2,
-                      })}
-                    </div>
-                    {snap.delta !== null && snap.delta !== 0 && (
-                      <div
-                        className={`num ${snap.delta > 0 ? 'amt-positive' : 'amt-over'}`}
-                        style={{ fontSize: 11.5 }}
-                      >
-                        {formatMoney(snap.delta, { signed: true, decimals: 0 })}
+                    {isCombined && (
+                      <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+                        {snap.account_name}
                       </div>
                     )}
                   </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+                    <div style={{ textAlign: 'right' }}>
+                      <div className="num" style={{ fontWeight: 700, fontSize: 14 }}>
+                        {formatMoney(snap.current_balance, {
+                          decimals: Math.abs(snap.current_balance - Math.round(snap.current_balance)) < 0.005 ? 0 : 2,
+                        })}
+                      </div>
+                      {snap.delta !== null && snap.delta !== 0 && (
+                        <div
+                          className={`num ${snap.delta > 0 ? 'amt-positive' : 'amt-over'}`}
+                          style={{ fontSize: 11.5 }}
+                        >
+                          {formatMoney(snap.delta, { signed: true, decimals: 0 })}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      style={{ padding: '4px 8px', fontSize: 11.5, color: 'var(--ink-muted)' }}
+                      title="Delete this snapshot"
+                      aria-label={`Delete snapshot from ${snap.balance_date}`}
+                      onClick={() => handleDeleteSnapshot(snap)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {snapshotsWithDelta.length > 20 && (
+                <div style={{ padding: '12px 16px', textAlign: 'center', borderTop: '1px solid var(--border-hairline)' }}>
                   <button
                     type="button"
                     className="btn btn-subtle btn-sm"
-                    style={{ padding: '4px 8px', fontSize: 11.5, color: 'var(--ink-muted)' }}
-                    title="Delete this snapshot"
-                    aria-label={`Delete snapshot from ${snap.balance_date}`}
-                    onClick={() => handleDeleteSnapshot(snap)}
+                    onClick={() => setShowAllSnapshots((v) => !v)}
                   >
-                    ✕
+                    {showAllSnapshots
+                      ? 'Show Recent 20'
+                      : `Show All ${snapshotsWithDelta.length} Snapshots`}
                   </button>
                 </div>
-              </div>
-            ))}
-
-            {snapshotsWithDelta.length > 20 && (
-              <div style={{ padding: '12px 16px', textAlign: 'center', borderTop: '1px solid var(--border-hairline)' }}>
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  onClick={() => setShowAllSnapshots((v) => !v)}
-                >
-                  {showAllSnapshots
-                    ? 'Show Recent 20'
-                    : `Show All ${snapshotsWithDelta.length} Snapshots`}
-                </button>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )
         )}
       </section>
     </div>

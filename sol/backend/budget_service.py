@@ -1271,6 +1271,7 @@ def get_balance_history(
             "accounts": [],
             "points": [],
             "snapshots": [],
+            "holdings": [],
             "summary": {
                 "current_value": 0.0,
                 "start_value": 0.0,
@@ -1365,10 +1366,50 @@ def get_balance_history(
 
     snapshots.reverse()
 
+    holding_rows = conn.execute(
+        f"""
+        SELECT id, account_id, security_id, ticker_symbol, security_name, security_type,
+               quantity, institution_price, institution_value, cost_basis, iso_currency_code, updated_at
+        FROM investment_holdings
+        WHERE account_id IN ({placeholders})
+        ORDER BY institution_value DESC, security_name ASC
+        """,
+        sel_ids,
+    ).fetchall()
+    total_holdings_val = sum(float(hr["institution_value"] or 0.0) for hr in holding_rows)
+    holdings: List[Dict[str, Any]] = []
+    for hr in holding_rows:
+        hval = round(float(hr["institution_value"] or 0.0), 2)
+        cb = float(hr["cost_basis"]) if hr["cost_basis"] is not None else None
+        gain_loss = round(hval - cb, 2) if (cb is not None and cb > 0) else None
+        gain_loss_pct = round((gain_loss / cb) * 100.0, 2) if (gain_loss is not None and cb and cb > 0) else None
+        portfolio_pct = round((hval / total_holdings_val) * 100.0, 1) if total_holdings_val > 0 else 0.0
+        holdings.append(
+            {
+                "id": int(hr["id"]),
+                "account_id": int(hr["account_id"]),
+                "account_name": acct_name_map.get(int(hr["account_id"]), "Account"),
+                "security_id": hr["security_id"],
+                "ticker_symbol": hr["ticker_symbol"],
+                "security_name": hr["security_name"],
+                "security_type": hr["security_type"],
+                "quantity": float(hr["quantity"] or 0.0),
+                "institution_price": float(hr["institution_price"]) if hr["institution_price"] is not None else None,
+                "institution_value": hval,
+                "cost_basis": round(cb, 2) if cb is not None else None,
+                "gain_loss": gain_loss,
+                "gain_loss_pct": gain_loss_pct,
+                "portfolio_pct": portfolio_pct,
+                "iso_currency_code": hr["iso_currency_code"] or "USD",
+                "updated_at": hr["updated_at"],
+            }
+        )
+
     return {
         "mode": mode,
         "accounts": selected,
         "points": points,
         "snapshots": snapshots[:400],
+        "holdings": holdings,
         "summary": summary,
     }
