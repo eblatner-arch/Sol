@@ -78,6 +78,19 @@ function ZillowSvg({ size }) {
   );
 }
 
+function ChaseSvg({ size }) {
+  const iconPx = Math.round(size * 0.6);
+  const wedge = 'M8.5 3.8H15.5L18.2 6.5V7.9H8.5Z';
+  return (
+    <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d={wedge} fill="#ffffff" />
+      <path d={wedge} fill="#ffffff" transform="rotate(90 12 12)" />
+      <path d={wedge} fill="#ffffff" transform="rotate(180 12 12)" />
+      <path d={wedge} fill="#ffffff" transform="rotate(270 12 12)" />
+    </svg>
+  );
+}
+
 function AccountTypeSvg({ accountType, size }) {
   const iconPx = Math.round(size * 0.5);
   const t = (accountType || '').toLowerCase();
@@ -158,6 +171,7 @@ export default function AccountIcon({
   const isZillow =
     Boolean((account?.zillow_zpid || '').trim()) ||
     instName.toLowerCase() === 'zillow';
+  const isChase = !isZillow && /\b(chase|jpmorgan chase)\b/i.test(`${instName} ${acctName}`);
 
   const baseStyle = {
     width: size,
@@ -183,6 +197,22 @@ export default function AccountIcon({
         aria-hidden="true"
       >
         <ZillowSvg size={size} />
+      </span>
+    );
+  }
+
+  if (isChase) {
+    return (
+      <span
+        className={`account-icon-circle ${className}`}
+        style={{
+          ...baseStyle,
+          background: '#117ACA',
+          border: '1px solid rgba(255, 255, 255, 0.14)',
+        }}
+        aria-hidden="true"
+      >
+        <ChaseSvg size={size} />
       </span>
     );
   }

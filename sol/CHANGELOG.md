@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.35.5
+
+- **Chase Blue Octagon Icon:** Added a crisp built-in Chase blue octagon mark in `AccountIcon` so Chase accounts and connected institutions always show the Chase logo instead of Plaid's gold-star placeholder image.
+
 ## 1.35.4
 
 - **Investment Holdings View ($0 Extra):** Persisted security holdings (`ticker_symbol`, `security_name`, `quantity`, `institution_price`, `institution_value`, `cost_basis`) from Plaid's `/investments/holdings/get` response into a new `investment_holdings` table and displayed a **Holdings** panel (with portfolio % weights and unrealized gain/loss) directly below the investment balance graph.
