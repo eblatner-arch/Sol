@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sqlite3
+import sys
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -21,6 +22,13 @@ from .smart_enrichment import (
     build_learned_merchant_map,
     normalize_merchant_fingerprint,
 )
+
+_sol_root_logger = logging.getLogger("sol")
+if not _sol_root_logger.handlers:
+    _sol_handler = logging.StreamHandler(sys.stdout)
+    _sol_handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
+    _sol_root_logger.addHandler(_sol_handler)
+_sol_root_logger.setLevel(logging.INFO)
 
 logger = logging.getLogger("sol.sync")
 
@@ -1221,6 +1229,7 @@ def sync_single_institution(
     accounts_taken_over = 0
     claimed_manual_ids: set[int] = set()
     balance_changes: List[Dict[str, Any]] = []
+    account_diagnostics: List[str] = []
     balance_updated_at = utc_now_iso()
 
     conn.execute("SAVEPOINT sync_inst_apply")
@@ -1301,33 +1310,39 @@ def sync_single_institution(
 
             acct_map[nacct.external_account_id] = acct_dict
 
-            if write_allowed:
-                prev_bal_row = conn.execute(
-                    """
-                    SELECT current_balance, available_balance, credit_limit
-                    FROM account_balances
-                    WHERE account_id = ?
-                    ORDER BY balance_date DESC, id DESC
-                    LIMIT 1
-                    """,
-                    (acct_id,),
-                ).fetchone()
-                prev_current = (
-                    float(prev_bal_row["current_balance"])
-                    if prev_bal_row and prev_bal_row["current_balance"] is not None
-                    else None
-                )
-                prev_avail = (
-                    float(prev_bal_row["available_balance"])
-                    if prev_bal_row and prev_bal_row["available_balance"] is not None
-                    else None
-                )
-                prev_limit = (
-                    float(prev_bal_row["credit_limit"])
-                    if prev_bal_row and prev_bal_row["credit_limit"] is not None
-                    else None
-                )
+            prev_bal_row = conn.execute(
+                """
+                SELECT balance_date, current_balance, available_balance, credit_limit
+                FROM account_balances
+                WHERE account_id = ?
+                ORDER BY balance_date DESC, id DESC
+                LIMIT 1
+                """,
+                (acct_id,),
+            ).fetchone()
+            prev_date = str(prev_bal_row["balance_date"]) if prev_bal_row and prev_bal_row["balance_date"] else None
+            prev_current = (
+                float(prev_bal_row["current_balance"])
+                if prev_bal_row and prev_bal_row["current_balance"] is not None
+                else None
+            )
+            prev_avail = (
+                float(prev_bal_row["available_balance"])
+                if prev_bal_row and prev_bal_row["available_balance"] is not None
+                else None
+            )
+            prev_limit = (
+                float(prev_bal_row["credit_limit"])
+                if prev_bal_row and prev_bal_row["credit_limit"] is not None
+                else None
+            )
+            acct_label = (
+                f"{acct_dict.get('name') or nacct.name}"
+                f"{' (··' + str(acct_dict.get('mask') or nacct.mask) + ')' if (acct_dict.get('mask') or nacct.mask) else ''}"
+            )
+            future_warn = f" FUTURE_DATE_ROW({prev_date}>{today_str})" if (prev_date and prev_date > today_str) else ""
 
+            if write_allowed:
                 # Never overwrite an existing numeric balance with None.
                 # For depository accounts with no prior current balance, fall back to available if current is None.
                 acct_type_low = (acct_dict.get("account_type") or nacct.account_type or "").lower()
@@ -1389,6 +1404,20 @@ def sync_single_institution(
                                 "new_available": resolved_avail,
                             }
                         )
+                    account_diagnostics.append(
+                        f"{acct_label}: plaid_cur={nacct.current_balance} plaid_avail={nacct.available_balance} "
+                        f"-> saved_cur={resolved_current} on {today_str} (prev={prev_current} on {prev_date}){future_warn}"
+                    )
+                else:
+                    account_diagnostics.append(
+                        f"{acct_label}: plaid_cur=None plaid_avail=None -> SKIPPED(no_numeric_balance){future_warn}"
+                    )
+            else:
+                account_diagnostics.append(
+                    f"{acct_label}: plaid_cur={nacct.current_balance} plaid_avail={nacct.available_balance} "
+                    f"-> SKIPPED(cadence={acct_dict.get('sync_cadence')}, closed={acct_dict.get('is_closed')}, "
+                    f"daily_only={daily_only}, force={force_write}, prev={prev_current} on {prev_date}){future_warn}"
+                )
 
         # Process transactions for accounts in 'transactions' tracking_mode
         rules = [
@@ -1560,7 +1589,11 @@ def sync_single_institution(
                 institution_id,
             ),
         )
+        accounts_from_sync = int(getattr(res, "accounts_from_sync", 0) or 0)
+        accounts_from_get = int(getattr(res, "accounts_from_get", 0) or 0)
         msg_parts = ["Synced cleanly"]
+        if accounts_from_sync or accounts_from_get:
+            msg_parts.append(f"accts sync={accounts_from_sync}/get={accounts_from_get}")
         if accounts_taken_over:
             msg_parts.append(f"linked {accounts_taken_over} manual account(s)")
         if tx_matched_existing:
@@ -1590,8 +1623,6 @@ def sync_single_institution(
         conn.execute("RELEASE SAVEPOINT sync_inst_apply")
         raise
 
-    accounts_from_sync = int(getattr(res, "accounts_from_sync", 0) or 0)
-    accounts_from_get = int(getattr(res, "accounts_from_get", 0) or 0)
     change_summaries = [
         (
             f"{c['account_name']}"
@@ -1616,6 +1647,8 @@ def sync_single_institution(
         res.plaid_last_update_at,
         "; ".join(change_summaries) if change_summaries else "none",
     )
+    for diag in account_diagnostics:
+        logger.info("  [%s] %s", inst.get("name"), diag)
 
     return {
         "institution_id": institution_id,

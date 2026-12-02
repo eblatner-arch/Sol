@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.5
+
+- **HAOS Add-on Sync Balance Diagnostics Logging:** Attached an `INFO` stdout handler to the `sol.sync` logger so every Plaid sync prints to Home Assistant add-on logs with per-Item tx counts, `accounts from_sync` vs. `from_get`, `plaid_last_update_at`, and per-account raw Plaid `current`/`available` balances vs. stored DB balance/date (including future-date row warnings and skip reasons). Also surfaces `accts sync=X/get=Y` in **Settings → Sync Logs**.
+
 ## 1.36.4
 
 - **Fix Stale Account Balances During Plaid `/transactions/sync`:**
