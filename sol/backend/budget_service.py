@@ -1207,9 +1207,14 @@ def get_net_worth_history(conn: sqlite3.Connection) -> Dict[str, Any]:
         return {"points": [], "current_assets": 0.0, "current_liabilities": 0.0, "current_net_worth": 0.0}
 
     acct_ids = {int(a["id"]) for a in accounts}
+    depository_ids = {
+        int(a["id"])
+        for a in accounts
+        if (a.get("account_type") or "").lower() in ("checking", "savings")
+    }
     bal_rows = conn.execute(
         """
-        SELECT account_id, balance_date, current_balance
+        SELECT account_id, balance_date, current_balance, available_balance
         FROM account_balances
         ORDER BY balance_date ASC, id ASC
         """
@@ -1223,7 +1228,12 @@ def get_net_worth_history(conn: sqlite3.Connection) -> Dict[str, Any]:
     for r in bal_rows:
         aid = int(r["account_id"])
         if aid in acct_ids:
-            updates_by_date.setdefault(r["balance_date"], []).append((aid, float(r["current_balance"])))
+            eff_bal = (
+                float(r["available_balance"])
+                if (aid in depository_ids and r["available_balance"] is not None)
+                else float(r["current_balance"])
+            )
+            updates_by_date.setdefault(r["balance_date"], []).append((aid, eff_bal))
 
     running_balances: Dict[int, float] = {}
     points = []
@@ -1274,7 +1284,11 @@ def get_balance_history(
             i.provider AS institution_provider,
             i.logo_base64 AS institution_logo,
             i.primary_color AS institution_color,
-            ab.current_balance AS current_balance,
+            CASE
+                WHEN lower(a.account_type) IN ('checking', 'savings')
+                    THEN COALESCE(ab.available_balance, ab.current_balance)
+                ELSE ab.current_balance
+            END AS current_balance,
             ab.available_balance AS available_balance,
             ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,
@@ -1357,10 +1371,15 @@ def get_balance_history(
 
     sel_ids = [int(a["id"]) for a in selected]
     acct_name_map = {int(a["id"]): a["name"] for a in selected}
+    depository_sel_ids = {
+        int(a["id"])
+        for a in selected
+        if (a.get("account_type") or "").lower() in ("checking", "savings")
+    }
     placeholders = ",".join("?" for _ in sel_ids)
     bal_rows = conn.execute(
         f"""
-        SELECT id, account_id, balance_date, current_balance, source
+        SELECT id, account_id, balance_date, current_balance, available_balance, source
         FROM account_balances
         WHERE account_id IN ({placeholders})
         ORDER BY balance_date ASC, id ASC
@@ -1373,7 +1392,12 @@ def get_balance_history(
     snapshots: List[Dict[str, Any]] = []
     for r in bal_rows:
         aid = int(r["account_id"])
-        bal = round(float(r["current_balance"]), 2)
+        eff_val = (
+            float(r["available_balance"])
+            if (aid in depository_sel_ids and r["available_balance"] is not None)
+            else float(r["current_balance"])
+        )
+        bal = round(eff_val, 2)
         updates_by_date.setdefault(r["balance_date"], []).append((aid, bal))
         snapshots.append(
             {

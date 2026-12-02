@@ -687,7 +687,12 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             i.plaid_last_update_at AS plaid_last_update_at,
             i.plaid_last_failed_at AS plaid_last_failed_at,
             i.consent_expiration_time AS consent_expiration_time,
-            COALESCE(ab.current_balance, CASE WHEN lower(a.account_type) IN ('checking', 'savings') THEN ab.available_balance END) AS current_balance,
+            CASE
+                WHEN lower(a.account_type) IN ('checking', 'savings')
+                    THEN COALESCE(ab.available_balance, ab.current_balance)
+                ELSE ab.current_balance
+            END AS current_balance,
+            ab.current_balance AS posted_balance,
             ab.available_balance AS available_balance,
             ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,

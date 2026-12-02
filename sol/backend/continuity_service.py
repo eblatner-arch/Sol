@@ -67,7 +67,11 @@ def _load_accounts_directory(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             a.*,
             i.name AS institution_name,
             i.provider AS institution_provider,
-            ab.current_balance AS current_balance,
+            CASE
+                WHEN lower(a.account_type) IN ('checking', 'savings')
+                    THEN COALESCE(ab.available_balance, ab.current_balance)
+                ELSE ab.current_balance
+            END AS current_balance,
             ab.available_balance AS available_balance,
             ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,

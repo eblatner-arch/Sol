@@ -6042,3 +6042,79 @@ def test_plaid_sync_null_balance_preservation_depository_fallback_and_atomicity(
         assert chk_after_err["current_balance"] == 2500.0
         assert conn.execute("SELECT sync_cursor FROM institutions WHERE id = ?", (inst_id,)).fetchone()[0] == "cur_3"
 
+
+def test_depository_prefers_available_balance_credit_stays_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from sol.backend.budget_service import get_balance_history, get_net_worth_history
+    from sol.backend.main import _list_accounts_with_latest_balance
+
+    db_file = str(tmp_path / "dep_avail.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        inst_id = int(
+            conn.execute("INSERT INTO institutions (provider, name, status) VALUES ('plaid', 'Bank of America', 'ok')").lastrowid
+        )
+        chk_id = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, name, mask, account_type) VALUES (?, 'BOA Checking', '3145', 'checking')",
+                (inst_id,),
+            ).lastrowid
+        )
+        sav_null_avail_id = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, name, mask, account_type) VALUES (?, 'BOA Savings', '2917', 'savings')",
+                (inst_id,),
+            ).lastrowid
+        )
+        crd_id = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, name, mask, account_type) VALUES (?, 'BOA CCR', '8229', 'credit')",
+                (inst_id,),
+            ).lastrowid
+        )
+
+        # BOA Checking has posted 10055.95, available 14777.94 -> Sol should display 14777.94
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, available_balance, source)
+            VALUES (?, '2026-12-02', 10055.95, 14777.94, 'sync')
+            """,
+            (chk_id,),
+        )
+        # BOA Savings has available NULL -> falls back to current 1492.75
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, available_balance, source)
+            VALUES (?, '2026-12-02', 1492.75, NULL, 'sync')
+            """,
+            (sav_null_avail_id,),
+        )
+        # Credit card must strictly use current (-2594.96), NEVER available (3905.04)
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, available_balance, credit_limit, source)
+            VALUES (?, '2026-12-02', -2594.96, 3905.04, 6500.00, 'sync')
+            """,
+            (crd_id,),
+        )
+
+        accts = {a["id"]: a for a in _list_accounts_with_latest_balance(conn)}
+        assert accts[chk_id]["current_balance"] == 14777.94
+        assert accts[chk_id]["posted_balance"] == 10055.95
+        assert accts[chk_id]["available_balance"] == 14777.94
+        assert accts[sav_null_avail_id]["current_balance"] == 1492.75
+        assert accts[crd_id]["current_balance"] == -2594.96
+        assert accts[crd_id]["available_balance"] == 3905.04
+
+        nw = get_net_worth_history(conn)
+        assert nw["current_assets"] == round(14777.94 + 1492.75, 2)
+        assert nw["current_liabilities"] == -2594.96
+        assert nw["current_net_worth"] == round(14777.94 + 1492.75 - 2594.96, 2)
+
+        hist = get_balance_history(conn, account_ids=[chk_id])
+        assert hist["snapshots"][0]["current_balance"] == 14777.94
+
+
