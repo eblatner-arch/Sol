@@ -599,6 +599,11 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         }
         all_recurring.append(item)
 
+        n_occs = len(occurrences)
+        unpaid_slots = max(0, n_occs - len(matched)) if n_occs > 0 else 0
+        per_occ_planned = round(planned_amt / n_occs, 2) if n_occs > 0 else 0.0
+        item_remaining = round(per_occ_planned * unpaid_slots, 2) if not is_skipped else 0.0
+
         if is_income_bill:
             if (occurs_this_month or len(matched) > 0) and counts_in_budget:
                 if is_skipped:
@@ -609,8 +614,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
                 else:
                     planned_recurring_income += planned_amt
                     actual_recurring_income += paid_amt
-                    if not is_paid and planned_amt > paid_amt:
-                        remaining_recurring_income += round(planned_amt - paid_amt, 2)
+                    remaining_recurring_income += item_remaining
                     recurring_income_items.append(item)
         elif (occurs_this_month or len(matched) > 0) and counts_in_budget:
             if is_skipped:
@@ -621,20 +625,20 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             else:
                 planned_bills_total += planned_amt
                 actual_bills_paid += paid_amt
-                if not is_paid and planned_amt > paid_amt:
-                    remaining_unpaid_bills += round(planned_amt - paid_amt, 2)
+                remaining_unpaid_bills += item_remaining
                 bills_checklist.append(item)
 
-    # Fold received recurring income into actual_income, and use recurring income as basis if no manual override
+    # Fold received recurring income into actual_income, and use actual + remaining expected recurring income as basis if no manual override
     planned_recurring_income = round(planned_recurring_income, 2)
     actual_recurring_income = round(actual_recurring_income, 2)
     remaining_recurring_income = round(remaining_recurring_income, 2)
     effective_recurring_income = round(actual_recurring_income + remaining_recurring_income, 2)
     actual_income = round(actual_income + actual_recurring_income, 2)
+    effective_total_income = round(actual_income + remaining_recurring_income, 2)
     if planned_income > 0:
         income_basis = round(max(planned_income, actual_income), 2)
-    elif planned_recurring_income > 0:
-        income_basis = round(max(planned_recurring_income, actual_income), 2)
+    elif effective_total_income > 0:
+        income_basis = effective_total_income
     else:
         income_basis = actual_income
 

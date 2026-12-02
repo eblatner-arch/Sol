@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.3
+
+- **Actual + Remaining Expected Recurring Totals:** Fixed Spending Plan **Recurring Income**, **Income**, **Recurring Due**, and **Recurring** parent-row totals so multi-occurrence items (like semi-monthly paychecks) sum **actual received/paid occurrences + expected amount for each remaining unpaid occurrence** instead of capping against the monthly baseline (e.g. `+$5,830.05` received on Dec 1 + `+$5,100.00` expected on Dec 16 now totals `+$10,930.05` instead of `+$10,200`).
+
 ## 1.36.2
 
 - **Indented Multi-Occurrence Sub-Tiles in Recurring:** Recurring items occurring multiple times per month (such as semi-monthly paychecks or weekly bills) now automatically expand into indented per-occurrence sub-tiles showing exact per-date **Paid / Received** vs **Upcoming** status and amount, with a collapse toggle (`1/2 paid ▾`) and 1-tap editing from any tile.

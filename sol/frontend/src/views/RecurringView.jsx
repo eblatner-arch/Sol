@@ -802,7 +802,20 @@ export default function RecurringView({
                             textDecoration: item.is_skipped ? 'line-through' : 'none',
                           }}
                         >
-                          {formatMoney(occs.length > 1 ? item.planned_amount : item.expected_amount)}
+                          {formatMoney(
+                            hasMultiOccs
+                              ? subTiles.reduce(
+                                  (sum, t) =>
+                                    sum +
+                                    (t.is_paid && !item.is_skipped && Number(t.actual_paid || 0) > 0
+                                      ? Number(t.actual_paid)
+                                      : Number(t.planned_amount || item.expected_amount || 0)),
+                                  0
+                                )
+                              : item.is_paid && !item.is_skipped && Number(item.actual_paid || 0) > 0
+                                ? item.actual_paid
+                                : item.expected_amount
+                          )}
                         </div>
                         <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
                           {item.is_skipped
