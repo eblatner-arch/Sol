@@ -111,6 +111,10 @@ CREATE TABLE IF NOT EXISTS bills (
     is_autopay INTEGER DEFAULT 1,
     is_subscription INTEGER DEFAULT 0,   -- 0 = Bill, 1 = Subscription
     flow_type TEXT NOT NULL DEFAULT 'expense', -- 'expense' | 'income'
+    min_amount REAL,
+    max_amount REAL,
+    exclude_merchant_contains TEXT,
+    auto_mark_reviewed INTEGER DEFAULT 0,
     exclude_from_budget INTEGER DEFAULT 0,
     exclude_from_reports INTEGER DEFAULT 0,
     include_transfer_in_budget INTEGER DEFAULT 0,
@@ -184,11 +188,13 @@ CREATE TABLE IF NOT EXISTS rules (
     match_type TEXT NOT NULL DEFAULT 'regex', -- 'contains' | 'exact' | 'regex'
     match_merchant_regex TEXT,
     exclude_merchant_contains TEXT,
+    direction TEXT NOT NULL DEFAULT 'any', -- 'any' | 'expense' | 'income'
     match_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     min_amount REAL,
     max_amount REAL,
     set_merchant TEXT,
     set_category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    set_transfer_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     set_is_bill INTEGER,
     set_bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
     set_is_transfer INTEGER,
@@ -542,6 +548,10 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
         _ensure_column(conn, "bills", "flow_type", "TEXT NOT NULL DEFAULT 'expense'")
         _ensure_column(conn, "bills", "monthly_days", "TEXT DEFAULT '[]'")
+        _ensure_column(conn, "bills", "min_amount", "REAL")
+        _ensure_column(conn, "bills", "max_amount", "REAL")
+        _ensure_column(conn, "bills", "exclude_merchant_contains", "TEXT")
+        _ensure_column(conn, "bills", "auto_mark_reviewed", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")
@@ -568,6 +578,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "rules", "set_exclude_from_budget", "INTEGER")
         _ensure_column(conn, "rules", "set_exclude_from_reports", "INTEGER")
         _ensure_column(conn, "rules", "set_is_reviewed", "INTEGER")
+        _ensure_column(conn, "rules", "direction", "TEXT NOT NULL DEFAULT 'any'")
+        _ensure_column(conn, "rules", "set_transfer_account_id", "INTEGER REFERENCES accounts(id) ON DELETE SET NULL")
         _ensure_column(conn, "monthly_budgets", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")
         _ensure_column(conn, "monthly_budgets", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE CASCADE")
 

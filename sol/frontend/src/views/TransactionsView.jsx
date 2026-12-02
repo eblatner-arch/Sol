@@ -89,6 +89,7 @@ export default function TransactionsView({
   // Slide-Up Inspector & Quick Categorize Sheet
   const [inspectorState, setInspectorState] = useState(null);
   const [quickCatTx, setQuickCatTx] = useState(null);
+  const [ruleSuggestionPrompt, setRuleSuggestionPrompt] = useState(null);
 
   // Manual Add Transaction Draft
   const [newTx, setNewTx] = useState(() => ({
@@ -594,6 +595,59 @@ export default function TransactionsView({
               Clear
             </button>
           )}
+        </div>
+      )}
+
+      {/* Quick 1-Tap Rule Prompt after manual categorization */}
+      {ruleSuggestionPrompt && (
+        <div
+          className="panel"
+          style={{
+            padding: '10px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+            borderColor: 'var(--accent-primary)',
+          }}
+        >
+          <span style={{ fontSize: 12.5, color: 'var(--ink-primary)' }}>
+            Always categorize <strong>{ruleSuggestionPrompt.merchant}</strong> as{' '}
+            <strong>{ruleSuggestionPrompt.category_name}</strong>?
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={async () => {
+                try {
+                  const res = await api.createRule({
+                    priority: 50,
+                    match_type: 'contains',
+                    match_merchant_regex: ruleSuggestionPrompt.merchant,
+                    set_category_id: ruleSuggestionPrompt.category_id,
+                    apply_now: true,
+                  });
+                  notify(`Rule created · Updated ${res.applied?.updated || 0} transaction(s)`);
+                  setRuleSuggestionPrompt(null);
+                  await loadTransactions();
+                  if (onDataChanged) onDataChanged();
+                } catch (err) {
+                  notify(err?.message || 'Failed to create rule', 'error');
+                }
+              }}
+            >
+              Create Rule
+            </button>
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              onClick={() => setRuleSuggestionPrompt(null)}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -1198,6 +1252,17 @@ export default function TransactionsView({
                 notify('Transfer linked to matching transaction');
               } else {
                 notify('Category updated');
+                if (!transfer_account_id && category_id) {
+                  const merch = (target.merchant_clean || target.merchant_raw || '').trim();
+                  const catObj = (categoriesTree?.categories || []).find((c) => Number(c.id) === Number(category_id));
+                  if (merch && catObj) {
+                    setRuleSuggestionPrompt({
+                      merchant: merch,
+                      category_id: Number(category_id),
+                      category_name: catObj.name,
+                    });
+                  }
+                }
               }
               await loadTransactions();
               if (onDataChanged) onDataChanged();

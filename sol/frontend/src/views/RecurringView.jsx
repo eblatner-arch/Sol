@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, formatMoney } from '../api';
 import { getCategoryIcon } from '../categoryMeta';
 import AccountPicker from '../components/AccountPicker';
@@ -37,6 +37,10 @@ function emptyDraft() {
     account_id: '',
     transfer_account_id: '',
     match_merchant_regex: '',
+    min_amount: '',
+    max_amount: '',
+    exclude_merchant_contains: '',
+    auto_mark_reviewed: false,
     is_transfer: false,
     is_skipped: false,
     exclude_from_budget: false,
@@ -61,6 +65,21 @@ export default function RecurringView({
   const [selectedDay, setSelectedDay] = useState('');
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [suggestions, setSuggestions] = useState([]);
+  const [showGuardrails, setShowGuardrails] = useState(false);
+
+  async function loadSuggestions() {
+    try {
+      const res = await api.getBillSuggestions();
+      setSuggestions(Array.isArray(res?.suggestions) ? res.suggestions : []);
+    } catch {
+      setSuggestions([]);
+    }
+  }
+
+  useEffect(() => {
+    loadSuggestions();
+  }, [allRecurring.length]);
 
   const allRecurring = budget?.bills_section?.all_recurring || budget?.bills_section?.items || [];
   const thisMonthItems = budget?.bills_section?.items || [];
@@ -150,6 +169,16 @@ export default function RecurringView({
       account_id: item.account_id ? String(item.account_id) : '',
       transfer_account_id: item.transfer_account_id ? String(item.transfer_account_id) : '',
       match_merchant_regex: item.match_merchant_regex || '',
+      min_amount:
+        item.min_amount !== null && item.min_amount !== undefined
+          ? String(Math.abs(Number(item.min_amount)))
+          : '',
+      max_amount:
+        item.max_amount !== null && item.max_amount !== undefined
+          ? String(Math.abs(Number(item.max_amount)))
+          : '',
+      exclude_merchant_contains: item.exclude_merchant_contains || '',
+      auto_mark_reviewed: Boolean(item.auto_mark_reviewed),
       is_transfer: Boolean(item.transfer_account_id || item.is_transfer_bill || item.include_transfer_in_budget || item.include_transfer_in_reports),
       is_skipped: Boolean(item.is_skipped),
       exclude_from_budget: Boolean(item.exclude_from_budget),
@@ -218,6 +247,11 @@ export default function RecurringView({
       transfer_account_id: draft.transfer_account_id ? Number(draft.transfer_account_id) : null,
       clear_transfer_account: !draft.transfer_account_id,
       match_merchant_regex: draft.match_merchant_regex.trim() || null,
+      min_amount: draft.min_amount !== '' ? Math.abs(Number(draft.min_amount)) : null,
+      max_amount: draft.max_amount !== '' ? Math.abs(Number(draft.max_amount)) : null,
+      clear_amount_bounds: draft.min_amount === '' && draft.max_amount === '',
+      exclude_merchant_contains: (draft.exclude_merchant_contains || '').trim() || null,
+      auto_mark_reviewed: draft.auto_mark_reviewed ? 1 : 0,
       exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
       exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
       include_transfer_in_budget: draft.include_transfer_in_budget ? 1 : 0,
@@ -238,6 +272,8 @@ export default function RecurringView({
         notify(`Added recurring "${payload.name}"`);
       }
       setDraft(null);
+      setShowGuardrails(false);
+      await loadSuggestions();
       if (onRefresh) await onRefresh();
     } catch (err) {
       notify(err.message);
@@ -285,6 +321,103 @@ export default function RecurringView({
           <span className="kpi-meta">{allRecurring.length} active</span>
         </div>
       </div>
+
+      {/* Detected Recurring Suggestions ($0 Local Smart Pattern Discovery) */}
+      {suggestions.length > 0 && (
+        <section className="panel" style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-primary)' }}>
+              Detected Recurring ({suggestions.length})
+            </span>
+            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+              Auto-spotted from your transaction history
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {suggestions.slice(0, 6).map((s) => {
+              const cadLabel =
+                s.frequency === 'weekly'
+                  ? s.interval_count === 2
+                    ? 'Every 2 wks'
+                    : 'Weekly'
+                  : s.interval_count === 3
+                    ? 'Quarterly'
+                    : `Day ${s.due_day}`;
+              return (
+                <div
+                  key={s.suggestion_key}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    padding: '8px 10px',
+                    borderRadius: 10,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-hairline)',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--ink-primary)' }}>
+                      {s.name}{' '}
+                      <span className="num" style={{ color: s.flow_type === 'income' ? 'var(--accent-income)' : 'var(--ink-secondary)' }}>
+                        {formatMoney(s.expected_amount)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                      {cadLabel} · {s.occurrence_count}x matches
+                      {s.account_name ? ` · ${s.account_name}` : ''}
+                      {s.category_name ? ` · ${s.category_name}` : ''}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setShowGuardrails(false);
+                        setDraft({
+                          ...emptyDraft(),
+                          name: s.name || '',
+                          expected_amount: String(s.expected_amount || ''),
+                          frequency: s.frequency || 'monthly',
+                          interval_count: String(s.interval_count || 1),
+                          due_day: String(s.due_day || 1),
+                          monthly_days: [Number(s.due_day || 1)],
+                          anchor_date: s.anchor_date || new Date().toISOString().slice(0, 10),
+                          is_subscription: s.is_subscription ? 1 : 0,
+                          flow_type: s.flow_type === 'income' ? 'income' : 'expense',
+                          category_id: s.category_id ? String(s.category_id) : '',
+                          account_id: s.account_id ? String(s.account_id) : '',
+                          match_merchant_regex: s.match_merchant_regex || '',
+                        });
+                      }}
+                    >
+                      + Add
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      aria-label={`Dismiss ${s.name}`}
+                      onClick={async () => {
+                        try {
+                          await api.dismissBillSuggestion(s.suggestion_key);
+                          setSuggestions((prev) => prev.filter((x) => x.suggestion_key !== s.suggestion_key));
+                        } catch (err) {
+                          notify(err.message);
+                        }
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Filter Pill Rail + View Mode Toggle + Add Button */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -913,6 +1046,88 @@ export default function RecurringView({
                 />
               </div>
             </div>
+
+            {/* Collapsible Matching Guardrails (Amount Range, Exclusions & Auto-Review) */}
+            {(() => {
+              const hasGuardrails = Boolean(
+                draft.min_amount !== '' ||
+                draft.max_amount !== '' ||
+                draft.exclude_merchant_contains ||
+                draft.auto_mark_reviewed
+              );
+              const expanded = showGuardrails || hasGuardrails;
+              return (
+                <div style={{ borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', padding: '10px 13px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowGuardrails((v) => !v)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      width: '100%',
+                      cursor: 'pointer',
+                      color: 'var(--ink-secondary)',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span>Matching Guardrails {hasGuardrails ? '• Active' : '(Amount Range & Exclusions)'}</span>
+                    <span>{expanded ? '▾' : '▸'}</span>
+                  </button>
+                  {expanded && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
+                        <div className="field">
+                          <label>Min Amount ($)</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            className="input num"
+                            placeholder="Optional floor"
+                            value={draft.min_amount}
+                            onChange={(e) => setDraft({ ...draft, min_amount: e.target.value })}
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Max Amount ($)</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            className="input num"
+                            placeholder="Optional ceiling"
+                            value={draft.max_amount}
+                            onChange={(e) => setDraft({ ...draft, max_amount: e.target.value })}
+                          />
+                        </div>
+                      </div>
+                      <div className="field">
+                        <label>Does Not Contain (comma-separated)</label>
+                        <input
+                          className="input"
+                          placeholder="e.g. subscription, reservation, supercharger"
+                          value={draft.exclude_merchant_contains}
+                          onChange={(e) => setDraft({ ...draft, exclude_merchant_contains: e.target.value })}
+                        />
+                      </div>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draft.auto_mark_reviewed)}
+                          onChange={(e) => setDraft({ ...draft, auto_mark_reviewed: e.target.checked })}
+                        />
+                        Auto-mark matched transactions Reviewed
+                      </label>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Budget & Reports Visibility (unified with Transaction Inspector: always Hide; transfers default to checked) */}
             <div style={{ padding: '11px 13px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>

@@ -79,6 +79,7 @@ export default function TransactionInspector({
     match_type: 'contains',
     match_merchant_regex: baseToken || origClean,
     exclude_merchant_contains: '',
+    direction: 'any',
     match_account_id: '',
     amount_op: 'any',
     amount_val: '',
@@ -101,6 +102,7 @@ export default function TransactionInspector({
         match_type: draftObj.match_type || 'contains',
         match_merchant_regex: draftObj.match_merchant_regex || null,
         exclude_merchant_contains: draftObj.exclude_merchant_contains || null,
+        direction: draftObj.direction || 'any',
         match_account_id: draftObj.match_account_id ? Number(draftObj.match_account_id) : null,
         ...bounds,
       })
@@ -271,6 +273,7 @@ export default function TransactionInspector({
         match_type: ruleDraft.match_type || 'contains',
         match_merchant_regex: ruleDraft.match_merchant_regex || null,
         exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
+        direction: ruleDraft.direction || 'any',
         match_account_id: ruleDraft.match_account_id ? Number(ruleDraft.match_account_id) : null,
         ...bounds,
         set_merchant: ruleDraft.set_merchant || null,
@@ -809,15 +812,9 @@ export default function TransactionInspector({
                   value={ruleDraft.match_type}
                   onChange={(e) => {
                     const nextType = e.target.value;
-                    setRuleDraft({ ...ruleDraft, match_type: nextType });
-                    api
-                      .previewRule({
-                        match_type: nextType,
-                        match_merchant_regex: ruleDraft.match_merchant_regex,
-                        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
-                      })
-                      .then(setRulePreview)
-                      .catch(() => {});
+                    const next = { ...ruleDraft, match_type: nextType };
+                    setRuleDraft(next);
+                    refreshRulePreview(next);
                   }}
                 >
                   <option value="contains">Contains</option>
@@ -835,20 +832,28 @@ export default function TransactionInspector({
                 </label>
                 <input
                   className={`input ${ruleDraft.match_type === 'regex' ? 'mono' : ''}`}
+                  placeholder={ruleDraft.match_type === 'contains' ? 'e.g. starbucks, dunkin (comma-separated)' : undefined}
                   value={ruleDraft.match_merchant_regex}
                   onChange={(e) => setRuleDraft({ ...ruleDraft, match_merchant_regex: e.target.value })}
-                  onBlur={() =>
-                    api
-                      .previewRule({
-                        match_type: ruleDraft.match_type || 'contains',
-                        match_merchant_regex: ruleDraft.match_merchant_regex,
-                        exclude_merchant_contains: ruleDraft.exclude_merchant_contains || null,
-                      })
-                      .then(setRulePreview)
-                      .catch(() => {})
-                  }
+                  onBlur={() => refreshRulePreview(ruleDraft)}
                   required
                 />
+              </div>
+              <div className="field">
+                <label>Direction</label>
+                <select
+                  className="select"
+                  value={ruleDraft.direction || 'any'}
+                  onChange={(e) => {
+                    const next = { ...ruleDraft, direction: e.target.value };
+                    setRuleDraft(next);
+                    refreshRulePreview(next);
+                  }}
+                >
+                  <option value="any">Any Direction</option>
+                  <option value="expense">Expenses Only (-)</option>
+                  <option value="income">Income & Refunds (+)</option>
+                </select>
               </div>
               <div className="field">
                 <label>Does Not Contain (Optional)</label>

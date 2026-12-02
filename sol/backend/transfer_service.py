@@ -112,15 +112,20 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
         for r in conn.execute(
             """
             SELECT t.id, t.account_id, a.account_type, t.tx_date, t.amount, t.merchant_raw, t.merchant_clean,
-                   t.is_transfer, t.is_bill, t.bill_id, t.transfer_peer_tx_id, COALESCE(t.transfer_unlinked, 0) AS unlinked
+                   t.is_transfer, t.transfer_account_id, t.is_bill, t.bill_id,
+                   b.transfer_account_id AS bill_transfer_account_id,
+                   t.transfer_peer_tx_id, COALESCE(t.transfer_unlinked, 0) AS unlinked
             FROM transactions t
             JOIN accounts a ON a.id = t.account_id
+            LEFT JOIN bills b ON b.id = t.bill_id
             WHERE COALESCE(t.is_split_parent, 0) = 0
               AND t.is_hidden = 0
               AND t.transfer_peer_tx_id IS NULL
               AND COALESCE(t.transfer_unlinked, 0) = 0
-              AND COALESCE(t.is_bill, 0) = 0
-              AND t.bill_id IS NULL
+              AND (
+                  (COALESCE(t.is_bill, 0) = 0 AND t.bill_id IS NULL)
+                  OR (t.amount < 0 AND (COALESCE(t.is_transfer, 0) = 1 OR b.transfer_account_id IS NOT NULL))
+              )
               AND t.amount != 0
             ORDER BY t.tx_date DESC, t.id DESC
             """
@@ -142,6 +147,7 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
         if out_tx["id"] in used_ids:
             continue
         target_abs = round(abs(float(out_tx["amount"])), 2)
+        preferred_acct = out_tx.get("transfer_account_id") or out_tx.get("bill_transfer_account_id")
 
         best_match = None
         best_score = 999
@@ -150,6 +156,8 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
             if in_tx["id"] in used_ids:
                 continue
             if int(in_tx["account_id"]) == int(out_tx["account_id"]):
+                continue
+            if preferred_acct is not None and int(in_tx["account_id"]) != int(preferred_acct):
                 continue
             if abs(round(float(in_tx["amount"]), 2) - target_abs) > 0.009:
                 continue

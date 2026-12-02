@@ -142,6 +142,12 @@ export const api = {
     request(`/bills/${id}`, { method: 'DELETE' }),
   skipBillMonth: (id, payload) =>
     request(`/bills/${id}/skip`, { method: 'POST', body: JSON.stringify(payload) }),
+  getBillSuggestions: () => request('/bills/suggestions'),
+  dismissBillSuggestion: (suggestionKey) =>
+    request('/bills/suggestions/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ suggestion_key: suggestionKey }),
+    }),
 
   getTransactions: (params = {}) => request(buildQueryPath('/transactions', params)),
   getCachedTransactions: (params = {}) => getCachedPath(buildQueryPath('/transactions', params)),
@@ -198,6 +204,8 @@ export const api = {
     request('/rules/preview', { method: 'POST', body: JSON.stringify(payload) }),
   applyRules: (onlyUncategorized = false) =>
     request(`/rules/apply?only_uncategorized=${onlyUncategorized}`, { method: 'POST' }),
+  consolidateBillRules: () =>
+    request('/rules/consolidate-bills', { method: 'POST' }),
 
   getReports: (params = {}) => request(buildQueryPath('/reports', params)),
   getCachedReports: (params = {}) => getCachedPath(buildQueryPath('/reports', params)),

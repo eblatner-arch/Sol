@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.36.0
+
+- **3-Tier Smart Recurring Matching & Guardrails:** Rebuilt recurring bill/subscription/paycheck matching with scoring across Tier 1 (`match_merchant_regex`), Tier 2 (truncated ACH/merchant token matching like `ACH HOLD SOMERSET REGAL B` → `Somerset Regal Bank`), and Tier 3 (account + amount + unpaid due-window), plus `min_amount`, `max_amount`, `exclude_merchant_contains`, `auto_mark_reviewed`, and a Transfer Override Guard that prevents non-transfer recurring bills/paychecks from being hidden as Plaid `TRANSFER_OUT`.
+- **Automatic Bill-Rule Consolidation:** Redundant `set_bill_id` shadow rules now migrate their guardrails (`min_amount`, `max_amount`, `exclude_merchant_contains`, `auto_mark_reviewed`) directly onto **Recurring** definitions and clean up automatically on startup (or via **Merge Bill Rules** / `consolidate_bill_rules` MCP).
+- **Smarter Rules & Transfers:** Added transaction `direction` (`any`, `expense`, `income`), comma-separated multi-term `contains` matching, Plaid `counterparty_name` fallback matching, `set_transfer_account_id` rule actions, 1-tap *"Always categorize X as Y?"* banners after quick-categorizing, and preservation of manual edits on reviewed transactions when re-running rules.
+- **Zero-API ($0) Categorization, Cleaning & Transfer Intelligence:** Added learned historical merchant alias resolution, expanded ACH/Zelle/CashApp noise stripping + brand-safe cleaning, account-mask internal transfer detection (e.g. `Acct# 8623`, `Brk 1385`, `XXXXXX3145`), 5-pass account-aware/amount-band/small-refund smart categorization, tip-tolerant pending→posted merging, auto-detected **Recurring** suggestions, and 3 dismissible **Sol Watchdog** alerts (price hikes with 1-tap target updates, overdue autopays, and unreviewed duplicate charges).
+
 ## 1.35.12
 
 - **Multi-Select Categories & Groups in Reports:** Updated Sol's searchable **CategoryPicker** and `/api/reports` (`category_ids`, `group_ids`) so you can select any combination of multiple subcategories and/or whole category groups in **Reports** at once.

@@ -171,12 +171,14 @@ export default function SettingsView({
     match_type: 'contains',
     match_merchant_regex: '',
     exclude_merchant_contains: '',
+    direction: 'any',
     match_account_id: '',
     amount_op: 'any',
     amount_val: '',
     amount_max: '',
     set_merchant: '',
     set_category_id: '',
+    set_transfer_account_id: '',
     set_bill_id: '',
     set_is_bill: false,
     set_is_transfer: false,
@@ -639,13 +641,15 @@ export default function SettingsView({
       match_type: ruleForm.match_type || 'contains',
       match_merchant_regex: ruleForm.match_merchant_regex || null,
       exclude_merchant_contains: ruleForm.exclude_merchant_contains || null,
+      direction: ruleForm.direction || 'any',
       match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
       ...bounds,
       set_merchant: ruleForm.set_merchant || null,
       set_category_id: ruleForm.set_category_id ? Number(ruleForm.set_category_id) : null,
+      set_transfer_account_id: ruleForm.set_transfer_account_id ? Number(ruleForm.set_transfer_account_id) : null,
       set_bill_id: ruleForm.set_bill_id ? Number(ruleForm.set_bill_id) : null,
       set_is_bill: ruleForm.set_is_bill || ruleForm.set_bill_id ? 1 : null,
-      set_is_transfer: ruleForm.set_is_transfer ? 1 : null,
+      set_is_transfer: ruleForm.set_is_transfer || ruleForm.set_transfer_account_id ? 1 : null,
       set_exclude_from_budget: ruleForm.set_exclude_from_budget ? 1 : null,
       set_exclude_from_reports: ruleForm.set_exclude_from_reports ? 1 : null,
       set_is_reviewed: ruleForm.set_is_reviewed ? 1 : null,
@@ -667,12 +671,14 @@ export default function SettingsView({
         match_type: 'contains',
         match_merchant_regex: '',
         exclude_merchant_contains: '',
+        direction: 'any',
         match_account_id: '',
         amount_op: 'any',
         amount_val: '',
         amount_max: '',
         set_merchant: '',
         set_category_id: '',
+        set_transfer_account_id: '',
         set_bill_id: '',
         set_is_bill: false,
         set_is_transfer: false,
@@ -697,13 +703,15 @@ export default function SettingsView({
       match_type: r.match_type || 'regex',
       match_merchant_regex: r.match_merchant_regex || '',
       exclude_merchant_contains: r.exclude_merchant_contains || '',
+      direction: r.direction || 'any',
       match_account_id: r.match_account_id ? String(r.match_account_id) : '',
       ...amtCond,
       set_merchant: r.set_merchant || '',
       set_category_id: r.set_category_id ? String(r.set_category_id) : '',
+      set_transfer_account_id: r.set_transfer_account_id ? String(r.set_transfer_account_id) : '',
       set_bill_id: r.set_bill_id ? String(r.set_bill_id) : '',
       set_is_bill: Boolean(r.set_is_bill),
-      set_is_transfer: Boolean(r.set_is_transfer),
+      set_is_transfer: Boolean(r.set_is_transfer || r.set_transfer_account_id),
       set_exclude_from_budget: Boolean(r.set_exclude_from_budget),
       set_exclude_from_reports: Boolean(r.set_exclude_from_reports),
       set_is_reviewed: Boolean(r.set_is_reviewed),
@@ -713,6 +721,7 @@ export default function SettingsView({
         match_type: r.match_type || 'regex',
         match_merchant_regex: r.match_merchant_regex || null,
         exclude_merchant_contains: r.exclude_merchant_contains || null,
+        direction: r.direction || 'any',
         match_account_id: r.match_account_id ? Number(r.match_account_id) : null,
         min_amount: r.min_amount ?? null,
         max_amount: r.max_amount ?? null,
@@ -1764,6 +1773,27 @@ export default function SettingsView({
               >
                 {showRuleForm ? 'Close' : '+ New Rule'}
               </button>
+              {rules.some((r) => r.set_bill_id) && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  title="Move rule bounds onto Recurring bills and delete redundant bill rules"
+                  onClick={async () => {
+                    try {
+                      const res = await api.consolidateBillRules();
+                      notify(
+                        `Merged ${res.consolidated || 0} bill rule(s) into Recurring (${(res.deleted_rule_ids || []).length} redundant rule(s) removed)`
+                      );
+                      await loadSettingsData();
+                      if (onDataChanged) onDataChanged();
+                    } catch (err) {
+                      notify(err.message);
+                    }
+                  }}
+                >
+                  Merge Bill Rules
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-subtle btn-sm"
@@ -1830,11 +1860,23 @@ export default function SettingsView({
                         ? 'e.g. Tesla'
                         : ruleForm.match_type === 'regex'
                           ? 'e.g. AMZN|AMAZON'
-                          : 'e.g. Tesla'
+                          : 'e.g. uber, lyft (comma-separated)'
                     }
                     value={ruleForm.match_merchant_regex}
                     onChange={(e) => setRuleForm({ ...ruleForm, match_merchant_regex: e.target.value })}
                   />
+                </div>
+                <div className="field">
+                  <label>Direction</label>
+                  <select
+                    className="select"
+                    value={ruleForm.direction || 'any'}
+                    onChange={(e) => setRuleForm({ ...ruleForm, direction: e.target.value })}
+                  >
+                    <option value="any">Any Direction</option>
+                    <option value="expense">Expenses Only (-)</option>
+                    <option value="income">Income & Refunds (+)</option>
+                  </select>
                 </div>
                 <div className="field">
                   <label>Does Not Contain (Optional)</label>
@@ -1869,15 +1911,21 @@ export default function SettingsView({
                     categoriesTree={categoriesTree}
                     accounts={accounts}
                     categoryId={ruleForm.set_category_id}
+                    transferAccountId={ruleForm.set_transfer_account_id}
                     placeholder="— Optional —"
-                    allowTransferAccounts={false}
+                    allowTransferAccounts={true}
                     txContext={{
                       merchant_raw: ruleForm.match_merchant_regex,
                       merchant_clean: ruleForm.set_merchant || ruleForm.match_merchant_regex,
                       account_id: ruleForm.match_account_id || undefined,
                     }}
-                    onChange={({ category_id }) =>
-                      setRuleForm({ ...ruleForm, set_category_id: category_id })
+                    onChange={({ category_id, transfer_account_id, is_transfer }) =>
+                      setRuleForm({
+                        ...ruleForm,
+                        set_category_id: category_id,
+                        set_transfer_account_id: transfer_account_id || '',
+                        set_is_transfer: Boolean(is_transfer || transfer_account_id),
+                      })
                     }
                   />
                 </div>
@@ -1962,6 +2010,7 @@ export default function SettingsView({
                           match_type: ruleForm.match_type || 'contains',
                           match_merchant_regex: ruleForm.match_merchant_regex || null,
                           exclude_merchant_contains: ruleForm.exclude_merchant_contains || null,
+                          direction: ruleForm.direction || 'any',
                           match_account_id: ruleForm.match_account_id ? Number(ruleForm.match_account_id) : null,
                           ...bounds,
                         })
@@ -2029,10 +2078,16 @@ export default function SettingsView({
                               {amtBadge}
                             </span>
                           )}
+                          {r.direction && r.direction !== 'any' && (
+                            <span className="badge badge-neutral" style={{ fontSize: 10.5 }}>
+                              {r.direction === 'income' ? 'Income (+)' : 'Expenses (-)'}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td style={{ fontWeight: 600 }}>{r.set_merchant || '—'}</td>
                       <td>
+                        {r.set_transfer_account_name && <span className="badge badge-neutral">⇄ {r.set_transfer_account_name}</span>}{' '}
                         {r.set_category_name && <span className="badge badge-flex">{r.set_category_group_name} › {r.set_category_name}</span>}{' '}
                         {r.set_bill_name && <span className="badge badge-fixed">★ {r.set_bill_name}</span>}{' '}
                         {r.set_exclude_from_budget ? <span className="badge badge-neutral">No Budget</span> : null}{' '}

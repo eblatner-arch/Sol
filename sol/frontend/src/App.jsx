@@ -572,6 +572,7 @@ export default function App() {
       const fresh = await api.clearAlert({
         source: alert.source,
         account_id: alert.account_id ?? undefined,
+        alert_id: alert.id ?? undefined,
       });
       setAlertsOverride(fresh);
       notify('Alert dismissed');
@@ -980,14 +981,16 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              alertsList.map((alert) => (
+              alertsList.map((alert) => {
+                const isWarn = alert.severity === 'warning';
+                return (
                 <div
                   key={alert.id}
                   style={{
                     padding: 13,
                     borderRadius: 'var(--radius-sm)',
                     border: '1px solid var(--border-hairline)',
-                    background: 'var(--accent-danger-soft)',
+                    background: isWarn ? 'rgba(245, 158, 11, 0.12)' : 'var(--accent-danger-soft)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
@@ -997,7 +1000,7 @@ export default function App() {
                     <span
                       className="badge"
                       style={{
-                        background: 'var(--accent-danger)',
+                        background: isWarn ? '#d97706' : 'var(--accent-danger)',
                         color: '#ffffff',
                         fontSize: 11,
                         fontWeight: 700,
@@ -1024,7 +1027,24 @@ export default function App() {
                       {alert.detail}
                     </div>
                   )}
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                    {alert.bill_id && alert.new_expected_amount && (
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm"
+                        onClick={async () => {
+                          try {
+                            await api.updateBill(alert.bill_id, { expected_amount: alert.new_expected_amount });
+                            await handleClearAlert(alert);
+                            notify(`Updated recurring target to ${formatMoney(alert.new_expected_amount)}`);
+                          } catch (err) {
+                            notify(err.message);
+                          }
+                        }}
+                      >
+                        Update to {formatMoney(alert.new_expected_amount)}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -1039,7 +1059,8 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </SheetModal>

@@ -29,6 +29,7 @@ from .budget_service import (
     current_month_str,
     enrich_bill_metadata,
     get_balance_history,
+    get_bill_occurrences_in_month,
     get_monthly_budget_view,
     get_net_worth_history,
     get_reports_view,
@@ -88,12 +89,18 @@ from .providers.plaid_provider import (
 )
 from .rules import (
     apply_rules_to_existing,
+    consolidate_redundant_bill_rules,
     evaluate_transaction_enrichment,
+    normalize_rule_direction,
     normalize_rule_match_type,
     preview_rule,
     validate_regex,
 )
-from .smart_enrichment import resolve_merchant_brand
+from .smart_enrichment import (
+    discover_recurring_suggestions,
+    normalize_merchant_fingerprint,
+    resolve_merchant_brand,
+)
 from .sync_service import (
     backfill_transaction_plaid_metadata,
     disconnect_plaid_institution,
@@ -194,6 +201,9 @@ async def lifespan(app: FastAPI):
         normalize_linked_transfer_categories(conn)
         backfill_linked_transfer_accounts(conn)
         backfill_transaction_plaid_metadata(conn)
+        if _get_app_setting(conn, "migrated_bill_rules_v1360") != "1":
+            consolidate_redundant_bill_rules(conn)
+            _upsert_app_setting(conn, "migrated_bill_rules_v1360", "1")
     stop_event = asyncio.Event()
     scheduler_task = asyncio.create_task(
         nightly_sync_scheduler_loop(
@@ -217,7 +227,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.35.12",
+    version="1.36.0",
     lifespan=lifespan,
 )
 
@@ -425,6 +435,10 @@ class BillCreatePayload(BaseModel):
     account_id: Optional[int] = None
     transfer_account_id: Optional[int] = None
     match_merchant_regex: Optional[str] = None
+    min_amount: Optional[float] = None
+    max_amount: Optional[float] = None
+    exclude_merchant_contains: Optional[str] = None
+    auto_mark_reviewed: int = 0
     is_autopay: int = 1
     is_subscription: int = 0
     flow_type: str = "expense"  # 'expense' | 'income'
@@ -452,6 +466,11 @@ class BillUpdatePayload(BaseModel):
     transfer_account_id: Optional[int] = None
     clear_transfer_account: bool = False
     match_merchant_regex: Optional[str] = None
+    min_amount: Optional[float] = None
+    max_amount: Optional[float] = None
+    clear_amount_bounds: bool = False
+    exclude_merchant_contains: Optional[str] = None
+    auto_mark_reviewed: Optional[int] = None
     is_autopay: Optional[int] = None
     is_subscription: Optional[int] = None
     flow_type: Optional[str] = None
@@ -559,11 +578,13 @@ class RulePayload(BaseModel):
     match_type: str = "regex"
     match_merchant_regex: Optional[str] = None
     exclude_merchant_contains: Optional[str] = None
+    direction: str = "any"
     match_account_id: Optional[int] = None
     min_amount: Optional[float] = None
     max_amount: Optional[float] = None
     set_merchant: Optional[str] = None
     set_category_id: Optional[int] = None
+    set_transfer_account_id: Optional[int] = None
     set_is_bill: Optional[int] = None
     set_bill_id: Optional[int] = None
     set_is_transfer: Optional[int] = None
@@ -813,12 +834,18 @@ TX_JOINED_SELECT = """
 """
 
 
-def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
+def _extract_long_ref_tokens(raw_text: str) -> set[str]:
+    """Extract 4+ digit reference/ticket/check tokens so distinct purchases aren't flagged as duplicates."""
+    return set(re.findall(r"\b\d{4,}\b", str(raw_text or "")))
+
+
+def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = None) -> Dict[str, Any]:
     """
     Aggregates active errors/warnings across Plaid (2FA / re-auth / API & sync errors),
-    RapidAPI / Zillow property sync, and Google Drive daily backups for the topbar bell.
+    RapidAPI / Zillow property sync, Google Drive daily backups, and $0 local financial watchdogs.
     """
     settings = get_settings()
+    ref_today = today or date.today()
     alerts: List[Dict[str, Any]] = []
 
     # 1. Plaid institution alerts (reauth / 2FA needed or sync errors) + global Plaid API errors
@@ -1030,6 +1057,207 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
                 }
             )
 
+    # 4. Zero-API Smart Financial Watchdogs (price hikes, overdue autopay, unreviewed duplicates)
+    try:
+        dismissed_raw = json.loads(_get_app_setting(conn, "dismissed_watchdog_alerts") or "[]")
+        dismissed_watchdogs = {str(x) for x in dismissed_raw if isinstance(x, str)}
+    except Exception:
+        dismissed_watchdogs = set()
+
+    cut_30d = date.fromordinal(ref_today.toordinal() - 30).isoformat()
+    today_iso = ref_today.isoformat()
+
+    # 4a. Recurring Price Hike / Spike (>15% and >= $3 above expected_amount)
+    hike_rows = conn.execute(
+        """
+        SELECT t.id AS tx_id, t.tx_date, t.amount, t.merchant_clean, t.merchant_raw,
+               b.id AS bill_id, b.name AS bill_name, b.expected_amount, b.flow_type, b.frequency
+        FROM transactions t
+        JOIN bills b ON b.id = t.bill_id
+        WHERE b.is_active = 1
+          AND COALESCE(b.expected_amount, 0) > 0
+          AND COALESCE(b.flow_type, 'expense') = 'expense'
+          AND COALESCE(t.is_split_parent, 0) = 0
+          AND t.is_hidden = 0
+          AND t.is_pending = 0
+          AND t.tx_date >= ?
+          AND t.tx_date <= ?
+        ORDER BY t.tx_date DESC, t.id DESC
+        """,
+        (cut_30d, today_iso),
+    ).fetchall()
+    seen_hike_bills: set[int] = set()
+    for hr in hike_rows:
+        bid = int(hr["bill_id"])
+        if bid in seen_hike_bills:
+            continue
+        seen_hike_bills.add(bid)
+        expected = abs(float(hr["expected_amount"] or 0.0))
+        actual = abs(float(hr["amount"] or 0.0))
+        if expected <= 0 or actual <= expected * 1.15 or (actual - expected) < 3.0:
+            continue
+        alert_id = f"watchdog-hike-{bid}-{hr['tx_id']}"
+        if alert_id in dismissed_watchdogs:
+            continue
+        diff = actual - expected
+        pct = (diff / expected) * 100.0
+        alerts.append(
+            {
+                "id": alert_id,
+                "source": "watchdog",
+                "source_label": "Sol Watchdog",
+                "severity": "warning",
+                "title": f"{hr['bill_name']} charged ${actual:.2f} (expected ${expected:.2f})",
+                "detail": (
+                    f"Posted {hr['tx_date']} (+${diff:.2f} / +{pct:.0f}% vs recurring target). "
+                    "Update the recurring amount or dismiss if this was a one-off."
+                ),
+                "action_label": "Open Recurring",
+                "action_tab": "recurring",
+                "dismissible": True,
+                "bill_id": bid,
+                "new_expected_amount": round(actual, 2),
+            }
+        )
+
+    # 4b. Overdue Autopay / Missed Bill (expected >= 5 days ago in current month, unmatched, not skipped)
+    cur_month = ref_today.strftime("%Y-%m")
+    cut_5d = date.fromordinal(ref_today.toordinal() - 5)
+    bill_rows = conn.execute(
+        """
+        SELECT b.*
+        FROM bills b
+        WHERE b.is_active = 1
+          AND COALESCE(b.is_autopay, 1) = 1
+          AND NOT EXISTS (
+              SELECT 1 FROM bill_skips bs WHERE bs.bill_id = b.id AND bs.month = ?
+          )
+        ORDER BY b.due_day ASC, b.id ASC
+        """,
+        (cur_month,),
+    ).fetchall()
+    for brow in bill_rows:
+        bdict = dict(brow)
+        occurrences = get_bill_occurrences_in_month(bdict, cur_month)
+        parsed_occs = []
+        for occ_str in occurrences:
+            try:
+                parsed_occs.append(date.fromisoformat(str(occ_str)[:10]))
+            except ValueError:
+                pass
+        overdue_dates = [d for d in parsed_occs if d <= cut_5d]
+        if not overdue_dates:
+            continue
+        due_dt = overdue_dates[-1]
+        win_start = date.fromordinal(due_dt.toordinal() - 10).isoformat()
+        matched = conn.execute(
+            """
+            SELECT 1 FROM transactions
+            WHERE bill_id = ?
+              AND COALESCE(is_split_parent, 0) = 0
+              AND is_hidden = 0
+              AND tx_date >= ?
+              AND tx_date <= ?
+            LIMIT 1
+            """,
+            (int(brow["id"]), win_start, today_iso),
+        ).fetchone()
+        if matched:
+            continue
+        alert_id = f"watchdog-overdue-{brow['id']}-{due_dt.isoformat()}"
+        if alert_id in dismissed_watchdogs:
+            continue
+        days_late = (ref_today - due_dt).days
+        alerts.append(
+            {
+                "id": alert_id,
+                "source": "watchdog",
+                "source_label": "Sol Watchdog",
+                "severity": "warning",
+                "title": f"{brow['name']} overdue (expected {due_dt.isoformat()})",
+                "detail": (
+                    f"Autopay target ${abs(float(brow['expected_amount'] or 0.0)):.2f} has no matching transaction yet "
+                    f"({days_late} days past due)."
+                ),
+                "action_label": "Open Recurring",
+                "action_tab": "recurring",
+                "dismissible": True,
+                "bill_id": int(brow["id"]),
+            }
+        )
+
+    # 4c. Unreviewed Possible Duplicate Charges (same account, exact amount, <=2 days, similar merchant, no distinct ticket/ref numbers)
+    cut_14d = date.fromordinal(ref_today.toordinal() - 14).isoformat()
+    recent_txs = conn.execute(
+        """
+        SELECT t.id, t.account_id, t.tx_date, t.amount, t.merchant_clean, t.merchant_raw, t.is_reviewed,
+               a.name AS account_name
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE COALESCE(t.is_split_parent, 0) = 0
+          AND t.is_hidden = 0
+          AND t.is_pending = 0
+          AND COALESCE(t.is_transfer, 0) = 0
+          AND t.tx_date >= ?
+          AND t.tx_date <= ?
+        ORDER BY t.account_id ASC, t.tx_date DESC, t.id DESC
+        """,
+        (cut_14d, today_iso),
+    ).fetchall()
+    flagged_dup_pairs: set[tuple[int, int]] = set()
+    for i, tx_a in enumerate(recent_txs):
+        fp_a = normalize_merchant_fingerprint(tx_a["merchant_clean"] or tx_a["merchant_raw"])
+        if not fp_a:
+            continue
+        try:
+            date_a = date.fromisoformat(str(tx_a["tx_date"])[:10])
+        except ValueError:
+            continue
+        refs_a = _extract_long_ref_tokens(tx_a["merchant_raw"])
+        for tx_b in recent_txs[i + 1 :]:
+            if int(tx_b["account_id"]) != int(tx_a["account_id"]):
+                break
+            if int(tx_a["is_reviewed"] or 0) == 1 and int(tx_b["is_reviewed"] or 0) == 1:
+                continue
+            if abs(float(tx_a["amount"]) - float(tx_b["amount"])) >= 0.01:
+                continue
+            try:
+                date_b = date.fromisoformat(str(tx_b["tx_date"])[:10])
+            except ValueError:
+                continue
+            if abs((date_a - date_b).days) > 2:
+                continue
+            fp_b = normalize_merchant_fingerprint(tx_b["merchant_clean"] or tx_b["merchant_raw"])
+            if fp_a != fp_b:
+                continue
+            refs_b = _extract_long_ref_tokens(tx_b["merchant_raw"])
+            if refs_a and refs_b and refs_a != refs_b:
+                continue
+            pair = (min(int(tx_a["id"]), int(tx_b["id"])), max(int(tx_a["id"]), int(tx_b["id"])))
+            if pair in flagged_dup_pairs:
+                continue
+            flagged_dup_pairs.add(pair)
+            alert_id = f"watchdog-dup-{pair[0]}-{pair[1]}"
+            if alert_id in dismissed_watchdogs:
+                continue
+            label = (tx_a["merchant_clean"] or tx_a["merchant_raw"] or "Merchant").strip()
+            alerts.append(
+                {
+                    "id": alert_id,
+                    "source": "watchdog",
+                    "source_label": "Sol Watchdog",
+                    "severity": "warning",
+                    "title": f"Possible duplicate charge — {label} (${abs(float(tx_a['amount'])):.2f})",
+                    "detail": (
+                        f"Two charges on {tx_a['account_name']} ({tx_b['tx_date']} & {tx_a['tx_date']}). "
+                        "Review in Transactions to confirm or hide."
+                    ),
+                    "action_label": "Review Transactions",
+                    "action_tab": "transactions",
+                    "dismissible": True,
+                }
+            )
+
     return {
         "count": len(alerts),
         "has_errors": len(alerts) > 0,
@@ -1038,8 +1266,9 @@ def _collect_system_alerts(conn: sqlite3.Connection) -> Dict[str, Any]:
 
 
 class ClearAlertPayload(BaseModel):
-    source: str  # 'plaid' | 'zillow' | 'gdrive'
+    source: str  # 'plaid' | 'zillow' | 'gdrive' | 'watchdog'
     account_id: Optional[int] = None
+    alert_id: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1070,8 +1299,22 @@ def api_clear_alert(payload: ClearAlertPayload):
                         (json.dumps(meta), int(payload.account_id)),
                     )
             _upsert_app_setting(conn, "rapidapi_last_error", "")
+    elif src == "watchdog":
+        aid = (payload.alert_id or "").strip()
+        if not aid:
+            raise HTTPException(status_code=400, detail="alert_id is required to dismiss a watchdog alert.")
+        with get_db() as conn:
+            try:
+                cur = json.loads(_get_app_setting(conn, "dismissed_watchdog_alerts") or "[]")
+                items = [str(x) for x in cur if isinstance(x, str)]
+            except Exception:
+                items = []
+            if aid not in items:
+                items.append(aid)
+            items = items[-200:]
+            _upsert_app_setting(conn, "dismissed_watchdog_alerts", json.dumps(items))
     else:
-        raise HTTPException(status_code=400, detail="Only dismissible Plaid, Zillow, or Google Drive alerts can be cleared.")
+        raise HTTPException(status_code=400, detail="Unsupported alert source for dismissal.")
     with get_db() as conn:
         return _collect_system_alerts(conn)
 
@@ -2903,15 +3146,21 @@ def api_create_bill(payload: BillCreatePayload):
     if flow_type not in ("expense", "income"):
         flow_type = "expense"
 
+    min_amt = round(abs(float(payload.min_amount)), 2) if payload.min_amount is not None else None
+    max_amt = round(abs(float(payload.max_amount)), 2) if payload.max_amount is not None else None
+    exclude_contains = (payload.exclude_merchant_contains or "").strip() or None
+    auto_mark_rev = 1 if payload.auto_mark_reviewed else 0
+
     with get_db() as conn:
         cur = conn.execute(
             """
             INSERT INTO bills (
                 name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates, monthly_days,
-                category_id, account_id, transfer_account_id, match_merchant_regex, is_autopay, is_subscription,
-                flow_type, exclude_from_budget, exclude_from_reports, include_transfer_in_budget, include_transfer_in_reports,
-                is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                category_id, account_id, transfer_account_id, match_merchant_regex,
+                min_amount, max_amount, exclude_merchant_contains, auto_mark_reviewed,
+                is_autopay, is_subscription, flow_type, exclude_from_budget, exclude_from_reports,
+                include_transfer_in_budget, include_transfer_in_reports, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -2926,6 +3175,10 @@ def api_create_bill(payload: BillCreatePayload):
                 payload.account_id,
                 payload.transfer_account_id,
                 (payload.match_merchant_regex or "").strip() or None,
+                min_amt,
+                max_amt,
+                exclude_contains,
+                auto_mark_rev,
                 payload.is_autopay,
                 payload.is_subscription,
                 flow_type,
@@ -2938,7 +3191,7 @@ def api_create_bill(payload: BillCreatePayload):
         )
         bill_id = int(cur.lastrowid)
         matched_updated = 0
-        if payload.apply_retroactive and (payload.match_merchant_regex or "").strip():
+        if payload.apply_retroactive and ((payload.match_merchant_regex or "").strip() or payload.account_id is not None):
             res = apply_rules_to_existing(conn, only_uncategorized=False)
             matched_updated = res["updated"]
         return {"id": bill_id, "retroactive_updated": matched_updated}
@@ -3003,6 +3256,30 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             if payload.match_merchant_regex is not None
             else existing["match_merchant_regex"]
         )
+        if payload.clear_amount_bounds:
+            min_amount = None
+            max_amount = None
+        else:
+            min_amount = (
+                round(abs(float(payload.min_amount)), 2)
+                if payload.min_amount is not None
+                else (existing["min_amount"] if "min_amount" in existing.keys() else None)
+            )
+            max_amount = (
+                round(abs(float(payload.max_amount)), 2)
+                if payload.max_amount is not None
+                else (existing["max_amount"] if "max_amount" in existing.keys() else None)
+            )
+        exclude_merchant_contains = (
+            (payload.exclude_merchant_contains.strip() or None)
+            if payload.exclude_merchant_contains is not None
+            else (existing["exclude_merchant_contains"] if "exclude_merchant_contains" in existing.keys() else None)
+        )
+        auto_mark_reviewed = (
+            int(payload.auto_mark_reviewed)
+            if payload.auto_mark_reviewed is not None
+            else (int(existing["auto_mark_reviewed"] or 0) if "auto_mark_reviewed" in existing.keys() else 0)
+        )
         is_autopay = payload.is_autopay if payload.is_autopay is not None else existing["is_autopay"]
         is_subscription = payload.is_subscription if payload.is_subscription is not None else existing["is_subscription"]
         raw_flow = payload.flow_type if payload.flow_type is not None else (existing["flow_type"] or "expense")
@@ -3034,7 +3311,8 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             UPDATE bills
             SET name = ?, expected_amount = ?, due_day = ?, monthly_days = ?, frequency = ?, interval_count = ?,
                 anchor_date = ?, custom_dates = ?, category_id = ?, account_id = ?,
-                transfer_account_id = ?, match_merchant_regex = ?, is_autopay = ?, is_subscription = ?,
+                transfer_account_id = ?, match_merchant_regex = ?, min_amount = ?, max_amount = ?,
+                exclude_merchant_contains = ?, auto_mark_reviewed = ?, is_autopay = ?, is_subscription = ?,
                 flow_type = ?, exclude_from_budget = ?, exclude_from_reports = ?,
                 include_transfer_in_budget = ?, include_transfer_in_reports = ?,
                 is_active = ?
@@ -3053,6 +3331,10 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 account_id,
                 transfer_account_id,
                 match_regex,
+                min_amount,
+                max_amount,
+                exclude_merchant_contains,
+                auto_mark_reviewed,
                 is_autopay,
                 is_subscription,
                 flow_type,
@@ -3100,6 +3382,33 @@ def api_skip_bill_month(bill_id: int, payload: BillSkipPayload):
                 (bill_id, month_str),
             )
     return {"bill_id": bill_id, "month": month_str, "skipped": bool(payload.skip)}
+
+
+class BillSuggestionDismissPayload(BaseModel):
+    suggestion_key: str
+
+
+@app.get("/api/bills/suggestions")
+def api_bill_suggestions():
+    with get_db() as conn:
+        return {"suggestions": discover_recurring_suggestions(conn)}
+
+
+@app.post("/api/bills/suggestions/dismiss")
+def api_dismiss_bill_suggestion(payload: BillSuggestionDismissPayload):
+    key = (payload.suggestion_key or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="suggestion_key is required")
+    with get_db() as conn:
+        try:
+            existing = json.loads(_get_app_setting(conn, "dismissed_recurring_suggestions") or "[]")
+            items = [str(x) for x in existing if isinstance(x, str)]
+        except Exception:
+            items = []
+        if key not in items:
+            items.append(key)
+        _upsert_app_setting(conn, "dismissed_recurring_suggestions", json.dumps(items[-200:]))
+        return {"dismissed": True, "suggestion_key": key}
 
 
 @app.get("/api/budget")
@@ -3847,11 +4156,13 @@ def api_list_rules():
                 a.name AS match_account_name,
                 c.name AS set_category_name,
                 c.group_name AS set_category_group_name,
-                b.name AS set_bill_name
+                b.name AS set_bill_name,
+                ta.name AS set_transfer_account_name
             FROM rules r
             LEFT JOIN accounts a ON a.id = r.match_account_id
             LEFT JOIN categories c ON c.id = r.set_category_id
             LEFT JOIN bills b ON b.id = r.set_bill_id
+            LEFT JOIN accounts ta ON ta.id = r.set_transfer_account_id
             ORDER BY r.priority ASC, r.id ASC
             """
         ).fetchall()
@@ -3879,6 +4190,7 @@ def _ensure_rule_has_matcher(
 @app.post("/api/rules")
 def api_create_rule(payload: RulePayload):
     match_type = normalize_rule_match_type(payload.match_type)
+    direction = normalize_rule_direction(payload.direction)
     if match_type == "regex":
         try:
             validate_regex(payload.match_merchant_regex)
@@ -3894,22 +4206,24 @@ def api_create_rule(payload: RulePayload):
             """
             INSERT INTO rules (
                 priority, match_type, match_merchant_regex, exclude_merchant_contains,
-                match_account_id, min_amount, max_amount,
-                set_merchant, set_category_id, set_is_bill, set_bill_id,
+                direction, match_account_id, min_amount, max_amount,
+                set_merchant, set_category_id, set_transfer_account_id, set_is_bill, set_bill_id,
                 set_is_transfer, set_is_hidden, set_exclude_from_budget,
                 set_exclude_from_reports, set_is_reviewed, set_tags, enabled
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.priority,
                 match_type,
                 clean_regex,
                 clean_exclude,
+                direction,
                 payload.match_account_id,
                 payload.min_amount,
                 payload.max_amount,
                 (payload.set_merchant or "").strip() or None,
                 payload.set_category_id,
+                payload.set_transfer_account_id,
                 payload.set_is_bill,
                 payload.set_bill_id,
                 payload.set_is_transfer,
@@ -3943,6 +4257,11 @@ def api_update_rule(rule_id: int, payload: RulePayload):
             if "match_type" in fields
             else normalize_rule_match_type(existing["match_type"])
         )
+        direction = (
+            normalize_rule_direction(payload.direction)
+            if "direction" in fields
+            else normalize_rule_direction(existing["direction"] if "direction" in existing.keys() else "any")
+        )
         match_merchant_regex = (
             ((payload.match_merchant_regex or "").strip() or None)
             if "match_merchant_regex" in fields
@@ -3968,6 +4287,11 @@ def api_update_rule(rule_id: int, payload: RulePayload):
             else existing["set_merchant"]
         )
         set_category_id = payload.set_category_id if "set_category_id" in fields else existing["set_category_id"]
+        set_transfer_account_id = (
+            payload.set_transfer_account_id
+            if "set_transfer_account_id" in fields
+            else (existing["set_transfer_account_id"] if "set_transfer_account_id" in existing.keys() else None)
+        )
         set_is_bill = payload.set_is_bill if "set_is_bill" in fields else existing["set_is_bill"]
         set_bill_id = payload.set_bill_id if "set_bill_id" in fields else existing["set_bill_id"]
         set_is_transfer = payload.set_is_transfer if "set_is_transfer" in fields else existing["set_is_transfer"]
@@ -3999,11 +4323,13 @@ def api_update_rule(rule_id: int, payload: RulePayload):
                 match_type = ?,
                 match_merchant_regex = ?,
                 exclude_merchant_contains = ?,
+                direction = ?,
                 match_account_id = ?,
                 min_amount = ?,
                 max_amount = ?,
                 set_merchant = ?,
                 set_category_id = ?,
+                set_transfer_account_id = ?,
                 set_is_bill = ?,
                 set_bill_id = ?,
                 set_is_transfer = ?,
@@ -4020,11 +4346,13 @@ def api_update_rule(rule_id: int, payload: RulePayload):
                 match_type,
                 match_merchant_regex,
                 exclude_merchant_contains,
+                direction,
                 match_account_id,
                 min_amount,
                 max_amount,
                 set_merchant,
                 set_category_id,
+                set_transfer_account_id,
                 set_is_bill,
                 set_bill_id,
                 set_is_transfer,
@@ -4063,6 +4391,12 @@ def api_preview_rule(payload: RulePayload):
 def api_apply_rules(only_uncategorized: bool = Query(default=False)):
     with get_db() as conn:
         return apply_rules_to_existing(conn, only_uncategorized=only_uncategorized)
+
+
+@app.post("/api/rules/consolidate-bills")
+def api_consolidate_bill_rules():
+    with get_db() as conn:
+        return consolidate_redundant_bill_rules(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -4946,6 +5280,8 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_list_categories()
     if tool_name == "list_recurring_bills":
         return api_list_bills()
+    if tool_name == "get_recurring_suggestions":
+        return api_bill_suggestions()
     if tool_name == "list_rules":
         return api_list_rules()
     if tool_name == "list_merchants":
@@ -5028,6 +5364,8 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
             int(args["bill_id"]),
             BillSkipPayload(month=str(args["month"]), skip=bool(args.get("skip", True))),
         )
+    if tool_name == "dismiss_recurring_suggestion":
+        return api_dismiss_bill_suggestion(BillSuggestionDismissPayload(suggestion_key=str(args["suggestion_key"])))
 
     # --- Rules Write Tools ---
     if tool_name == "create_rule":
@@ -5038,6 +5376,8 @@ def _dispatch_mcp_tool(tool_name: str, args: Dict[str, Any]) -> Any:
         return api_update_rule(rid, RulePayload(**patch_args))
     if tool_name == "delete_rule":
         return api_delete_rule(int(args["rule_id"]))
+    if tool_name == "consolidate_bill_rules":
+        return api_consolidate_bill_rules()
     if tool_name == "apply_rules":
         return api_apply_rules(only_uncategorized=bool(args.get("only_uncategorized", False)))
 

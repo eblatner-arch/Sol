@@ -4997,3 +4997,439 @@ def test_reports_multi_category_and_group_filter(
 
 
 
+
+
+def test_v1360_3tier_recurring_matching_guardrails_and_transfer_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies v1.36.0 3-tier recurring matching & guardrails:
+    - Tier 1 multi-bill amount disambiguation (LA Fitness $29.99 vs $31.98)
+    - Exclude terms (`Tesla` bill $105 excludes `Subscription` & `Supercharger`)
+    - Paycheck `min_amount` floor ($5,100 paycheck ignores $150 United Airlines expense/reimbursement)
+    - Tier 2 truncated ACH merchant (`ACH HOLD SOMERSET REGAL B` -> `Somerset Regal Bank`) + Transfer Override Guard
+    - Tier 3 unambiguous same-account + exact amount + unpaid due-date window (±5d)
+    """
+    from sol.backend.rules import evaluate_transaction_enrichment
+
+    db_file = str(tmp_path / "v1360_recurring.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        chk = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('BOA Checking', 'checking', '3145')").lastrowid)
+        ml = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('ML Cash', 'savings', '8623')").lastrowid)
+        cc = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('United Card', 'credit', '0786')").lastrowid)
+        g_inc = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Income', 'income', 'income')").lastrowid)
+        g_bills = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Fixed Bills', 'expense', 'fixed')").lastrowid)
+        g_flex = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Spending', 'expense', 'flex')").lastrowid)
+        g_xfer = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Transfers', 'transfer', 'transfer')").lastrowid)
+
+        c_pay = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Income', 'Paycheck', 'income')", (g_inc,)).lastrowid)
+        c_mort = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Fixed Bills', 'Mortgage', 'fixed')", (g_bills,)).lastrowid)
+        c_fit = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Fixed Bills', 'Fitness', 'fixed')", (g_bills,)).lastrowid)
+        c_auto = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Fixed Bills', 'Auto Loan', 'fixed')", (g_bills,)).lastrowid)
+        c_sub = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'Streaming', 'flex')", (g_flex,)).lastrowid)
+        c_xfer = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Transfers', 'Transfer', 'transfer')", (g_xfer,)).lastrowid)
+
+        b_la_1 = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, min_amount, max_amount, flow_type) VALUES ('LA Fitness #1', 29.99, 10, ?, ?, 'la fitness', 29.0, 30.5, 'expense')",
+            (c_fit, cc),
+        ).lastrowid)
+        b_la_2 = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, min_amount, max_amount, flow_type) VALUES ('LA Fitness #2', 31.98, 20, ?, ?, 'la fitness', 31.0, 33.0, 'expense')",
+            (c_fit, cc),
+        ).lastrowid)
+        b_tesla = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, min_amount, max_amount, exclude_merchant_contains, flow_type) VALUES ('Tesla FSD', 105.0, 15, ?, ?, 'tesla', 95.0, 115.0, 'subscription,supercharger,reservation', 'expense')",
+            (c_auto, cc),
+        ).lastrowid)
+        b_pay = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, min_amount, flow_type) VALUES ('United Paycheck', 5100.0, 1, ?, ?, 'united airlines', 1000.0, 'income')",
+            (c_pay, chk),
+        ).lastrowid)
+        b_mort = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, flow_type) VALUES ('Somerset Regal Bank', 2979.77, 1, ?, ?, 'expense')",
+            (c_mort, chk),
+        ).lastrowid)
+        b_tier3 = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, flow_type) VALUES ('Tier3 Mystery Sub', 18.42, 12, ?, ?, 'expense')",
+            (c_sub, cc),
+        ).lastrowid)
+        # Recurring transfer bill with include_transfer_in_budget=1 keeps is_transfer=1
+        b_sav = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, transfer_account_id, match_merchant_regex, include_transfer_in_budget, flow_type) VALUES ('Monthly Savings', 700.0, 3, ?, ?, ?, 'acct# 8623', 1, 'expense')",
+            (c_xfer, chk, ml),
+        ).lastrowid)
+
+        # Tier 1 disambiguation
+        e1 = evaluate_transaction_enrichment(conn, {"account_id": cc, "tx_date": "2026-11-10", "amount": -29.99, "merchant_raw": "LA FITNESS CORP"})
+        e2 = evaluate_transaction_enrichment(conn, {"account_id": cc, "tx_date": "2026-11-20", "amount": -31.98, "merchant_raw": "LA FITNESS CORP"})
+        assert e1["bill_id"] == b_la_1 and e2["bill_id"] == b_la_2
+
+        # Exclusion + range guardrails
+        e_tesla_hit = evaluate_transaction_enrichment(conn, {"account_id": cc, "tx_date": "2026-11-15", "amount": -105.0, "merchant_raw": "TESLA AUTO PAYMENT"})
+        e_tesla_sub = evaluate_transaction_enrichment(conn, {"account_id": cc, "tx_date": "2026-11-15", "amount": -105.0, "merchant_raw": "TESLA SUBSCRIPTION US"})
+        assert e_tesla_hit["bill_id"] == b_tesla
+        assert e_tesla_sub["bill_id"] is None
+
+        # Paycheck min_amount floor + income sign check
+        e_pay = evaluate_transaction_enrichment(conn, {"account_id": chk, "tx_date": "2026-11-01", "amount": 5320.0, "merchant_raw": "UNITED AIRLINES DIR DEP"})
+        e_reimb = evaluate_transaction_enrichment(conn, {"account_id": chk, "tx_date": "2026-11-08", "amount": 140.0, "merchant_raw": "UNITED AIRLINES REFUND"})
+        assert e_pay["bill_id"] == b_pay and e_pay["category_id"] == c_pay
+        assert e_reimb["bill_id"] is None
+
+        # Tier 2 truncated ACH merchant + Transfer Override Guard clears Plaid TRANSFER_OUT
+        e_mort = evaluate_transaction_enrichment(
+            conn,
+            {
+                "account_id": chk,
+                "tx_date": "2026-11-01",
+                "amount": -2979.77,
+                "merchant_raw": "ACH HOLD SOMERSET REGAL B",
+                "is_transfer": 1,
+                "transfer_account_id": ml,
+            },
+        )
+        assert e_mort["bill_id"] == b_mort
+        assert e_mort["category_id"] == c_mort
+        assert e_mort["is_transfer"] == 0
+        assert e_mort["transfer_account_id"] is None
+
+        # Tier 3 unambiguous same-account exact-amount due-window match without regex/name overlap
+        e_t3 = evaluate_transaction_enrichment(conn, {"account_id": cc, "tx_date": "2026-11-13", "amount": -18.42, "merchant_raw": "DIGITAL SVCS #9912"})
+        assert e_t3["bill_id"] == b_tier3 and e_t3["category_id"] == c_sub
+
+        # Transfer recurring bill keeps transfer_account_id and propagates include_transfer_in_budget
+        e_sav = evaluate_transaction_enrichment(conn, {"account_id": chk, "tx_date": "2026-11-03", "amount": -700.0, "merchant_raw": "Online Scheduled Payment To Acct# 8623"})
+        assert e_sav["bill_id"] == b_sav
+        assert e_sav["is_transfer"] == 1
+        assert e_sav["transfer_account_id"] == ml
+        assert e_sav["include_transfer_in_budget"] == 1
+
+
+def test_v1360_bill_rule_consolidation_and_reviewed_tx_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies:
+    - `consolidate_redundant_bill_rules` migrates amount bounds/exclusions/auto_mark_reviewed onto `bills`
+      and deletes shadow bill-only rules while preserving rules that also customize merchant names.
+    - `apply_rules_to_existing` preserves manual category edits on `is_reviewed = 1` transactions.
+    """
+    from sol.backend.rules import apply_rules_to_existing, consolidate_redundant_bill_rules
+
+    db_file = str(tmp_path / "v1360_consolidate.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        chk = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking', 'checking')").lastrowid)
+        g = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Fixed', 'expense', 'fixed')").lastrowid)
+        c_util = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Fixed', 'Utilities', 'fixed')", (g,)).lastrowid)
+        c_man = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Fixed', 'Manual Override', 'fixed')", (g,)).lastrowid)
+
+        b1 = int(conn.execute("INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex) VALUES ('PSEG', 200.0, 15, ?, ?, 'PSEG')", (c_util, chk)).lastrowid)
+        b2 = int(conn.execute("INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex) VALUES ('TD Loan', 105.0, 26, ?, ?, 'TD Auto')", (c_util, chk)).lastrowid)
+
+        # Pure shadow bill rule with bounds + exclusions + auto_mark_reviewed (no custom set_merchant)
+        r1 = int(conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, exclude_merchant_contains, min_amount, max_amount, set_bill_id, set_is_bill, set_is_reviewed, enabled) VALUES (10, 'contains', 'pseg', 'solar', 50, 500, ?, 1, 1, 1)",
+            (b1,),
+        ).lastrowid)
+        # Rule with rule-only tag effect -> preserved cleanly
+        r2 = int(conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, set_tags, set_bill_id, set_is_bill, enabled) VALUES (15, 'contains', 'td auto', 'autoloan', ?, 1, 1)",
+            (b2,),
+        ).lastrowid)
+
+        res = consolidate_redundant_bill_rules(conn)
+        assert len(res["deleted_rule_ids"]) == 1 and res["deleted_rule_ids"][0] == r1
+        assert res["consolidated"] >= 2
+
+        bill1 = dict(conn.execute("SELECT * FROM bills WHERE id = ?", (b1,)).fetchone())
+        assert bill1["min_amount"] == pytest.approx(50.0)
+        assert bill1["max_amount"] == pytest.approx(500.0)
+        assert bill1["exclude_merchant_contains"] == "solar"
+        assert bill1["auto_mark_reviewed"] == 1
+
+        assert conn.execute("SELECT id FROM rules WHERE id = ?", (r1,)).fetchone() is None
+        kept_r2 = dict(conn.execute("SELECT * FROM rules WHERE id = ?", (r2,)).fetchone())
+        assert kept_r2["set_tags"] == "autoloan"
+
+        # Reviewed transaction without an explicit rule/bill match must NOT be overwritten by smart fallback
+        conn.execute("INSERT INTO rules (priority, match_type, match_merchant_regex, set_category_id, enabled) VALUES (20, 'contains', 'coffee', ?, 1)", (c_util,))
+        conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, '2026-10-01', -12.0, 'LOCAL BODEGA', 'Local Bodega', ?, 0)",
+            (chk, c_util),
+        )
+        tx_rev = int(conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, '2026-11-10', -12.0, 'LOCAL BODEGA', 'Local Bodega', ?, 1)",
+            (chk, c_man),
+        ).lastrowid)
+        tx_unrev = int(conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, '2026-11-11', -6.0, 'COFFEE SHOP', 'Coffee Shop', ?, 0)",
+            (chk, None),
+        ).lastrowid)
+
+        apply_rules_to_existing(conn, only_uncategorized=False)
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_rev,)).fetchone()["category_id"] == c_man
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (tx_unrev,)).fetchone()["category_id"] == c_util
+
+
+def test_v1360_rule_direction_comma_contains_counterparty_and_transfer_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies v1.36.0 Rule superpowers:
+    - `direction` ('expense' vs 'income')
+    - comma-separated terms in `contains` mode ('hms host, otg management, cibo')
+    - `counterparty_name` fallback matching
+    - `set_transfer_account_id` marking Transfer - <Account>
+    """
+    from sol.backend.rules import evaluate_transaction_enrichment
+
+    db_file = str(tmp_path / "v1360_rules.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        chk = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking', 'checking')").lastrowid)
+        sav = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Short Term Savings', 'savings')").lastrowid)
+        g = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Spending', 'expense', 'flex')").lastrowid)
+        c_work = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'Work', 'flex')", (g,)).lastrowid)
+        c_ref = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'Refunds', 'flex')", (g,)).lastrowid)
+
+        conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, direction, match_account_id, set_category_id, enabled) VALUES (10, 'contains', 'hms host, otg management, cibo', 'expense', ?, ?, 1)",
+            (chk, c_work),
+        )
+        conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, direction, set_category_id, enabled) VALUES (15, 'contains', 'cibo', 'income', ?, 1)",
+            (c_ref,),
+        )
+        conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, set_transfer_account_id, enabled) VALUES (20, 'contains', 'vault', ?, 1)",
+            (sav,),
+        )
+
+        # Matches comma term via counterparty_name + expense direction
+        e1 = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": chk, "tx_date": "2026-11-10", "amount": -19.50, "merchant_raw": "AIRPORT TERMINAL B", "counterparty_name": "OTG Management LLC"},
+        )
+        assert e1["category_id"] == c_work
+
+        # Income direction routes to Refunds rule instead of Work expense rule
+        e2 = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": chk, "tx_date": "2026-11-11", "amount": 19.50, "merchant_raw": "CIBO EXPRESS"},
+        )
+        assert e2["category_id"] == c_ref
+
+        # Transfer account action
+        e3 = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": chk, "tx_date": "2026-11-12", "amount": -300.0, "merchant_raw": "TRANSFER TO VAULT"},
+        )
+        assert e3["transfer_account_id"] == sav and e3["is_transfer"] == 1
+
+
+def test_v1360_smart_history_mask_transfers_learned_names_and_tip_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies $0 Zero-API Local Intelligence:
+    - Embedded 4-digit account mask transfer detection (`Online Scheduled Payment To Acct# 8623`)
+    - Learned merchant rename map (2+ historical renames propagate to new raw variation)
+    - Account-aware, amount-band, and small-refund smart categorization
+    - Tip-tolerant pending->posted merge (even without `pending_external_tx_id`) preserving `is_reviewed`
+    """
+    from sol.backend.providers.base import NormalizedTransaction
+    from sol.backend.rules import evaluate_transaction_enrichment
+    from sol.backend.sync_service import _upsert_synced_transaction
+
+    db_file = str(tmp_path / "v1360_smart.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        chk = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('BOA Checking', 'checking', '3145')").lastrowid)
+        sav = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('ML Cash', 'savings', '8623')").lastrowid)
+        cc_work = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('Premium Rewards', 'credit', '1111')").lastrowid)
+        cc_personal = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('Personal Card', 'credit', '2222')").lastrowid)
+
+        g_spend = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Spending', 'expense', 'flex')").lastrowid)
+        g_xfer = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Transfers', 'transfer', 'transfer')").lastrowid)
+        c_work = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'Work', 'flex')", (g_spend,)).lastrowid)
+        c_groc = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'Groceries', 'flex')", (g_spend,)).lastrowid)
+        c_fuel = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'EV Charging', 'flex')", (g_spend,)).lastrowid)
+        c_car = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Spending', 'Auto Maint', 'flex')", (g_spend,)).lastrowid)
+        conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Transfers', 'Transfer', 'transfer')", (g_xfer,))
+
+        # Seed history:
+        # 1) Learned rename (2x raw 'STARFISH GRILL #...' -> 'Starfish Bistro')
+        # 2) Same merchant = Work on cc_work vs Groceries on cc_personal
+        # 3) Tesla: ~$14 -> EV Charging, ~$180 -> Auto Maint
+        conn.executemany(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (cc_work, "2026-10-01", -24.0, "STARFISH GRILL #101 EWR", "Starfish Bistro", c_work),
+                (cc_work, "2026-10-15", -26.0, "STARFISH GRILL #102 EWR", "Starfish Bistro", c_work),
+                (cc_personal, "2026-10-03", -85.0, "WHOLEFDS #44", "Whole Foods", c_groc),
+                (cc_personal, "2026-10-10", -92.0, "WHOLEFDS #45", "Whole Foods", c_groc),
+                (cc_personal, "2026-10-12", -14.0, "TESLA SUPERCHARGER", "Tesla", c_fuel),
+                (cc_personal, "2026-10-18", -180.0, "TESLA SERVICE", "Tesla", c_car),
+            ],
+        )
+
+        # Learned rename + same-account Work pass + small refund inheritance
+        e_learned = evaluate_transaction_enrichment(conn, {"account_id": cc_work, "tx_date": "2026-11-01", "amount": -22.0, "merchant_raw": "STARFISH GRILL #999 EWR"})
+        assert e_learned["merchant_clean"] == "Starfish Bistro"
+        assert e_learned["category_id"] == c_work
+
+        e_refund = evaluate_transaction_enrichment(conn, {"account_id": cc_work, "tx_date": "2026-11-02", "amount": 22.0, "merchant_raw": "STARFISH GRILL #999 EWR"})
+        assert e_refund["category_id"] == c_work
+
+        # Amount-band disambiguation on Tesla
+        e_charge = evaluate_transaction_enrichment(conn, {"account_id": cc_personal, "tx_date": "2026-11-05", "amount": -15.50, "merchant_raw": "TESLA"})
+        e_svc = evaluate_transaction_enrichment(conn, {"account_id": cc_personal, "tx_date": "2026-11-06", "amount": -190.0, "merchant_raw": "TESLA"})
+        assert e_charge["category_id"] == c_fuel
+        assert e_svc["category_id"] == c_car
+
+        # Account-mask internal transfer detection
+        e_mask = evaluate_transaction_enrichment(conn, {"account_id": chk, "tx_date": "2026-11-07", "amount": -500.0, "merchant_raw": "Online Scheduled Payment To Acct# 8623"})
+        assert e_mask["is_transfer"] == 1 and e_mask["transfer_account_id"] == sav
+
+        # Tip-tolerant pending -> posted merge preserving user edit & is_reviewed
+        cat_buckets = {c_work: "flex", c_groc: "flex", c_fuel: "flex", c_car: "flex"}
+        st_pend = _upsert_synced_transaction(
+            conn,
+            account_id=cc_work,
+            ntx=NormalizedTransaction(
+                external_tx_id="plaid_pend_1",
+                external_account_id="ext_cc_work",
+                tx_date="2026-11-10",
+                amount=-20.00,
+                merchant_raw="LOCAL BISTRO #12",
+                is_pending=True,
+            ),
+            rules=[],
+            bills=[],
+            category_buckets=cat_buckets,
+        )
+        assert st_pend == "added"
+        p_id = int(conn.execute("SELECT id FROM transactions WHERE external_tx_id = 'plaid_pend_1'").fetchone()["id"])
+        conn.execute("UPDATE transactions SET category_id = ?, is_reviewed = 1, merchant_clean = 'My Bistro' WHERE id = ?", (c_work, p_id))
+
+        st_post = _upsert_synced_transaction(
+            conn,
+            account_id=cc_work,
+            ntx=NormalizedTransaction(
+                external_tx_id="plaid_post_1",
+                external_account_id="ext_cc_work",
+                tx_date="2026-11-11",
+                amount=-24.00,  # +$4 tip (20% difference)
+                merchant_raw="LOCAL BISTRO #12",
+                is_pending=False,
+            ),
+            rules=[],
+            bills=[],
+            category_buckets=cat_buckets,
+        )
+        assert st_post == "added"
+        assert conn.execute("SELECT id FROM transactions WHERE external_tx_id = 'plaid_pend_1'").fetchone() is None
+        merged = dict(conn.execute("SELECT * FROM transactions WHERE external_tx_id = 'plaid_post_1'").fetchone())
+        assert merged["is_pending"] == 0
+        assert merged["amount"] == pytest.approx(-24.00)
+        assert merged["is_reviewed"] == 1
+        assert merged["category_id"] == c_work
+        assert merged["merchant_clean"] == "My Bistro"
+
+
+def test_v1360_recurring_discovery_watchdogs_and_mcp_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies:
+    - `discover_recurring_suggestions` discovers genuine monthly subscriptions, ignores variable noise,
+      and respects dismissal via `dismiss_recurring_suggestion` MCP & HTTP routes.
+    - `_collect_system_alerts` surfaces recurring price hikes, overdue autopays, and unreviewed duplicates
+      while ignoring charges with distinct 4+ digit reference/ticket numbers.
+    - `consolidate_bill_rules` and `get_recurring_suggestions` MCP tools work end-to-end.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app, _collect_system_alerts, _dispatch_mcp_tool
+
+    db_file = str(tmp_path / "v1360_watchdogs.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        cc = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Chase Card', 'credit')").lastrowid)
+        g = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Entertainment', 'expense', 'flex')").lastrowid)
+        c_ent = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Entertainment', 'Subscriptions', 'flex')", (g,)).lastrowid)
+
+        # 4 monthly YouTube Premium charges (should be discovered) + variable Starbucks (should NOT)
+        for m in ("2026-08-22", "2026-09-22", "2026-10-22", "2026-11-22"):
+            conn.execute(
+                "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, ?, -15.99, 'GOOGLE *YouTubePremium', 'YouTube Premium', ?, 1)",
+                (cc, m, c_ent),
+            )
+        conn.executemany(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, ?, ?, 'STARBUCKS', 'Starbucks', ?, 1)",
+            [
+                (cc, "2026-08-05", -4.25, c_ent),
+                (cc, "2026-09-14", -12.80, c_ent),
+                (cc, "2026-10-03", -3.50, c_ent),
+                (cc, "2026-11-19", -18.40, c_ent),
+            ],
+        )
+
+        # Bill 1: Price hike ($40 expected, charged $55 on 2026-11-25)
+        b_hike = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, is_autopay, is_active) VALUES ('Optimum', 40.0, 25, ?, ?, 1, 1)",
+            (c_ent, cc),
+        ).lastrowid)
+        conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, bill_id, is_bill, category_id, is_reviewed) VALUES (?, '2026-11-25', -55.0, 'OPTIMUM', 'Optimum', ?, 1, ?, 0)",
+            (cc, b_hike, c_ent),
+        )
+
+        # Bill 2: Overdue autopay (expected 2026-11-10, checked on ref today 2026-11-28, unmatched)
+        b_overdue = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, is_autopay, is_active) VALUES ('City Water', 65.0, 10, ?, ?, 1, 1)",
+            (c_ent, cc),
+        ).lastrowid)
+
+        # Unreviewed real duplicate vs distinct airline ticket numbers (should NOT flag airline)
+        conn.executemany(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, is_reviewed) VALUES (?, ?, ?, ?, ?, 0)",
+            [
+                (cc, "2026-11-24", -29.0, "CAR WASH EXPRESS", "Car Wash Express"),
+                (cc, "2026-11-25", -29.0, "CAR WASH EXPRESS", "Car Wash Express"),
+                (cc, "2026-11-24", -312.50, "UNITED AIRLINES 0162411111", "United Airlines"),
+                (cc, "2026-11-24", -312.50, "UNITED AIRLINES 0162422222", "United Airlines"),
+            ],
+        )
+
+        alerts_res = _collect_system_alerts(conn, today=date(2026, 11, 28))
+        ids = [a["id"] for a in alerts_res["alerts"]]
+        assert any(aid.startswith(f"watchdog-hike-{b_hike}-") for aid in ids)
+        assert f"watchdog-overdue-{b_overdue}-2026-11-10" in ids
+        dup_alerts = [a for a in alerts_res["alerts"] if a["id"].startswith("watchdog-dup-")]
+        assert len(dup_alerts) == 1
+        assert "Car Wash Express" in dup_alerts[0]["title"]
+
+    with TestClient(app) as client:
+        sugs = _dispatch_mcp_tool("get_recurring_suggestions", {})["suggestions"]
+        yt = [s for s in sugs if "youtube" in s["name"].lower()]
+        assert len(yt) == 1
+        assert yt[0]["expected_amount"] == pytest.approx(15.99)
+        assert not any("starbucks" in s["name"].lower() for s in sugs)
+
+        _dispatch_mcp_tool("dismiss_recurring_suggestion", {"suggestion_key": yt[0]["suggestion_key"]})
+        sugs_after = client.get("/api/bills/suggestions").json()["suggestions"]
+        assert not any(s["suggestion_key"] == yt[0]["suggestion_key"] for s in sugs_after)
+
+        # Dismiss a watchdog via HTTP API
+        clr = client.post(
+            "/api/alerts/clear",
+            json={"source": "watchdog", "alert_id": f"watchdog-overdue-{b_overdue}-2026-11-10"},
+        )
+        assert clr.status_code == 200
+
+        with get_db(db_file) as conn2:
+            after_alerts = _collect_system_alerts(conn2, today=date(2026, 11, 28))
+            assert f"watchdog-overdue-{b_overdue}-2026-11-10" not in [a["id"] for a in after_alerts["alerts"]]
