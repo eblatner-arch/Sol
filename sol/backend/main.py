@@ -687,11 +687,12 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
             i.plaid_last_update_at AS plaid_last_update_at,
             i.plaid_last_failed_at AS plaid_last_failed_at,
             i.consent_expiration_time AS consent_expiration_time,
-            ab.current_balance AS current_balance,
+            COALESCE(ab.current_balance, CASE WHEN lower(a.account_type) IN ('checking', 'savings') THEN ab.available_balance END) AS current_balance,
             ab.available_balance AS available_balance,
             ab.credit_limit AS credit_limit,
             ab.balance_date AS latest_balance_date,
             ab.source AS latest_balance_source,
+            COALESCE(ab.balance_updated_at, a.balance_updated_at) AS balance_updated_at,
             (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id AND COALESCE(t.is_split_parent, 0) = 0) AS tx_count,
             (SELECT COUNT(*) FROM deleted_external_tx_ids d WHERE d.account_id = a.id) AS dismissed_tx_count,
             (SELECT COUNT(*) FROM investment_holdings h WHERE h.account_id = a.id) AS holdings_count
@@ -2496,19 +2497,21 @@ def api_delete_account(account_id: int):
 def api_balance_checkin(payload: BalanceCheckinPayload):
     snap_date = payload.balance_date or date.today().strftime("%Y-%m-%d")
     cur_month = snap_date[:7]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     saved = 0
     with get_db() as conn:
         for item in payload.entries:
             conn.execute(
                 """
                 INSERT INTO account_balances (
-                    account_id, balance_date, current_balance, available_balance, credit_limit, source
-                ) VALUES (?, ?, ?, ?, ?, 'manual')
+                    account_id, balance_date, current_balance, available_balance, credit_limit, source, balance_updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'manual', ?)
                 ON CONFLICT(account_id, balance_date) DO UPDATE SET
                     current_balance = excluded.current_balance,
                     available_balance = COALESCE(excluded.available_balance, account_balances.available_balance),
                     credit_limit = COALESCE(excluded.credit_limit, account_balances.credit_limit),
-                    source = 'manual'
+                    source = 'manual',
+                    balance_updated_at = excluded.balance_updated_at
                 """,
                 (
                     item.account_id,
@@ -2516,11 +2519,12 @@ def api_balance_checkin(payload: BalanceCheckinPayload):
                     round(float(item.current_balance), 2),
                     round(float(item.available_balance), 2) if item.available_balance is not None else None,
                     round(float(item.credit_limit), 2) if item.credit_limit is not None else None,
+                    now_iso,
                 ),
             )
             conn.execute(
-                "UPDATE accounts SET last_written_month = ?, last_written_date = ? WHERE id = ?",
-                (cur_month, snap_date, item.account_id),
+                "UPDATE accounts SET last_written_month = ?, last_written_date = ?, balance_updated_at = ? WHERE id = ?",
+                (cur_month, snap_date, now_iso, item.account_id),
             )
             saved += 1
     return {"saved": saved, "balance_date": snap_date}

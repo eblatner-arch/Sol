@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     sync_start_date TEXT,                -- Optional 'YYYY-MM-DD' cutoff; Plaid skips older transactions
     last_written_month TEXT,             -- 'YYYY-MM' for catch-up logic if sync_day fails
     last_written_date TEXT,              -- 'YYYY-MM-DD' for weekly 7-day cadence tracking
+    balance_updated_at TEXT,             -- UTC ISO timestamp when latest balance was written
     owner TEXT DEFAULT 'Joint',
     is_hidden INTEGER DEFAULT 0,
     is_closed INTEGER NOT NULL DEFAULT 0,
@@ -68,6 +69,7 @@ CREATE TABLE IF NOT EXISTS account_balances (
     available_balance REAL,
     credit_limit REAL,
     source TEXT DEFAULT 'sync',          -- 'sync' | 'manual' | 'csv'
+    balance_updated_at TEXT,             -- UTC ISO timestamp when this balance snapshot was written
     UNIQUE(account_id, balance_date)
 );
 
@@ -533,6 +535,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "accounts", "property_meta", "TEXT")
         _ensure_column(conn, "accounts", "display_group", "TEXT")
         _ensure_column(conn, "accounts", "last_written_date", "TEXT")
+        _ensure_column(conn, "accounts", "balance_updated_at", "TEXT")
+        _ensure_column(conn, "account_balances", "balance_updated_at", "TEXT")
         _ensure_column(conn, "category_groups", "icon", "TEXT")
         _ensure_column(conn, "category_groups", "include_in_budget", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "categories", "group_id", "INTEGER REFERENCES category_groups(id) ON DELETE CASCADE")

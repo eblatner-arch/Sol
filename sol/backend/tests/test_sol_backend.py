@@ -5498,3 +5498,547 @@ def test_v1362_custom_dates_repeat_yearly_monthly_and_month_end_clamping(tmp_pat
             b_view = client.get(f"/api/budget?month={m_str}").json()
             rec_m = next(r for r in b_view["bills_section"]["all_recurring"] if r["id"] == b_mo_id)
             assert rec_m["occurrences_in_month"] == expected_occ
+
+
+def test_plaid_sync_multipage_balances_fallback_mutation_retry_and_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """
+    Verifies the stale-balance fix for Plaid /transactions/sync:
+    1. Multi-page /transactions/sync captures response.accounts from EVERY page (not just first/last).
+    2. Free POST /accounts/get fallback runs AFTER the sync loop completes when transactions change
+       or active accounts are absent from response.accounts.
+    3. BOA Checking (··3145) updates from $10,055.95 to $14,777.94 with balance_updated_at stamped.
+    4. TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION restarts from the original cursor with cleared buffers.
+    5. Paid endpoints (/accounts/balance/get, /transactions/refresh, /investments/refresh, /transactions/enrich)
+       remain strictly blocked and are never called.
+    6. Diagnostics log includes tx counts, accounts from_sync vs from_get, balance deltas, and last_successful_update.
+    """
+    import logging
+    from sol.backend.main import _list_accounts_with_latest_balance
+
+    db_file = str(tmp_path / "plaid_balance_sync.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="cid_test",
+        plaid_secret="csec_test",
+        plaid_env="production",
+        sync_enabled=True,
+        sync_hour=3,
+        sync_minute=17,
+    )
+
+    called_paths: List[str] = []
+    mutation_triggered = {"done": False}
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        called_paths.append(path)
+        body = json.loads(request.content.decode("utf-8"))
+
+        if path == "/item/get":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {"item_id": "item_boa_1", "consent_expiration_time": None},
+                    "status": {
+                        "transactions": {
+                            "last_successful_update": "2026-12-02T14:30:00Z",
+                            "last_failed_update": None,
+                        }
+                    },
+                },
+            )
+
+        if path == "/transactions/sync":
+            cursor = body.get("cursor")
+            # Scenario A: multi-page sync for BOA Checking (··3145) + BOA Savings (··9999)
+            if cursor == "cursor_boa_v1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "accounts": [
+                            {
+                                "account_id": "boa_chk_3145",
+                                "name": "BOA Checking",
+                                "mask": "3145",
+                                "type": "depository",
+                                "subtype": "checking",
+                                "balances": {"current": 14777.94, "available": 14777.94, "limit": None},
+                            }
+                        ],
+                        "added": [
+                            {
+                                "transaction_id": "boa_tx_1",
+                                "account_id": "boa_chk_3145",
+                                "date": "2026-12-01",
+                                "amount": -5830.05,  # Plaid negative = inflow (+5830.05 in Sol)
+                                "name": "UNITED AIRLINES PAYROLL",
+                                "merchant_name": "United Airlines",
+                                "pending": False,
+                            },
+                            {
+                                "transaction_id": "boa_tx_2",
+                                "account_id": "boa_chk_3145",
+                                "date": "2026-12-01",
+                                "amount": -1871.71,
+                                "name": "EXPENSE REIMBURSEMENT",
+                                "merchant_name": "United Airlines",
+                                "pending": False,
+                            },
+                            {
+                                "transaction_id": "boa_tx_3",
+                                "account_id": "boa_chk_3145",
+                                "date": "2026-12-02",
+                                "amount": 2979.77,  # Plaid positive = outflow (-2979.77 in Sol)
+                                "name": "MORTGAGE PAYMENT",
+                                "merchant_name": "Mortgage",
+                                "pending": False,
+                            },
+                        ],
+                        "modified": [],
+                        "removed": [],
+                        "next_cursor": "cursor_boa_v1_p2",
+                        "has_more": True,
+                    },
+                )
+            if cursor == "cursor_boa_v1_p2":
+                # Page 2 ONLY includes BOA Savings — BOA Checking from Page 1 MUST be retained!
+                return httpx.Response(
+                    200,
+                    json={
+                        "accounts": [
+                            {
+                                "account_id": "boa_sav_9999",
+                                "name": "BOA Savings",
+                                "mask": "9999",
+                                "type": "depository",
+                                "subtype": "savings",
+                                "balances": {"current": 25000.00, "available": 25000.00, "limit": None},
+                            }
+                        ],
+                        "added": [
+                            {
+                                "transaction_id": "boa_sav_tx_1",
+                                "account_id": "boa_sav_9999",
+                                "date": "2026-12-02",
+                                "amount": -12.50,
+                                "name": "INTEREST PAID",
+                                "merchant_name": "Bank of America",
+                                "pending": False,
+                            }
+                        ],
+                        "modified": [],
+                        "removed": [],
+                        "next_cursor": "cursor_boa_v2",
+                        "has_more": False,
+                    },
+                )
+
+            # Scenario B: mid-pagination mutation retry from cursor_boa_v2
+            if cursor == "cursor_boa_v2" and not mutation_triggered["done"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "accounts": [
+                            {
+                                "account_id": "boa_chk_3145",
+                                "name": "BOA Checking",
+                                "mask": "3145",
+                                "type": "depository",
+                                "subtype": "checking",
+                                "balances": {"current": 99999.99, "available": 99999.99, "limit": None},
+                            }
+                        ],
+                        "added": [
+                            {
+                                "transaction_id": "stale_discarded_tx",
+                                "account_id": "boa_chk_3145",
+                                "date": "2026-12-02",
+                                "amount": 10.00,
+                                "name": "STALE TX",
+                                "pending": False,
+                            }
+                        ],
+                        "modified": [],
+                        "removed": [],
+                        "next_cursor": "cursor_mutated_p2",
+                        "has_more": True,
+                    },
+                )
+            if cursor == "cursor_mutated_p2":
+                mutation_triggered["done"] = True
+                return httpx.Response(
+                    400,
+                    json={
+                        "error_type": "TRANSACTIONS_ERROR",
+                        "error_code": "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
+                        "error_message": "Underlying transaction data changed during pagination",
+                    },
+                )
+            if cursor == "cursor_boa_v2" and mutation_triggered["done"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "accounts": [
+                            {
+                                "account_id": "boa_chk_3145",
+                                "name": "BOA Checking",
+                                "mask": "3145",
+                                "type": "depository",
+                                "subtype": "checking",
+                                "balances": {"current": 14750.00, "available": 14750.00, "limit": None},
+                            }
+                        ],
+                        "added": [
+                            {
+                                "transaction_id": "fresh_retry_tx",
+                                "account_id": "boa_chk_3145",
+                                "date": "2026-12-02",
+                                "amount": 27.94,
+                                "name": "COFFEE SHOP",
+                                "merchant_name": "Coffee Shop",
+                                "pending": False,
+                            }
+                        ],
+                        "modified": [],
+                        "removed": [],
+                        "next_cursor": "cursor_boa_v3",
+                        "has_more": False,
+                    },
+                )
+
+        if path == "/accounts/get":
+            # Note: omits boa_chk_3145's available on first run to test non-null merge with /transactions/sync
+            chk_current = 14750.00 if mutation_triggered["done"] else 14777.94
+            return httpx.Response(
+                200,
+                json={
+                    "accounts": [
+                        {
+                            "account_id": "boa_chk_3145",
+                            "name": "BOA Checking",
+                            "mask": "3145",
+                            "type": "depository",
+                            "subtype": "checking",
+                            "balances": {"current": chk_current, "available": None, "limit": None},
+                        },
+                        {
+                            "account_id": "boa_sav_9999",
+                            "name": "BOA Savings",
+                            "mask": "9999",
+                            "type": "depository",
+                            "subtype": "savings",
+                            "balances": {"current": 25000.00, "available": 25000.00, "limit": None},
+                        },
+                    ]
+                },
+            )
+
+        return httpx.Response(404, json={"error_message": f"Unexpected path {path}"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    plaid = PlaidProvider(settings=settings, http_client=mock_client)
+
+    # Confirm /transactions/enrich and other paid endpoints are blocked
+    for paid_ep in ("/accounts/balance/get", "/transactions/refresh", "/investments/refresh", "/transactions/enrich"):
+        with pytest.raises(PlaidBillingGuardrailError):
+            plaid._assert_endpoint_allowed(paid_ep)
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-prod-boa", key_file)
+        cur_i = conn.execute(
+            """
+            INSERT INTO institutions (provider, external_item_id, name, logo_base64, encrypted_credentials, sync_cursor, status)
+            VALUES ('plaid', 'item_boa_1', 'Bank of America', 'stub', ?, 'cursor_boa_v1', 'ok')
+            """,
+            (enc,),
+        )
+        inst_id = int(cur_i.lastrowid)
+        cur_a = conn.execute(
+            """
+            INSERT INTO accounts (
+                institution_id, external_account_id, name, mask, account_type, tracking_mode, sync_cadence
+            ) VALUES (?, 'boa_chk_3145', 'BOA Checking', '3145', 'checking', 'transactions', 'daily')
+            """,
+            (inst_id,),
+        )
+        chk_id = int(cur_a.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_date, current_balance, available_balance, source)
+            VALUES (?, '2026-12-01', 10055.95, 10055.95, 'sync')
+            """,
+            (chk_id,),
+        )
+
+        with caplog.at_level(logging.INFO, logger="sol.sync"):
+            res1 = sync_single_institution(
+                conn, inst_id, provider=plaid, today=date(2026, 12, 2), daily_only=True
+            )
+
+        assert res1["status"] == "ok"
+        assert res1["tx_added"] == 4
+        assert res1["accounts_from_sync"] == 2
+        assert res1["accounts_from_get"] == 2
+        assert res1["plaid_last_update_at"] == "2026-12-02T14:30:00Z"
+        assert res1["balance_updated_at"] is not None
+
+        # Verify /transactions/sync ran BEFORE /accounts/get and zero paid endpoints were called
+        assert called_paths == ["/transactions/sync", "/transactions/sync", "/accounts/get", "/item/get"]
+
+        # Verify BOA Checking updated from 10055.95 -> 14777.94 and preserved non-null available from page 1
+        accts = _list_accounts_with_latest_balance(conn)
+        boa_chk = next(a for a in accts if a["external_account_id"] == "boa_chk_3145")
+        boa_sav = next(a for a in accts if a["external_account_id"] == "boa_sav_9999")
+        assert boa_chk["current_balance"] == 14777.94
+        assert boa_chk["available_balance"] == 14777.94
+        assert boa_chk["balance_updated_at"] is not None
+        assert boa_sav["current_balance"] == 25000.00
+
+        # Verify diagnostic log captured tx counts, sources, delta, and last_successful_update
+        log_text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "tx added=4 modified=0 removed=0" in log_text
+        assert "accounts from_sync=2 from_get=2" in log_text
+        assert "10055.95->14777.94" in log_text
+        assert "plaid_last_update_at=2026-12-02T14:30:00Z" in log_text
+
+        # Scenario B: run next sync which hits TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION and retries
+        called_paths.clear()
+        res2 = sync_single_institution(
+            conn, inst_id, provider=plaid, today=date(2026, 12, 2), daily_only=True
+        )
+        assert res2["status"] == "ok"
+        assert res2["tx_added"] == 1
+        # Stale page-1 transaction from failed attempt must NOT exist; fresh retry tx MUST exist
+        assert conn.execute(
+            "SELECT 1 FROM transactions WHERE external_tx_id = 'stale_discarded_tx'"
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM transactions WHERE external_tx_id = 'fresh_retry_tx'"
+        ).fetchone() is not None
+        # Balance reflects the retried sync (14750.00), NOT the discarded 99999.99
+        boa_chk_after = next(
+            a for a in _list_accounts_with_latest_balance(conn) if a["external_account_id"] == "boa_chk_3145"
+        )
+        assert boa_chk_after["current_balance"] == 14750.00
+        assert conn.execute("SELECT sync_cursor FROM institutions WHERE id = ?", (inst_id,)).fetchone()[0] == "cursor_boa_v3"
+
+
+def test_plaid_sync_null_balance_preservation_depository_fallback_and_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Verifies:
+    1. Omitted (None) balance fields never overwrite existing numeric balances with null or 0.0.
+    2. Explicit 0.0 balance DOES update the account balance to 0.0.
+    3. Depository accounts with null current_balance and no prior balance fall back to available_balance.
+    4. Atomic SAVEPOINT rolls back balances and cursor together if transaction apply raises an error.
+    """
+    from sol.backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+
+    db_file = str(tmp_path / "plaid_null_atomic.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    class _SeqProvider(SyncProvider):
+        def __init__(self, result: ProviderSyncResult):
+            self._result = result
+
+        def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+            return self._result
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-test-null", key_file)
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, sync_cursor, status)
+                VALUES ('plaid', 'item_null_1', 'Test Bank', ?, 'cur_0', 'ok')
+                """,
+                (enc,),
+            ).lastrowid
+        )
+
+        # 1. Initial sync: brand-new checking with current=None, available=2500.0 -> falls back to 2500.0;
+        #    credit card with current=-500.0, available=9500.0, limit=10000.0
+        sync_single_institution(
+            conn,
+            inst_id,
+            provider=_SeqProvider(
+                ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount(
+                            external_account_id="chk_fallback",
+                            name="Fallback Checking",
+                            official_name=None,
+                            mask="1001",
+                            account_type="checking",
+                            current_balance=None,
+                            available_balance=2500.0,
+                            credit_limit=None,
+                        ),
+                        NormalizedAccount(
+                            external_account_id="crd_preserve",
+                            name="Preserve Card",
+                            official_name=None,
+                            mask="2002",
+                            account_type="credit",
+                            current_balance=-500.0,
+                            available_balance=9500.0,
+                            credit_limit=10000.0,
+                        ),
+                    ],
+                    next_cursor="cur_1",
+                    status="ok",
+                )
+            ),
+            today=date(2026, 12, 1),
+            force_write=True,
+        )
+
+        chk_row = conn.execute(
+            """
+            SELECT ab.current_balance, ab.available_balance
+            FROM accounts a JOIN account_balances ab ON ab.account_id = a.id
+            WHERE a.external_account_id = 'chk_fallback'
+            """
+        ).fetchone()
+        assert chk_row["current_balance"] == 2500.0
+        assert chk_row["available_balance"] == 2500.0
+
+        # 2. Next sync omits current_balance & credit_limit on crd_preserve -> existing numeric values preserved!
+        sync_single_institution(
+            conn,
+            inst_id,
+            provider=_SeqProvider(
+                ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount(
+                            external_account_id="crd_preserve",
+                            name="Preserve Card",
+                            official_name=None,
+                            mask="2002",
+                            account_type="credit",
+                            current_balance=None,
+                            available_balance=None,
+                            credit_limit=None,
+                        )
+                    ],
+                    next_cursor="cur_2",
+                    status="ok",
+                )
+            ),
+            today=date(2026, 12, 2),
+            force_write=True,
+        )
+        crd_row = conn.execute(
+            """
+            SELECT ab.current_balance, ab.available_balance, ab.credit_limit
+            FROM accounts a JOIN account_balances ab ON ab.account_id = a.id
+            WHERE a.external_account_id = 'crd_preserve'
+            ORDER BY ab.balance_date DESC LIMIT 1
+            """
+        ).fetchone()
+        assert crd_row["current_balance"] == -500.0
+        assert crd_row["available_balance"] == 9500.0
+        assert crd_row["credit_limit"] == 10000.0
+
+        # 3. Explicit 0.0 balance DOES update to 0.0 (paid-off card)
+        sync_single_institution(
+            conn,
+            inst_id,
+            provider=_SeqProvider(
+                ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount(
+                            external_account_id="crd_preserve",
+                            name="Preserve Card",
+                            official_name=None,
+                            mask="2002",
+                            account_type="credit",
+                            current_balance=0.0,
+                            available_balance=10000.0,
+                            credit_limit=None,
+                        )
+                    ],
+                    next_cursor="cur_3",
+                    status="ok",
+                )
+            ),
+            today=date(2026, 12, 2),
+            force_write=True,
+        )
+        crd_zero = conn.execute(
+            """
+            SELECT ab.current_balance, ab.available_balance, ab.credit_limit
+            FROM accounts a JOIN account_balances ab ON ab.account_id = a.id
+            WHERE a.external_account_id = 'crd_preserve'
+            ORDER BY ab.balance_date DESC LIMIT 1
+            """
+        ).fetchone()
+        assert crd_zero["current_balance"] == 0.0
+        assert crd_zero["available_balance"] == 10000.0
+        assert crd_zero["credit_limit"] == 10000.0
+
+        # 4. Atomicity: force an error inside _upsert_synced_transaction -> balance AND cursor roll back!
+        import sol.backend.sync_service as sync_mod
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("Simulated mid-sync DB failure")
+
+        monkeypatch.setattr(sync_mod, "_upsert_synced_transaction", _boom)
+        with pytest.raises(RuntimeError, match="Simulated mid-sync DB failure"):
+            sync_single_institution(
+                conn,
+                inst_id,
+                provider=_SeqProvider(
+                    ProviderSyncResult(
+                        accounts=[
+                            NormalizedAccount(
+                                external_account_id="chk_fallback",
+                                name="Fallback Checking",
+                                official_name=None,
+                                mask="1001",
+                                account_type="checking",
+                                current_balance=9999.0,
+                                available_balance=9999.0,
+                            )
+                        ],
+                        added=[
+                            NormalizedTransaction(
+                                external_tx_id="tx_boom_1",
+                                external_account_id="chk_fallback",
+                                tx_date="2026-12-02",
+                                amount=-25.0,
+                                merchant_raw="Boom Merchant",
+                            )
+                        ],
+                        next_cursor="cur_4_should_rollback",
+                        status="ok",
+                    )
+                ),
+                today=date(2026, 12, 2),
+                force_write=True,
+            )
+
+        # Balance must remain 2500.0 and cursor must remain cur_3
+        chk_after_err = conn.execute(
+            """
+            SELECT ab.current_balance
+            FROM accounts a JOIN account_balances ab ON ab.account_id = a.id
+            WHERE a.external_account_id = 'chk_fallback'
+            ORDER BY ab.balance_date DESC LIMIT 1
+            """
+        ).fetchone()
+        assert chk_after_err["current_balance"] == 2500.0
+        assert conn.execute("SELECT sync_cursor FROM institutions WHERE id = ?", (inst_id,)).fetchone()[0] == "cur_3"
+

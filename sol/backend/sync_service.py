@@ -1178,11 +1178,24 @@ def sync_single_institution(
     sync_provider = provider or PlaidProvider()
     if not (inst.get("logo_base64") or "").strip() and isinstance(sync_provider, PlaidProvider):
         ensure_institution_logo(conn, institution_id, provider=sync_provider)
-    res = sync_provider.sync_institution(
-        decrypted_credential=decrypted_token,
-        sync_cursor=inst.get("sync_cursor"),
-        product_scope=inst.get("product_scope") or "transactions",
-    )
+    active_external_account_ids = [
+        str(a["external_account_id"]).strip()
+        for a in existing_accts
+        if not a.get("is_closed") and (a.get("external_account_id") or "").strip()
+    ]
+    if isinstance(sync_provider, PlaidProvider):
+        res = sync_provider.sync_institution(
+            decrypted_credential=decrypted_token,
+            sync_cursor=inst.get("sync_cursor"),
+            product_scope=inst.get("product_scope") or "transactions",
+            expected_account_ids=active_external_account_ids or None,
+        )
+    else:
+        res = sync_provider.sync_institution(
+            decrypted_credential=decrypted_token,
+            sync_cursor=inst.get("sync_cursor"),
+            product_scope=inst.get("product_scope") or "transactions",
+        )
 
     if res.status != "ok":
         conn.execute(
@@ -1202,305 +1215,406 @@ def sync_single_institution(
             "error": res.error_message,
         }
 
-    # Ensure accounts exist & record balance snapshots per cadence rules
+    # Persist accounts, balances, transactions, holdings, and cursor atomically
     acct_map: Dict[str, Dict[str, Any]] = {}
     balances_written = 0
     accounts_taken_over = 0
     claimed_manual_ids: set[int] = set()
+    balance_changes: List[Dict[str, Any]] = []
+    balance_updated_at = utc_now_iso()
 
-    for nacct in res.accounts:
-        row = conn.execute(
-            "SELECT * FROM accounts WHERE external_account_id = ?",
-            (nacct.external_account_id,),
-        ).fetchone()
-        if not row:
-            # Check if an unambiguous unlinked manual account should be taken over
-            matched_manual = _find_unique_manual_takeover_match(conn, nacct, claimed_manual_ids)
-            if matched_manual:
-                acct_id = int(matched_manual["id"])
-                claimed_manual_ids.add(acct_id)
-                old_manual_inst_id = matched_manual.get("institution_id")
-                next_cadence = (
-                    _default_plaid_cadence(matched_manual.get("account_type"))
-                    if (matched_manual.get("sync_cadence") or "manual") == "manual"
-                    else matched_manual.get("sync_cadence")
-                )
-                next_mask = (matched_manual.get("mask") or "").strip() or nacct.mask
-                conn.execute(
-                    """
-                    UPDATE accounts
-                    SET institution_id = ?,
-                        external_account_id = ?,
-                        official_name = ?,
-                        mask = ?,
-                        sync_cadence = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        institution_id,
-                        nacct.external_account_id,
-                        nacct.official_name or matched_manual.get("official_name"),
-                        next_mask,
-                        next_cadence,
-                        acct_id,
-                    ),
-                )
-                _cleanup_orphan_manual_institution(conn, old_manual_inst_id)
-                acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
-                write_allowed = True
-                accounts_taken_over += 1
-            else:
-                default_mode = "balance_only" if nacct.account_type in ("investment", "loan", "asset") else "transactions"
-                cur = conn.execute(
-                    """
-                    INSERT INTO accounts (
-                        institution_id, external_account_id, name, official_name, mask,
-                        account_type, tracking_mode, sync_cadence, sync_day
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    """,
-                    (
-                        institution_id,
-                        nacct.external_account_id,
-                        nacct.name,
-                        nacct.official_name,
-                        nacct.mask,
-                        nacct.account_type,
-                        default_mode,
-                        _default_plaid_cadence(nacct.account_type),
-                    ),
-                )
-                acct_id = int(cur.lastrowid)
-                acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
-                write_allowed = True
-        else:
-            acct_dict = dict(row)
-            acct_id = int(acct_dict["id"])
-            if acct_dict.get("is_closed"):
-                write_allowed = False
-            elif daily_only:
-                write_allowed = (acct_dict.get("sync_cadence") or "").lower() == "daily"
-            else:
-                write_allowed = force_write or should_write_account_update(acct_dict, today=d)
-
-        acct_map[nacct.external_account_id] = acct_dict
-
-        if write_allowed:
-            conn.execute(
-                """
-                INSERT INTO account_balances (
-                    account_id, balance_date, current_balance, available_balance, credit_limit, source
-                ) VALUES (?, ?, ?, ?, ?, 'sync')
-                ON CONFLICT(account_id, balance_date) DO UPDATE SET
-                    current_balance = excluded.current_balance,
-                    available_balance = excluded.available_balance,
-                    credit_limit = excluded.credit_limit,
-                    source = 'sync'
-                """,
-                (
-                    acct_id,
-                    today_str,
-                    nacct.current_balance,
-                    nacct.available_balance,
-                    nacct.credit_limit,
-                ),
-            )
-            conn.execute(
-                "UPDATE accounts SET last_written_month = ?, last_written_date = ? WHERE id = ?",
-                (cur_month, today_str, acct_id),
-            )
-            balances_written += 1
-
-    # Process transactions for accounts in 'transactions' tracking_mode
-    rules = [
-        dict(r)
-        for r in conn.execute("SELECT * FROM rules WHERE enabled = 1 ORDER BY priority ASC, id ASC").fetchall()
-    ]
-    bills = [
-        dict(b)
-        for b in conn.execute("SELECT * FROM bills WHERE is_active = 1 ORDER BY sort_order ASC, id ASC").fetchall()
-    ]
-    cat_rows = conn.execute("SELECT id, group_name, name, budget_bucket FROM categories").fetchall()
-    cat_lookup = [dict(r) for r in cat_rows]
-    category_buckets = {int(r["id"]): r["budget_bucket"] for r in cat_lookup}
-    open_accounts = [
-        dict(r)
-        for r in conn.execute("SELECT id, name, account_type, mask FROM accounts WHERE COALESCE(is_closed, 0) = 0").fetchall()
-    ]
-    learned_merchant_map = build_learned_merchant_map(conn)
-
-    tx_added = 0
-    tx_modified = 0
-    tx_matched_existing = 0
-    tx_skipped_cutoff = 0
-    tx_skipped_deleted = 0
-    tx_removed = 0
-
-    acct_ids_for_matcher = [int(a["id"]) for a in acct_map.values()]
-    for a in existing_accts:
-        if int(a["id"]) not in acct_ids_for_matcher:
-            acct_ids_for_matcher.append(int(a["id"]))
-    matcher = TxMatcher(conn, account_ids=acct_ids_for_matcher, allowed_sources={"csv", "manual"})
-
-    for ntx in res.added + res.modified:
-        acct_dict = acct_map.get(ntx.external_account_id)
-        if not acct_dict:
+    conn.execute("SAVEPOINT sync_inst_apply")
+    try:
+        for nacct in res.accounts:
             row = conn.execute(
                 "SELECT * FROM accounts WHERE external_account_id = ?",
-                (ntx.external_account_id,),
+                (nacct.external_account_id,),
             ).fetchone()
-            if row:
+            if not row:
+                # Check if an unambiguous unlinked manual account should be taken over
+                matched_manual = _find_unique_manual_takeover_match(conn, nacct, claimed_manual_ids)
+                if matched_manual:
+                    acct_id = int(matched_manual["id"])
+                    claimed_manual_ids.add(acct_id)
+                    old_manual_inst_id = matched_manual.get("institution_id")
+                    next_cadence = (
+                        _default_plaid_cadence(matched_manual.get("account_type"))
+                        if (matched_manual.get("sync_cadence") or "manual") == "manual"
+                        else matched_manual.get("sync_cadence")
+                    )
+                    next_mask = (matched_manual.get("mask") or "").strip() or nacct.mask
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET institution_id = ?,
+                            external_account_id = ?,
+                            official_name = ?,
+                            mask = ?,
+                            sync_cadence = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            institution_id,
+                            nacct.external_account_id,
+                            nacct.official_name or matched_manual.get("official_name"),
+                            next_mask,
+                            next_cadence,
+                            acct_id,
+                        ),
+                    )
+                    _cleanup_orphan_manual_institution(conn, old_manual_inst_id)
+                    acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
+                    write_allowed = True
+                    accounts_taken_over += 1
+                else:
+                    default_mode = "balance_only" if nacct.account_type in ("investment", "loan", "asset") else "transactions"
+                    cur = conn.execute(
+                        """
+                        INSERT INTO accounts (
+                            institution_id, external_account_id, name, official_name, mask,
+                            account_type, tracking_mode, sync_cadence, sync_day
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        """,
+                        (
+                            institution_id,
+                            nacct.external_account_id,
+                            nacct.name,
+                            nacct.official_name,
+                            nacct.mask,
+                            nacct.account_type,
+                            default_mode,
+                            _default_plaid_cadence(nacct.account_type),
+                        ),
+                    )
+                    acct_id = int(cur.lastrowid)
+                    acct_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone())
+                    write_allowed = True
+            else:
                 acct_dict = dict(row)
-                acct_map[ntx.external_account_id] = acct_dict
-        if not acct_dict:
-            continue
-        if (
-            acct_dict.get("is_closed")
-            or acct_dict.get("tracking_mode") == "balance_only"
-            or acct_dict.get("sync_cadence") == "manual"
-            or (daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily")
-        ):
-            continue
+                acct_id = int(acct_dict["id"])
+                if acct_dict.get("is_closed"):
+                    write_allowed = False
+                elif daily_only:
+                    write_allowed = (acct_dict.get("sync_cadence") or "").lower() == "daily"
+                else:
+                    write_allowed = force_write or should_write_account_update(acct_dict, today=d)
 
-        # Respect per-account Plaid sync start date cutoff (never re-import older history)
-        cutoff = (acct_dict.get("sync_start_date") or "").strip()
-        if cutoff and ntx.tx_date < cutoff:
-            tx_skipped_cutoff += 1
-            continue
+            acct_map[nacct.external_account_id] = acct_dict
 
-        # Never recreate a transaction that the user deliberately deleted in Sol
-        if is_deleted_provider_tx(conn, ntx.external_tx_id, ntx.pending_external_tx_id):
-            tx_skipped_deleted += 1
-            continue
-
-        outcome = _upsert_synced_transaction(
-            conn,
-            account_id=int(acct_dict["id"]),
-            ntx=ntx,
-            rules=rules,
-            bills=bills,
-            category_buckets=category_buckets,
-            matcher=matcher,
-            cat_lookup=cat_lookup,
-            open_accounts=open_accounts,
-            learned_merchant_map=learned_merchant_map,
-        )
-        if outcome == "added":
-            tx_added += 1
-        elif outcome == "modified":
-            tx_modified += 1
-        elif outcome == "matched_existing":
-            tx_matched_existing += 1
-
-    for rem_ext_id in res.removed_external_tx_ids:
-        row = conn.execute(
-            """
-            SELECT t.id, COALESCE(a.is_closed, 0) AS acct_is_closed, a.sync_cadence AS acct_cadence
-            FROM transactions t
-            JOIN accounts a ON a.id = t.account_id
-            WHERE t.external_tx_id = ?
-            """,
-            (rem_ext_id,),
-        ).fetchone()
-        if not row or row["acct_is_closed"]:
-            continue
-        if daily_only and (row["acct_cadence"] or "").lower() != "daily":
-            continue
-        # If this row was originally imported via CSV, keep the user's row and restore its CSV ID
-        csv_alias = conn.execute(
-            "SELECT alias FROM transaction_aliases WHERE transaction_id = ? AND (alias LIKE 'csv_%' OR alias LIKE 'csvid_%') LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        if csv_alias:
-            conn.execute("DELETE FROM transaction_aliases WHERE alias = ?", (csv_alias["alias"],))
-            conn.execute("UPDATE transactions SET external_tx_id = ?, is_pending = 0 WHERE id = ?", (csv_alias["alias"], row["id"]))
-        else:
-            cur = conn.execute("DELETE FROM transactions WHERE id = ?", (row["id"],))
-            tx_removed += cur.rowcount
-
-    from .transfer_service import auto_link_transfers
-
-    auto_link_transfers(conn)
-
-    finished = utc_now_iso()
-
-    holdings_written = 0
-    if getattr(res, "holdings", None):
-        holdings_by_acct_id: Dict[int, List[Any]] = {}
-        for nh in res.holdings:
-            acct_dict = acct_map.get(nh.external_account_id)
-            if not acct_dict or acct_dict.get("is_closed"):
-                continue
-            if daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily":
-                continue
-            holdings_by_acct_id.setdefault(int(acct_dict["id"]), []).append(nh)
-        for aid, h_list in holdings_by_acct_id.items():
-            conn.execute("DELETE FROM investment_holdings WHERE account_id = ?", (aid,))
-            for nh in h_list:
-                conn.execute(
+            if write_allowed:
+                prev_bal_row = conn.execute(
                     """
-                    INSERT INTO investment_holdings (
-                        account_id, security_id, ticker_symbol, security_name, security_type,
-                        quantity, institution_price, institution_value, cost_basis, iso_currency_code, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    SELECT current_balance, available_balance, credit_limit
+                    FROM account_balances
+                    WHERE account_id = ?
+                    ORDER BY balance_date DESC, id DESC
+                    LIMIT 1
                     """,
-                    (
-                        aid,
-                        nh.security_id,
-                        nh.ticker_symbol,
-                        nh.security_name,
-                        nh.security_type,
-                        nh.quantity,
-                        nh.institution_price,
-                        nh.institution_value,
-                        nh.cost_basis,
-                        nh.iso_currency_code,
-                        finished,
-                    ),
+                    (acct_id,),
+                ).fetchone()
+                prev_current = (
+                    float(prev_bal_row["current_balance"])
+                    if prev_bal_row and prev_bal_row["current_balance"] is not None
+                    else None
                 )
-                holdings_written += 1
+                prev_avail = (
+                    float(prev_bal_row["available_balance"])
+                    if prev_bal_row and prev_bal_row["available_balance"] is not None
+                    else None
+                )
+                prev_limit = (
+                    float(prev_bal_row["credit_limit"])
+                    if prev_bal_row and prev_bal_row["credit_limit"] is not None
+                    else None
+                )
 
-    conn.execute(
-        """
-        UPDATE institutions
-        SET sync_cursor = ?,
-            status = 'ok',
-            last_error = NULL,
-            last_synced_at = ?,
-            plaid_last_update_at = COALESCE(?, plaid_last_update_at),
-            plaid_last_failed_at = COALESCE(?, plaid_last_failed_at),
-            consent_expiration_time = COALESCE(?, consent_expiration_time)
-        WHERE id = ?
-        """,
+                # Never overwrite an existing numeric balance with None.
+                # For depository accounts with no prior current balance, fall back to available if current is None.
+                acct_type_low = (acct_dict.get("account_type") or nacct.account_type or "").lower()
+                resolved_current = nacct.current_balance
+                if resolved_current is None:
+                    if prev_current is not None:
+                        resolved_current = prev_current
+                    elif acct_type_low in ("checking", "savings") and nacct.available_balance is not None:
+                        resolved_current = nacct.available_balance
+
+                resolved_avail = (
+                    nacct.available_balance if nacct.available_balance is not None else prev_avail
+                )
+                resolved_limit = (
+                    nacct.credit_limit if nacct.credit_limit is not None else prev_limit
+                )
+
+                if resolved_current is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO account_balances (
+                            account_id, balance_date, current_balance, available_balance, credit_limit,
+                            source, balance_updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 'sync', ?)
+                        ON CONFLICT(account_id, balance_date) DO UPDATE SET
+                            current_balance = COALESCE(excluded.current_balance, account_balances.current_balance),
+                            available_balance = COALESCE(excluded.available_balance, account_balances.available_balance),
+                            credit_limit = COALESCE(excluded.credit_limit, account_balances.credit_limit),
+                            source = 'sync',
+                            balance_updated_at = excluded.balance_updated_at
+                        """,
+                        (
+                            acct_id,
+                            today_str,
+                            resolved_current,
+                            resolved_avail,
+                            resolved_limit,
+                            balance_updated_at,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET last_written_month = ?, last_written_date = ?, balance_updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (cur_month, today_str, balance_updated_at, acct_id),
+                    )
+                    balances_written += 1
+                    if resolved_current != prev_current or resolved_avail != prev_avail:
+                        balance_changes.append(
+                            {
+                                "account_id": acct_id,
+                                "account_name": acct_dict.get("name") or nacct.name,
+                                "mask": acct_dict.get("mask") or nacct.mask,
+                                "prev_current": prev_current,
+                                "new_current": resolved_current,
+                                "prev_available": prev_avail,
+                                "new_available": resolved_avail,
+                            }
+                        )
+
+        # Process transactions for accounts in 'transactions' tracking_mode
+        rules = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM rules WHERE enabled = 1 ORDER BY priority ASC, id ASC").fetchall()
+        ]
+        bills = [
+            dict(b)
+            for b in conn.execute("SELECT * FROM bills WHERE is_active = 1 ORDER BY sort_order ASC, id ASC").fetchall()
+        ]
+        cat_rows = conn.execute("SELECT id, group_name, name, budget_bucket FROM categories").fetchall()
+        cat_lookup = [dict(r) for r in cat_rows]
+        category_buckets = {int(r["id"]): r["budget_bucket"] for r in cat_lookup}
+        open_accounts = [
+            dict(r)
+            for r in conn.execute("SELECT id, name, account_type, mask FROM accounts WHERE COALESCE(is_closed, 0) = 0").fetchall()
+        ]
+        learned_merchant_map = build_learned_merchant_map(conn)
+
+        tx_added = 0
+        tx_modified = 0
+        tx_matched_existing = 0
+        tx_skipped_cutoff = 0
+        tx_skipped_deleted = 0
+        tx_removed = 0
+
+        acct_ids_for_matcher = [int(a["id"]) for a in acct_map.values()]
+        for a in existing_accts:
+            if int(a["id"]) not in acct_ids_for_matcher:
+                acct_ids_for_matcher.append(int(a["id"]))
+        matcher = TxMatcher(conn, account_ids=acct_ids_for_matcher, allowed_sources={"csv", "manual"})
+
+        for ntx in res.added + res.modified:
+            acct_dict = acct_map.get(ntx.external_account_id)
+            if not acct_dict:
+                row = conn.execute(
+                    "SELECT * FROM accounts WHERE external_account_id = ?",
+                    (ntx.external_account_id,),
+                ).fetchone()
+                if row:
+                    acct_dict = dict(row)
+                    acct_map[ntx.external_account_id] = acct_dict
+            if not acct_dict:
+                continue
+            if (
+                acct_dict.get("is_closed")
+                or acct_dict.get("tracking_mode") == "balance_only"
+                or acct_dict.get("sync_cadence") == "manual"
+                or (daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily")
+            ):
+                continue
+
+            # Respect per-account Plaid sync start date cutoff (never re-import older history)
+            cutoff = (acct_dict.get("sync_start_date") or "").strip()
+            if cutoff and ntx.tx_date < cutoff:
+                tx_skipped_cutoff += 1
+                continue
+
+            # Never recreate a transaction that the user deliberately deleted in Sol
+            if is_deleted_provider_tx(conn, ntx.external_tx_id, ntx.pending_external_tx_id):
+                tx_skipped_deleted += 1
+                continue
+
+            outcome = _upsert_synced_transaction(
+                conn,
+                account_id=int(acct_dict["id"]),
+                ntx=ntx,
+                rules=rules,
+                bills=bills,
+                category_buckets=category_buckets,
+                matcher=matcher,
+                cat_lookup=cat_lookup,
+                open_accounts=open_accounts,
+                learned_merchant_map=learned_merchant_map,
+            )
+            if outcome == "added":
+                tx_added += 1
+            elif outcome == "modified":
+                tx_modified += 1
+            elif outcome == "matched_existing":
+                tx_matched_existing += 1
+
+        for rem_ext_id in res.removed_external_tx_ids:
+            row = conn.execute(
+                """
+                SELECT t.id, COALESCE(a.is_closed, 0) AS acct_is_closed, a.sync_cadence AS acct_cadence
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.external_tx_id = ?
+                """,
+                (rem_ext_id,),
+            ).fetchone()
+            if not row or row["acct_is_closed"]:
+                continue
+            if daily_only and (row["acct_cadence"] or "").lower() != "daily":
+                continue
+            # If this row was originally imported via CSV, keep the user's row and restore its CSV ID
+            csv_alias = conn.execute(
+                "SELECT alias FROM transaction_aliases WHERE transaction_id = ? AND (alias LIKE 'csv_%' OR alias LIKE 'csvid_%') LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if csv_alias:
+                conn.execute("DELETE FROM transaction_aliases WHERE alias = ?", (csv_alias["alias"],))
+                conn.execute("UPDATE transactions SET external_tx_id = ?, is_pending = 0 WHERE id = ?", (csv_alias["alias"], row["id"]))
+            else:
+                cur = conn.execute("DELETE FROM transactions WHERE id = ?", (row["id"],))
+                tx_removed += cur.rowcount
+
+        from .transfer_service import auto_link_transfers
+
+        auto_link_transfers(conn)
+
+        finished = utc_now_iso()
+
+        holdings_written = 0
+        if getattr(res, "holdings", None):
+            holdings_by_acct_id: Dict[int, List[Any]] = {}
+            for nh in res.holdings:
+                acct_dict = acct_map.get(nh.external_account_id)
+                if not acct_dict or acct_dict.get("is_closed"):
+                    continue
+                if daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily":
+                    continue
+                holdings_by_acct_id.setdefault(int(acct_dict["id"]), []).append(nh)
+            for aid, h_list in holdings_by_acct_id.items():
+                conn.execute("DELETE FROM investment_holdings WHERE account_id = ?", (aid,))
+                for nh in h_list:
+                    conn.execute(
+                        """
+                        INSERT INTO investment_holdings (
+                            account_id, security_id, ticker_symbol, security_name, security_type,
+                            quantity, institution_price, institution_value, cost_basis, iso_currency_code, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            aid,
+                            nh.security_id,
+                            nh.ticker_symbol,
+                            nh.security_name,
+                            nh.security_type,
+                            nh.quantity,
+                            nh.institution_price,
+                            nh.institution_value,
+                            nh.cost_basis,
+                            nh.iso_currency_code,
+                            finished,
+                        ),
+                    )
+                    holdings_written += 1
+
+        conn.execute(
+            """
+            UPDATE institutions
+            SET sync_cursor = ?,
+                status = 'ok',
+                last_error = NULL,
+                last_synced_at = ?,
+                plaid_last_update_at = COALESCE(?, plaid_last_update_at),
+                plaid_last_failed_at = COALESCE(?, plaid_last_failed_at),
+                consent_expiration_time = COALESCE(?, consent_expiration_time)
+            WHERE id = ?
+            """,
+            (
+                res.next_cursor,
+                finished,
+                res.plaid_last_update_at,
+                res.plaid_last_failed_at,
+                res.consent_expiration_time,
+                institution_id,
+            ),
+        )
+        msg_parts = ["Synced cleanly"]
+        if accounts_taken_over:
+            msg_parts.append(f"linked {accounts_taken_over} manual account(s)")
+        if tx_matched_existing:
+            msg_parts.append(f"linked {tx_matched_existing} existing")
+        if tx_skipped_cutoff:
+            msg_parts.append(f"skipped {tx_skipped_cutoff} before cutoff")
+        if tx_skipped_deleted:
+            msg_parts.append(f"skipped {tx_skipped_deleted} deleted")
+        if holdings_written:
+            msg_parts.append(f"{holdings_written} holding(s)")
+        if balance_changes:
+            msg_parts.append(f"{len(balance_changes)} balance(s) updated")
+        log_msg = " · ".join(msg_parts)
+
+        conn.execute(
+            """
+            INSERT INTO sync_logs (
+                institution_id, started_at, finished_at, status,
+                tx_added, tx_modified, tx_removed, balances_written, message
+            ) VALUES (?, ?, ?, 'ok', ?, ?, ?, ?, ?)
+            """,
+            (institution_id, started, finished, tx_added, tx_modified, tx_removed, balances_written, log_msg),
+        )
+        conn.execute("RELEASE SAVEPOINT sync_inst_apply")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT sync_inst_apply")
+        conn.execute("RELEASE SAVEPOINT sync_inst_apply")
+        raise
+
+    accounts_from_sync = int(getattr(res, "accounts_from_sync", 0) or 0)
+    accounts_from_get = int(getattr(res, "accounts_from_get", 0) or 0)
+    change_summaries = [
         (
-            res.next_cursor,
-            finished,
-            res.plaid_last_update_at,
-            res.plaid_last_failed_at,
-            res.consent_expiration_time,
-            institution_id,
-        ),
-    )
-    msg_parts = ["Synced cleanly"]
-    if accounts_taken_over:
-        msg_parts.append(f"linked {accounts_taken_over} manual account(s)")
-    if tx_matched_existing:
-        msg_parts.append(f"linked {tx_matched_existing} existing")
-    if tx_skipped_cutoff:
-        msg_parts.append(f"skipped {tx_skipped_cutoff} before cutoff")
-    if tx_skipped_deleted:
-        msg_parts.append(f"skipped {tx_skipped_deleted} deleted")
-    if holdings_written:
-        msg_parts.append(f"{holdings_written} holding(s)")
-    log_msg = " · ".join(msg_parts)
-
-    conn.execute(
-        """
-        INSERT INTO sync_logs (
-            institution_id, started_at, finished_at, status,
-            tx_added, tx_modified, tx_removed, balances_written, message
-        ) VALUES (?, ?, ?, 'ok', ?, ?, ?, ?, ?)
-        """,
-        (institution_id, started, finished, tx_added, tx_modified, tx_removed, balances_written, log_msg),
+            f"{c['account_name']}"
+            f"{' (··' + str(c['mask']) + ')' if c.get('mask') else ''}: "
+            f"current {c['prev_current']}->{c['new_current']}, "
+            f"available {c['prev_available']}->{c['new_available']}"
+        )
+        for c in balance_changes
+    ]
+    logger.info(
+        "Sync complete for %s (id=%s): tx added=%d modified=%d removed=%d | "
+        "accounts from_sync=%d from_get=%d written=%d | "
+        "plaid_last_update_at=%s | balance_changes=[%s]",
+        inst.get("name"),
+        institution_id,
+        tx_added,
+        tx_modified,
+        tx_removed,
+        accounts_from_sync,
+        accounts_from_get,
+        balances_written,
+        res.plaid_last_update_at,
+        "; ".join(change_summaries) if change_summaries else "none",
     )
 
     return {
@@ -1514,6 +1628,10 @@ def sync_single_institution(
         "tx_skipped_deleted": tx_skipped_deleted,
         "tx_removed": tx_removed,
         "balances_written": balances_written,
+        "accounts_from_sync": accounts_from_sync,
+        "accounts_from_get": accounts_from_get,
+        "balance_changes": balance_changes,
+        "balance_updated_at": balance_updated_at if balances_written else None,
         "holdings_written": holdings_written,
         "last_synced_at": finished,
         "plaid_last_update_at": res.plaid_last_update_at,

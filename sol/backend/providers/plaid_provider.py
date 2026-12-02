@@ -47,6 +47,7 @@ FORBIDDEN_PLAID_ENDPOINTS = frozenset(
         "/accounts/balance/get",
         "/transactions/refresh",
         "/investments/refresh",
+        "/transactions/enrich",
         "/auth/get",
         "/identity/get",
         "/liabilities/get",
@@ -83,13 +84,67 @@ def map_plaid_account_type(plaid_type: str, plaid_subtype: Optional[str]) -> str
     return "asset"
 
 
-def normalize_plaid_balance(raw_current: Optional[float], account_type: str) -> float:
-    val = float(raw_current or 0.0)
+def normalize_plaid_balance(raw_current: Optional[float], account_type: str) -> Optional[float]:
+    if raw_current is None:
+        return None
+    val = float(raw_current)
     # Plaid reports credit card and loan owed balances as positive numbers.
     # Sol schema stores liabilities/credit owed as negative numbers for accurate Net Worth!
     if account_type in ("credit", "loan"):
         return round(-val, 2) if val != 0 else 0.0
     return round(val, 2)
+
+
+def _normalize_plaid_account(acct: Dict[str, Any]) -> NormalizedAccount:
+    acct_type = map_plaid_account_type(acct.get("type", ""), acct.get("subtype"))
+    balances = acct.get("balances") or {}
+    norm_current = normalize_plaid_balance(balances.get("current"), acct_type)
+    avail_raw = balances.get("available")
+    limit_raw = balances.get("limit")
+    return NormalizedAccount(
+        external_account_id=acct["account_id"],
+        name=acct.get("name") or acct.get("official_name") or "Account",
+        official_name=acct.get("official_name"),
+        mask=acct.get("mask"),
+        account_type=acct_type,
+        current_balance=norm_current,
+        available_balance=round(float(avail_raw), 2) if avail_raw is not None else None,
+        credit_limit=round(float(limit_raw), 2) if limit_raw is not None else None,
+    )
+
+
+def _merge_normalized_account(
+    existing: Optional[NormalizedAccount],
+    incoming: NormalizedAccount,
+) -> NormalizedAccount:
+    """
+    Merges an incoming account snapshot with a previously collected snapshot for the same
+    account_id without overwriting non-null numeric balance fields with None.
+    """
+    if existing is None:
+        return incoming
+    return NormalizedAccount(
+        external_account_id=incoming.external_account_id,
+        name=incoming.name or existing.name,
+        official_name=incoming.official_name or existing.official_name,
+        mask=incoming.mask or existing.mask,
+        account_type=incoming.account_type or existing.account_type,
+        current_balance=(
+            incoming.current_balance
+            if incoming.current_balance is not None
+            else existing.current_balance
+        ),
+        available_balance=(
+            incoming.available_balance
+            if incoming.available_balance is not None
+            else existing.available_balance
+        ),
+        credit_limit=(
+            incoming.credit_limit
+            if incoming.credit_limit is not None
+            else existing.credit_limit
+        ),
+    )
 
 
 def normalize_plaid_tx_amount(plaid_amount: float) -> float:
@@ -427,26 +482,11 @@ class PlaidProvider(SyncProvider):
         NEVER calls /accounts/balance/get ($0.10/call).
         """
         resp = self._post("/accounts/get", {"access_token": access_token})
-        out: List[NormalizedAccount] = []
-        for acct in resp.get("accounts", []):
-            acct_type = map_plaid_account_type(acct.get("type", ""), acct.get("subtype"))
-            balances = acct.get("balances") or {}
-            norm_current = normalize_plaid_balance(balances.get("current"), acct_type)
-            avail_raw = balances.get("available")
-            limit_raw = balances.get("limit")
-            out.append(
-                NormalizedAccount(
-                    external_account_id=acct["account_id"],
-                    name=acct.get("name") or acct.get("official_name") or "Account",
-                    official_name=acct.get("official_name"),
-                    mask=acct.get("mask"),
-                    account_type=acct_type,
-                    current_balance=norm_current,
-                    available_balance=round(float(avail_raw), 2) if avail_raw is not None else None,
-                    credit_limit=round(float(limit_raw), 2) if limit_raw is not None else None,
-                )
-            )
-        return out
+        return [
+            _normalize_plaid_account(acct)
+            for acct in (resp.get("accounts") or [])
+            if isinstance(acct, dict) and acct.get("account_id")
+        ]
 
     def fetch_investment_holdings(
         self, access_token: str
@@ -587,17 +627,17 @@ class PlaidProvider(SyncProvider):
         decrypted_credential: str,
         sync_cursor: Optional[str] = None,
         product_scope: str = "transactions",
+        expected_account_ids: Optional[List[str]] = None,
     ) -> ProviderSyncResult:
         try:
-            item_status: Dict[str, Optional[str]] = {}
-            try:
-                item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
-            except PlaidBillingGuardrailError:
-                raise
-            except Exception:
-                item_status = {}
-
             if product_scope == "investments":
+                item_status: Dict[str, Optional[str]] = {}
+                try:
+                    item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
+                except PlaidBillingGuardrailError:
+                    raise
+                except Exception:
+                    item_status = {}
                 accounts, holdings = self.fetch_investment_holdings(decrypted_credential)
                 return ProviderSyncResult(
                     accounts=accounts,
@@ -612,38 +652,97 @@ class PlaidProvider(SyncProvider):
                     consent_expiration_time=item_status.get("consent_expiration_time"),
                 )
 
-            # Free cached account balances via /accounts/get ($0)
-            accounts = self.fetch_free_accounts(decrypted_credential)
-
-            # Incremental cursor loop via /transactions/sync
-            cursor = sync_cursor or ""
+            # Incremental cursor loop via /transactions/sync — collect response.accounts on EVERY page.
+            # If Plaid mutates the cursor mid-pagination, restart cleanly from the original cursor.
+            original_cursor = sync_cursor or ""
+            max_mutation_retries = 3
+            cursor = original_cursor
             added: List[NormalizedTransaction] = []
             modified: List[NormalizedTransaction] = []
             removed_ids: List[str] = []
-            has_more = True
-            safety_pages = 0
+            sync_accounts_by_id: Dict[str, NormalizedAccount] = {}
+            sync_pages = 0
 
-            while has_more and safety_pages < 50:
-                safety_pages += 1
-                req_body: Dict[str, Any] = {"access_token": decrypted_credential, "count": 500}
-                if cursor:
-                    req_body["cursor"] = cursor
-                resp = self._post("/transactions/sync", req_body)
+            for attempt in range(max_mutation_retries + 1):
+                cursor = original_cursor
+                added = []
+                modified = []
+                removed_ids = []
+                sync_accounts_by_id = {}
+                sync_pages = 0
+                has_more = True
 
-                for ptx in resp.get("added", []):
-                    added.append(self._map_plaid_tx(ptx))
-                for ptx in resp.get("modified", []):
-                    modified.append(self._map_plaid_tx(ptx))
-                for rem in resp.get("removed", []):
-                    rem_id = rem.get("transaction_id") if isinstance(rem, dict) else str(rem)
-                    if rem_id:
-                        removed_ids.append(rem_id)
+                try:
+                    while has_more and sync_pages < 50:
+                        sync_pages += 1
+                        req_body: Dict[str, Any] = {"access_token": decrypted_credential, "count": 500}
+                        if cursor:
+                            req_body["cursor"] = cursor
+                        resp = self._post("/transactions/sync", req_body)
 
-                cursor = resp.get("next_cursor") or cursor
-                has_more = bool(resp.get("has_more", False))
+                        for ptx in resp.get("added", []):
+                            added.append(self._map_plaid_tx(ptx))
+                        for ptx in resp.get("modified", []):
+                            modified.append(self._map_plaid_tx(ptx))
+                        for rem in resp.get("removed", []):
+                            rem_id = rem.get("transaction_id") if isinstance(rem, dict) else str(rem)
+                            if rem_id:
+                                removed_ids.append(rem_id)
+
+                        # Capture balances from EVERY page of /transactions/sync
+                        for raw_acct in resp.get("accounts") or []:
+                            if not isinstance(raw_acct, dict) or not raw_acct.get("account_id"):
+                                continue
+                            norm_acct = _normalize_plaid_account(raw_acct)
+                            aid = norm_acct.external_account_id
+                            sync_accounts_by_id[aid] = _merge_normalized_account(
+                                sync_accounts_by_id.get(aid), norm_acct
+                            )
+
+                        cursor = resp.get("next_cursor") or cursor
+                        has_more = bool(resp.get("has_more", False))
+                    break
+                except PlaidApiError as exc:
+                    if (
+                        exc.error_code == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+                        and attempt < max_mutation_retries
+                    ):
+                        # Restart pagination from the original cursor with cleared buffers
+                        continue
+                    raise
+
+            accounts_from_sync = len(sync_accounts_by_id)
+            accounts_by_id: Dict[str, NormalizedAccount] = dict(sync_accounts_by_id)
+            accounts_from_get = 0
+
+            # Free ($0) cached-balance fallback via POST /accounts/get:
+            # Run once after /transactions/sync whenever transactions changed OR any active
+            # account on the Item was absent from response.accounts (or no active list known yet).
+            has_tx_changes = bool(added or modified or removed_ids)
+            missing_active_account = (
+                not expected_account_ids
+                or any(aid not in sync_accounts_by_id for aid in expected_account_ids)
+            )
+            if has_tx_changes or missing_active_account:
+                fetched_accounts = self.fetch_free_accounts(decrypted_credential)
+                accounts_from_get = len(fetched_accounts)
+                for acct in fetched_accounts:
+                    aid = acct.external_account_id
+                    accounts_by_id[aid] = _merge_normalized_account(
+                        accounts_by_id.get(aid), acct
+                    )
+
+            # Free ($0) /item/get for Plaid's last_successful_update & OAuth consent expiry
+            item_status = {}
+            try:
+                item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
+            except PlaidBillingGuardrailError:
+                raise
+            except Exception:
+                item_status = {}
 
             return ProviderSyncResult(
-                accounts=accounts,
+                accounts=list(accounts_by_id.values()),
                 added=added,
                 modified=modified,
                 removed_external_tx_ids=removed_ids,
@@ -652,6 +751,9 @@ class PlaidProvider(SyncProvider):
                 plaid_last_update_at=item_status.get("plaid_last_update_at"),
                 plaid_last_failed_at=item_status.get("plaid_last_failed_at"),
                 consent_expiration_time=item_status.get("consent_expiration_time"),
+                accounts_from_sync=accounts_from_sync,
+                accounts_from_get=accounts_from_get,
+                sync_pages=sync_pages,
             )
         except PlaidApiError as exc:
             status = "needs_reauth" if exc.error_code in REAUTH_ERROR_CODES else "error"

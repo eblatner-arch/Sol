@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.36.4
+
+- **Fix Stale Account Balances During Plaid `/transactions/sync`:**
+  - Collect `response.accounts[].balances` across **every** page of `/transactions/sync` (`has_more` pagination) and restart cleanly from the original cursor with cleared buffers on `TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION`.
+  - Run a free (`$0`) `POST /accounts/get` cached-balance fallback **after** `/transactions/sync` completes whenever transactions change or an active account was absent from `response.accounts` (keeping all paid per-call endpoints `/accounts/balance/get`, `/transactions/refresh`, `/investments/refresh`, and `/transactions/enrich` strictly blocked).
+  - Persist account balances, transactions, holdings, and `sync_cursor` atomically inside a SQLite `SAVEPOINT`, never overwriting existing numeric balances with `null` when a field is omitted, falling back to `available` only when `current` is `null` on depository accounts, and recording `balance_updated_at` timestamps.
+  - Added structured per-Item sync diagnostic logging (`added`/`modified`/`removed`, accounts from `/transactions/sync` vs. `/accounts/get`, previous → new balances, and Plaid's `last_successful_update` from `/item/get`).
+
 ## 1.36.3
 
 - **Actual + Remaining Expected Recurring Totals:** Fixed Spending Plan **Recurring Income**, **Income**, **Recurring Due**, and **Recurring** parent-row totals so multi-occurrence items (like semi-monthly paychecks) sum **actual received/paid occurrences + expected amount for each remaining unpaid occurrence** instead of capping against the monthly baseline (e.g. `+$5,830.05` received on Dec 1 + `+$5,100.00` expected on Dec 16 now totals `+$10,930.05` instead of `+$10,200`).

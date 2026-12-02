@@ -10,7 +10,7 @@ class NormalizedAccount:
     official_name: Optional[str]
     mask: Optional[str]
     account_type: str  # 'checking' | 'savings' | 'credit' | 'investment' | 'loan' | 'asset'
-    current_balance: float  # Positive for assets, negative for liabilities/credit owed
+    current_balance: Optional[float]  # Positive for assets, negative for liabilities/credit owed; None if omitted
     available_balance: Optional[float] = None
     credit_limit: Optional[float] = None
 
@@ -59,6 +59,9 @@ class ProviderSyncResult:
     plaid_last_update_at: Optional[str] = None
     plaid_last_failed_at: Optional[str] = None
     consent_expiration_time: Optional[str] = None
+    accounts_from_sync: int = 0
+    accounts_from_get: int = 0
+    sync_pages: int = 0
 
 
 class SyncProvider(ABC):
