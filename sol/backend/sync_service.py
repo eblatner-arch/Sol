@@ -1486,9 +1486,15 @@ def sync_single_institution(
         )
 
     if res.status != "ok":
+        err_code = getattr(res, "last_error_code", None)
+        err_msg = getattr(res, "last_error_message", None) or res.error_message
         conn.execute(
-            "UPDATE institutions SET status = ?, last_error = ? WHERE id = ?",
-            (res.status, res.error_message, institution_id),
+            """
+            UPDATE institutions
+            SET status = ?, last_error = ?, last_error_code = ?, last_error_message = ?
+            WHERE id = ?
+            """,
+            (res.status, res.error_message, err_code, err_msg, institution_id),
         )
         conn.execute(
             """
@@ -1501,6 +1507,8 @@ def sync_single_institution(
             "institution_id": institution_id,
             "status": res.status,
             "error": res.error_message,
+            "last_error_code": err_code,
+            "last_error_message": err_msg,
         }
 
     # Persist accounts, balances, transactions, holdings, and cursor atomically
@@ -1895,27 +1903,76 @@ def sync_single_institution(
                     )
                     holdings_written += 1
 
-        conn.execute(
-            """
-            UPDATE institutions
-            SET sync_cursor = ?,
-                status = 'ok',
-                last_error = NULL,
-                last_synced_at = ?,
-                plaid_last_update_at = COALESCE(?, plaid_last_update_at),
-                plaid_last_failed_at = COALESCE(?, plaid_last_failed_at),
-                consent_expiration_time = COALESCE(?, consent_expiration_time)
-            WHERE id = ?
-            """,
-            (
-                res.next_cursor,
-                finished,
-                res.plaid_last_update_at,
-                res.plaid_last_failed_at,
-                res.consent_expiration_time,
-                institution_id,
-            ),
+        item_err_code = getattr(res, "last_error_code", None)
+        item_err_msg = getattr(res, "last_error_message", None)
+        item_status_fetched = bool(getattr(res, "item_status_fetched", False))
+        next_inst_status = (
+            "needs_reauth"
+            if item_err_code in (
+                "ITEM_LOGIN_REQUIRED",
+                "PENDING_EXPIRATION",
+                "PENDING_DISCONNECT",
+                "USER_PERMISSION_REVOKED",
+                "USER_SETUP_REQUIRED",
+            )
+            else "ok"
         )
+        if item_status_fetched:
+            conn.execute(
+                """
+                UPDATE institutions
+                SET sync_cursor = ?,
+                    status = ?,
+                    last_error = ?,
+                    last_error_code = ?,
+                    last_error_message = ?,
+                    last_synced_at = ?,
+                    plaid_last_update_at = ?,
+                    plaid_last_failed_at = ?,
+                    consent_expiration_time = ?
+                WHERE id = ?
+                """,
+                (
+                    res.next_cursor,
+                    next_inst_status,
+                    item_err_msg if next_inst_status != "ok" else None,
+                    item_err_code,
+                    item_err_msg,
+                    finished,
+                    res.plaid_last_update_at,
+                    res.plaid_last_failed_at,
+                    res.consent_expiration_time,
+                    institution_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE institutions
+                SET sync_cursor = ?,
+                    status = ?,
+                    last_error = ?,
+                    last_error_code = ?,
+                    last_error_message = ?,
+                    last_synced_at = ?,
+                    plaid_last_update_at = COALESCE(?, plaid_last_update_at),
+                    plaid_last_failed_at = COALESCE(?, plaid_last_failed_at),
+                    consent_expiration_time = COALESCE(?, consent_expiration_time)
+                WHERE id = ?
+                """,
+                (
+                    res.next_cursor,
+                    next_inst_status,
+                    item_err_msg if next_inst_status != "ok" else None,
+                    item_err_code,
+                    item_err_msg,
+                    finished,
+                    res.plaid_last_update_at,
+                    res.plaid_last_failed_at,
+                    res.consent_expiration_time,
+                    institution_id,
+                ),
+            )
         accounts_from_sync = int(getattr(res, "accounts_from_sync", 0) or 0)
         accounts_from_get = int(getattr(res, "accounts_from_get", 0) or 0)
         pending_resolved = len(resolved_pending_items)
@@ -2027,6 +2084,8 @@ def sync_single_institution(
         "plaid_last_update_at": res.plaid_last_update_at,
         "plaid_last_failed_at": res.plaid_last_failed_at,
         "consent_expiration_time": res.consent_expiration_time,
+        "last_error_code": item_err_code,
+        "last_error_message": item_err_msg,
     }
 
 

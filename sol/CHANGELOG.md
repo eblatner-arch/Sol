@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.36.8
+
+- **3-Tier Plaid Sync Health (`Healthy` / `Failing` / `Action Required`):**
+  - Persists `last_error_code`, `last_error_message`, `plaid_last_failed_at`, `plaid_last_update_at`, and `consent_expiration_time` from existing free `/item/get` responses (zero extra Plaid calls) and automatically clears `last_error_code`/`last_error_message` when `item.error` resolves to `null`.
+  - Evaluates connection health in priority order: **Action Required** (red: `last_error_code` present or consent expiring within 7 days), **Failing** (amber: `last_failed_update > last_successful_update` or >48h stale), and **Healthy** (green), showing `Last failed: Xh ago`, `Stale (>48h)`, or `Error: <code>` on connection cards and surfacing urgent/degraded (>24h) items in a top-level banner.
+- **Fix Silent Reconnect Failure on Classic Items:**
+  - `PlaidProvider.create_link_token` strictly omits `products` in Update Mode, logs full Plaid error details, and automatically retries without `redirect_uri` if Plaid rejects `redirect_uri` on a Classic (non-OAuth) item.
+  - `/api/plaid/link-token` returns structured JSON errors (`error_type`, `error_code`, `error_message`), `plaidLink.js` waits for Plaid Link's `onLoad` ready event before invoking `open()`, and `SettingsView.jsx` disables double-clicks with an `Opening...` state and surfaces every `onExit(err, metadata)` error visibly.
+
 ## 1.36.7
 
 - **Fix Stuck `Pending` Transactions & Blocked-Transaction Resets:**

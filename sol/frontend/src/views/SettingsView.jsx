@@ -58,8 +58,36 @@ function getConsentBadge(iso) {
   }
   return {
     label: `Consent expires in ${daysLeft}d`,
-    urgent: daysLeft <= 14,
+    urgent: daysLeft <= 7,
   };
+}
+
+function computePlaidItemHealth(inst, nowMs = Date.now()) {
+  if (inst?.health?.state) return inst.health;
+  const STALE_MS = 48 * 60 * 60 * 1000;
+  const CONSENT_WARN_MS = 7 * 24 * 60 * 60 * 1000;
+
+  const lastSuccessMs = inst?.plaid_last_update_at ? new Date(inst.plaid_last_update_at).getTime() : NaN;
+  const lastFailMs = inst?.plaid_last_failed_at ? new Date(inst.plaid_last_failed_at).getTime() : NaN;
+  const consentExpMs = inst?.consent_expiration_time ? new Date(inst.consent_expiration_time).getTime() : NaN;
+
+  const errCode =
+    inst?.last_error_code ||
+    (inst?.status && inst.status !== 'ok' ? inst.last_error || inst.status : null);
+
+  if (errCode) {
+    return { state: 'action_required', label: 'Action Required', reason: errCode };
+  }
+  if (!Number.isNaN(consentExpMs) && consentExpMs - nowMs <= CONSENT_WARN_MS) {
+    return { state: 'action_required', label: 'Action Required', reason: 'Consent expiring soon' };
+  }
+  if (!Number.isNaN(lastFailMs) && (Number.isNaN(lastSuccessMs) || lastFailMs > lastSuccessMs)) {
+    return { state: 'failing', label: 'Failing', reason: 'Last background bank update failed' };
+  }
+  if (!Number.isNaN(lastSuccessMs) && nowMs - lastSuccessMs > STALE_MS) {
+    return { state: 'failing', label: 'Failing', reason: 'No bank update in over 48 hours' };
+  }
+  return { state: 'healthy', label: 'Healthy', reason: null };
 }
 
 function MerchantLogoAvatar({ merchant }) {
@@ -163,6 +191,7 @@ export default function SettingsView({
   const [attachModal, setAttachModal] = useState(null);
   const [attaching, setAttaching] = useState(false);
   const [editingAccountId, setEditingAccountId] = useState(null);
+  const [reconnectingKey, setReconnectingKey] = useState(null);
 
   // Rule Create / Edit Form
   const [editingRuleId, setEditingRuleId] = useState(null);
@@ -259,6 +288,9 @@ export default function SettingsView({
   }
 
   async function handleConnectPlaid(productScope = 'transactions', updateInstitutionId = null) {
+    const lockKey = updateInstitutionId != null ? String(updateInstitutionId) : `create:${productScope}`;
+    if (reconnectingKey) return;
+    setReconnectingKey(lockKey);
     try {
       const tokenRes = await api.createPlaidLinkToken({
         product_scope: productScope,
@@ -313,16 +345,23 @@ export default function SettingsView({
             notify(err.message);
           }
         },
-        onExit: () => {
+        onExit: (err, metadata) => {
           try {
             sessionStorage.removeItem('sol-plaid-oauth-state');
           } catch {
             // ignore
           }
+          if (err) {
+            console.error('Plaid Link exited with error:', err, 'link_session_id:', metadata?.link_session_id);
+            const msg = err.display_message || err.error_message || err.error_code || 'Plaid Link exited with an error';
+            notify(`Plaid Reconnect failed: ${msg}`);
+          }
         },
       });
     } catch (err) {
-      notify(err.message);
+      notify(err.message || 'Could not open Plaid Link');
+    } finally {
+      setReconnectingKey(null);
     }
   }
 
@@ -1067,17 +1106,29 @@ export default function SettingsView({
                 <div className="institution-list">
                   {plaidInstitutions.map((inst) => {
                     const isSim = String(inst.external_item_id || '').startsWith('sim_');
-                    const statusLabel =
-                      inst.status === 'ok'
-                        ? 'Healthy'
-                        : inst.status === 'needs_reauth'
-                          ? 'Reconnect Needed'
-                          : 'Sync Error';
+                    const health = computePlaidItemHealth(inst);
                     const syncedPretty = formatSyncTimestamp(inst.last_synced_at);
                     const bankUpdatedPretty = inst.plaid_last_update_at
                       ? formatSyncTimestamp(inst.plaid_last_update_at)
                       : null;
+                    const lastFailedPretty = inst.plaid_last_failed_at
+                      ? formatSyncTimestamp(inst.plaid_last_failed_at)
+                      : null;
+                    const lastSuccessMs = inst.plaid_last_update_at ? new Date(inst.plaid_last_update_at).getTime() : NaN;
+                    const lastFailMs = inst.plaid_last_failed_at ? new Date(inst.plaid_last_failed_at).getTime() : NaN;
+                    const failIsNewer = !Number.isNaN(lastFailMs) && (Number.isNaN(lastSuccessMs) || lastFailMs > lastSuccessMs);
                     const consentBadge = getConsentBadge(inst.consent_expiration_time);
+                    const isOpeningLink = reconnectingKey === String(inst.id);
+                    const badgeStyle =
+                      health.state === 'failing'
+                        ? { background: 'rgba(217, 119, 6, 0.14)', color: '#d97706' }
+                        : undefined;
+                    const badgeClass =
+                      health.state === 'healthy'
+                        ? 'badge-income'
+                        : health.state === 'action_required'
+                          ? 'badge-danger'
+                          : 'badge-neutral';
                     return (
                       <div key={inst.id} className="institution-row">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: '1 1 220px', minWidth: 0 }}>
@@ -1085,8 +1136,8 @@ export default function SettingsView({
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                               <span style={{ fontWeight: 700, fontSize: 14.5 }}>{inst.name}</span>
-                              <span className={`badge ${inst.status === 'ok' ? 'badge-income' : 'badge-danger'}`}>
-                                {statusLabel}
+                              <span className={`badge ${badgeClass}`} style={badgeStyle}>
+                                {health.label}
                               </span>
                               {consentBadge && (
                                 <span
@@ -1110,13 +1161,27 @@ export default function SettingsView({
                                   <span className="mono" style={{ fontSize: 11.5 }}>{bankUpdatedPretty}</span>
                                 </>
                               )}
+                              {health.state === 'failing' && failIsNewer && lastFailedPretty && (
+                                <span style={{ color: '#d97706', fontWeight: 600 }}>
+                                  {' '}· Last failed: <span className="mono" style={{ fontSize: 11.5 }}>{lastFailedPretty}</span>
+                                </span>
+                              )}
+                              {health.state === 'failing' && !failIsNewer && (
+                                <span style={{ color: '#d97706', fontWeight: 600 }}> · Stale (&gt;48h)</span>
+                              )}
+                              {health.state === 'action_required' && (inst.last_error_code || health.reason) && (
+                                <span style={{ color: 'var(--accent-danger)', fontWeight: 600 }}>
+                                  {' '}· {inst.last_error_code ? `Error: ${inst.last_error_code}` : health.reason}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
                           <button
                             type="button"
-                            className="btn btn-sm"
+                            className={`btn btn-sm ${health.state === 'action_required' ? 'btn-danger' : ''}`}
+                            disabled={Boolean(reconnectingKey)}
                             title="Re-authenticate via Plaid Update Mode"
                             onClick={() =>
                               isSim
@@ -1124,7 +1189,7 @@ export default function SettingsView({
                                 : handleConnectPlaid(inst.product_scope, inst.id)
                             }
                           >
-                            Reconnect
+                            {isOpeningLink ? 'Opening...' : 'Reconnect'}
                           </button>
                           <button
                             type="button"

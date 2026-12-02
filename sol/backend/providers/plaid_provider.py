@@ -1,8 +1,11 @@
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+
+logger = logging.getLogger("sol.plaid")
 
 from ..config import Settings, get_settings
 from .base import (
@@ -305,7 +308,16 @@ class PlaidProvider(SyncProvider):
         if resp.status_code >= 400:
             err_code = data.get("error_code")
             err_type = data.get("error_type")
-            msg = data.get("display_message") or data.get("error_message") or f"HTTP {resp.status_code}"
+            raw_err_msg = data.get("error_message")
+            msg = data.get("display_message") or raw_err_msg or f"HTTP {resp.status_code}"
+            logger.warning(
+                "Plaid API error on %s (HTTP %s): error_type=%s error_code=%s error_message=%s",
+                endpoint,
+                resp.status_code,
+                err_type,
+                err_code,
+                raw_err_msg or msg,
+            )
             raise PlaidApiError(msg, error_code=err_code, error_type=err_type)
         return data
 
@@ -335,6 +347,9 @@ class PlaidProvider(SyncProvider):
             payload["redirect_uri"] = effective_redirect
         if access_token_for_update:
             payload["access_token"] = access_token_for_update
+            # Update Mode must NEVER pass products / required_if_supported_products / optional_products
+            for forbidden_key in ("products", "required_if_supported_products", "optional_products", "transactions"):
+                payload.pop(forbidden_key, None)
         else:
             products = [product_scope]
             self._assert_products_allowed(products)
@@ -342,7 +357,25 @@ class PlaidProvider(SyncProvider):
             if product_scope == "transactions":
                 payload["transactions"] = {"days_requested": 730}
 
-        resp = self._post("/link/token/create", payload)
+        try:
+            resp = self._post("/link/token/create", payload)
+        except PlaidApiError as exc:
+            # If Update Mode fails because redirect_uri is unnecessary/misconfigured for a Classic item,
+            # retry once without redirect_uri before surfacing the error.
+            if access_token_for_update and effective_redirect and (
+                "redirect_uri" in str(exc).lower()
+                or exc.error_code in ("INVALID_FIELD", "INVALID_CONFIGURATION")
+            ):
+                logger.info(
+                    "Retrying Update Mode /link/token/create without redirect_uri after error (%s: %s)",
+                    exc.error_code,
+                    exc,
+                )
+                payload.pop("redirect_uri", None)
+                effective_redirect = ""
+                resp = self._post("/link/token/create", payload)
+            else:
+                raise
         return {
             "link_token": resp["link_token"],
             "expiration": resp.get("expiration"),
@@ -461,19 +494,28 @@ class PlaidProvider(SyncProvider):
     def fetch_item_status(self, access_token: str, product_scope: str = "transactions") -> Dict[str, Optional[str]]:
         """
         Calls FREE /item/get ($0) to read Plaid's last successful/failed bank update
-        timestamps and OAuth consent_expiration_time.
+        timestamps, item.error, and OAuth consent_expiration_time.
         """
         resp = self._post("/item/get", {"access_token": access_token})
         item = resp.get("item") or {}
+        item_err = item.get("error") if isinstance(item.get("error"), dict) else None
         status_block = resp.get("status") or {}
         scope_key = "investments" if product_scope == "investments" else "transactions"
         prod_status = status_block.get(scope_key) or status_block.get("transactions") or {}
         if not isinstance(prod_status, dict):
             prod_status = {}
+        err_code = (item_err.get("error_code") or "").strip() or None if item_err else None
+        err_msg = (
+            (item_err.get("display_message") or item_err.get("error_message") or "").strip() or None
+            if item_err
+            else None
+        )
         return {
             "plaid_last_update_at": (prod_status.get("last_successful_update") or "").strip() or None,
             "plaid_last_failed_at": (prod_status.get("last_failed_update") or "").strip() or None,
             "consent_expiration_time": (item.get("consent_expiration_time") or "").strip() or None,
+            "last_error_code": err_code,
+            "last_error_message": err_msg,
         }
 
     def fetch_free_accounts(self, access_token: str) -> List[NormalizedAccount]:
@@ -632,8 +674,10 @@ class PlaidProvider(SyncProvider):
         try:
             if product_scope == "investments":
                 item_status: Dict[str, Optional[str]] = {}
+                item_status_fetched = False
                 try:
                     item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
+                    item_status_fetched = True
                 except PlaidBillingGuardrailError:
                     raise
                 except Exception:
@@ -650,6 +694,9 @@ class PlaidProvider(SyncProvider):
                     plaid_last_update_at=item_status.get("plaid_last_update_at"),
                     plaid_last_failed_at=item_status.get("plaid_last_failed_at"),
                     consent_expiration_time=item_status.get("consent_expiration_time"),
+                    last_error_code=item_status.get("last_error_code"),
+                    last_error_message=item_status.get("last_error_message"),
+                    item_status_fetched=item_status_fetched,
                 )
 
             # Incremental cursor loop via /transactions/sync — collect response.accounts on EVERY page.
@@ -732,10 +779,12 @@ class PlaidProvider(SyncProvider):
                         accounts_by_id.get(aid), acct
                     )
 
-            # Free ($0) /item/get for Plaid's last_successful_update & OAuth consent expiry
+            # Free ($0) /item/get for Plaid's last_successful_update, last_failed_update, item.error & consent expiry
             item_status = {}
+            item_status_fetched = False
             try:
                 item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
+                item_status_fetched = True
             except PlaidBillingGuardrailError:
                 raise
             except Exception:
@@ -751,6 +800,9 @@ class PlaidProvider(SyncProvider):
                 plaid_last_update_at=item_status.get("plaid_last_update_at"),
                 plaid_last_failed_at=item_status.get("plaid_last_failed_at"),
                 consent_expiration_time=item_status.get("consent_expiration_time"),
+                last_error_code=item_status.get("last_error_code"),
+                last_error_message=item_status.get("last_error_message"),
+                item_status_fetched=item_status_fetched,
                 accounts_from_sync=accounts_from_sync,
                 accounts_from_get=accounts_from_get,
                 sync_pages=sync_pages,
@@ -761,6 +813,8 @@ class PlaidProvider(SyncProvider):
                 status=status,
                 error_message=f"{exc.error_code + ': ' if exc.error_code else ''}{exc}",
                 next_cursor=sync_cursor,
+                last_error_code=exc.error_code,
+                last_error_message=str(exc),
             )
         except PlaidBillingGuardrailError:
             raise

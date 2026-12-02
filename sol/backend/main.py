@@ -1,10 +1,13 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import tempfile
 import time
+
+logger = logging.getLogger("sol.api")
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -292,7 +295,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.7",
+    version="1.36.8",
     lifespan=lifespan,
 )
 
@@ -796,22 +799,118 @@ def _list_accounts_with_latest_balance(conn: sqlite3.Connection) -> List[Dict[st
     return out
 
 
+def _parse_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
+    val = (raw_ts or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def compute_plaid_item_health(
+    item: Dict[str, Any],
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Computes 3-tier Plaid Item health in strict priority order:
+      1. action_required (Red): last_error_code != None (or needs_reauth/error) OR consent_expiration_time <= 7 days
+      2. failing (Amber): last_error_code == None AND (last_failed_update > last_successful_update OR >48h since last_successful_update)
+      3. healthy (Green): none of the above
+    """
+    now_dt = now or datetime.now(timezone.utc)
+    stale_seconds = 48 * 3600
+    consent_warn_seconds = 7 * 86400
+    banner_fail_seconds = 24 * 3600
+
+    last_success = _parse_iso_utc(item.get("plaid_last_update_at"))
+    last_fail = _parse_iso_utc(item.get("plaid_last_failed_at"))
+    consent_exp = _parse_iso_utc(item.get("consent_expiration_time"))
+
+    err_code = (item.get("last_error_code") or "").strip() or None
+    if not err_code and (item.get("status") or "").lower() in ("needs_reauth", "error"):
+        err_code = (item.get("last_error") or item.get("status") or "SYNC_ERROR").strip()
+
+    # 1. Action Required (Red)
+    if err_code:
+        return {
+            "state": "action_required",
+            "label": "Action Required",
+            "reason": err_code,
+            "banner_urgent": True,
+        }
+    if consent_exp is not None and (consent_exp - now_dt).total_seconds() <= consent_warn_seconds:
+        days_left = int((consent_exp - now_dt).total_seconds() // 86400)
+        reason = "Consent expired" if days_left < 0 else (
+            "Consent expires today" if days_left == 0 else f"Consent expires in {days_left}d"
+        )
+        return {
+            "state": "action_required",
+            "label": "Action Required",
+            "reason": reason,
+            "banner_urgent": True,
+        }
+
+    # 2. Failing / Degraded (Amber)
+    if last_fail is not None and (last_success is None or last_fail > last_success):
+        failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
+        return {
+            "state": "failing",
+            "label": "Failing",
+            "reason": "Last background bank update failed",
+            "banner_urgent": failing_for_24h,
+        }
+    if last_success is not None and (now_dt - last_success).total_seconds() > stale_seconds:
+        return {
+            "state": "failing",
+            "label": "Failing",
+            "reason": "No bank update in over 48 hours",
+            "banner_urgent": True,
+        }
+
+    # 3. Healthy (Green)
+    return {
+        "state": "healthy",
+        "label": "Healthy",
+        "reason": None,
+        "banner_urgent": False,
+    }
+
+
 def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
-    insts = [
-        dict(r)
-        for r in conn.execute(
-            """
-            SELECT id, provider, name, external_item_id, plaid_institution_id, product_scope,
-                   logo_base64, primary_color,
-                   status, last_error, last_synced_at,
-                   plaid_last_update_at, plaid_last_failed_at, consent_expiration_time,
-                   created_at
-            FROM institutions
-            ORDER BY id ASC
-            """
-        ).fetchall()
+    now_dt = datetime.now(timezone.utc)
+    insts = []
+    for r in conn.execute(
+        """
+        SELECT id, provider, name, external_item_id, plaid_institution_id, product_scope,
+               logo_base64, primary_color,
+               status, last_error, last_error_code, last_error_message, last_synced_at,
+               plaid_last_update_at, plaid_last_failed_at, consent_expiration_time,
+               created_at
+        FROM institutions
+        ORDER BY id ASC
+        """
+    ).fetchall():
+        d = dict(r)
+        if d.get("provider") == "plaid":
+            d["health"] = compute_plaid_item_health(d, now=now_dt)
+        else:
+            d["health"] = {"state": "healthy", "label": "Healthy", "reason": None, "banner_urgent": False}
+        insts.append(d)
+
+    unhealthy = [
+        i
+        for i in insts
+        if i.get("provider") == "plaid"
+        and (
+            i["health"]["state"] == "action_required"
+            or (i["health"]["state"] == "failing" and i["health"].get("banner_urgent"))
+        )
     ]
-    unhealthy = [i for i in insts if i["status"] != "ok"]
     return {
         "all_ok": len(unhealthy) == 0,
         "institutions": insts,
@@ -1606,8 +1705,28 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
                 (payload.institution_id_for_update,),
             ).fetchone()
             if not inst:
-                raise HTTPException(status_code=404, detail="Plaid institution not found")
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "detail": "Plaid institution not found",
+                        "error_type": "NOT_FOUND",
+                        "error_code": "INSTITUTION_NOT_FOUND",
+                        "error_message": "Plaid institution not found",
+                    },
+                )
             update_token = decrypt_secret(inst["encrypted_credentials"])
+            if not update_token:
+                msg = f"Missing encrypted Plaid access token for '{inst['name']}'"
+                logger.warning("Update Mode /api/plaid/link-token failed: %s", msg)
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "detail": msg,
+                        "error_type": "INVALID_INPUT",
+                        "error_code": "MISSING_ACCESS_TOKEN",
+                        "error_message": msg,
+                    },
+                )
             product_scope = inst["product_scope"] or "transactions"
         else:
             slots = get_plaid_trial_slot_status(conn)
@@ -1619,7 +1738,15 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
                 _upsert_app_setting(conn, "plaid_last_error", cap_err)
 
     if cap_err:
-        raise HTTPException(status_code=400, detail=cap_err)
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": cap_err,
+                "error_type": "TRIAL_CAP",
+                "error_code": "PLAID_TRIAL_CAP_REACHED",
+                "error_message": cap_err,
+            },
+        )
 
     try:
         res = plaid.create_link_token(
@@ -1629,12 +1756,51 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
         )
         _set_service_error("plaid_last_error", "")
         return res
-    except (PlaidBillingGuardrailError, PlaidApiError, ValueError) as exc:
-        _set_service_error("plaid_last_error", str(exc))
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlaidApiError as exc:
+        err_msg = str(exc)
+        logger.warning(
+            "Plaid /link/token/create failed (mode=%s): error_type=%s error_code=%s error_message=%s",
+            "update" if update_token else "create",
+            exc.error_type,
+            exc.error_code,
+            err_msg,
+        )
+        _set_service_error("plaid_last_error", err_msg)
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": f"{exc.error_code + ': ' if exc.error_code else ''}{err_msg}",
+                "error_type": exc.error_type,
+                "error_code": exc.error_code,
+                "error_message": err_msg,
+            },
+        )
+    except (PlaidBillingGuardrailError, ValueError) as exc:
+        err_msg = str(exc)
+        logger.warning("Plaid /link/token/create rejected: %s", err_msg)
+        _set_service_error("plaid_last_error", err_msg)
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": err_msg,
+                "error_type": "GUARDRAIL_ERROR",
+                "error_code": "PLAID_GUARDRAIL",
+                "error_message": err_msg,
+            },
+        )
     except Exception as exc:
-        _set_service_error("plaid_last_error", f"Plaid request failed: {exc}")
-        raise HTTPException(status_code=502, detail=f"Plaid request failed: {exc}") from exc
+        err_msg = f"Plaid request failed: {exc}"
+        logger.exception("Unexpected error in /api/plaid/link-token: %s", exc)
+        _set_service_error("plaid_last_error", err_msg)
+        return JSONResponse(
+            status_code=502,
+            content={
+                "detail": err_msg,
+                "error_type": "API_ERROR",
+                "error_code": "PLAID_REQUEST_FAILED",
+                "error_message": err_msg,
+            },
+        )
 
 
 @app.post("/api/plaid/exchange")

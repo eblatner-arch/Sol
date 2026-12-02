@@ -6350,4 +6350,230 @@ def test_stuck_pending_csv_cutoff_in_place_reconcile_and_tombstone_reset(
         assert conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 7
 
 
+def test_plaid_3tier_health_and_classic_update_mode_link_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Verifies:
+    1. /item/get persists last_failed_update, last_error_code, and last_error_message in SQLite
+       (and clears last_error_code/message back to NULL when item.error becomes null).
+    2. 3-tier health priority: action_required > failing > healthy.
+    3. Update Mode /link/token/create omits `products`, retries without `redirect_uri` if Plaid
+       rejects redirect_uri for a Classic item, and /api/plaid/link-token returns structured JSON errors.
+    4. Zero paid Plaid endpoints are called.
+    """
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from sol.backend.main import _get_sync_health, app, compute_plaid_item_health
+
+    db_file = str(tmp_path / "plaid_health_v1368.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("PLAID_CLIENT_ID", "cid_test")
+    monkeypatch.setenv("PLAID_SECRET", "csec_test")
+    monkeypatch.setenv("PLAID_ENV", "production")
+    monkeypatch.setenv("PLAID_REDIRECT_URI", "https://sol.example.com/oauth")
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    now = datetime(2026, 12, 2, 16, 0, 0, tzinfo=timezone.utc)
+    assert compute_plaid_item_health(
+        {
+            "last_error_code": "ITEM_LOGIN_REQUIRED",
+            "plaid_last_update_at": "2026-12-02T15:00:00Z",
+            "plaid_last_failed_at": "2026-12-02T15:30:00Z",
+        },
+        now=now,
+    )["state"] == "action_required"
+    assert compute_plaid_item_health(
+        {
+            "last_error_code": None,
+            "consent_expiration_time": "2026-12-06T00:00:00Z",
+            "plaid_last_update_at": "2026-12-02T15:00:00Z",
+        },
+        now=now,
+    )["state"] == "action_required"
+    assert compute_plaid_item_health(
+        {
+            "last_error_code": None,
+            "plaid_last_update_at": "2026-12-01T10:00:00Z",
+            "plaid_last_failed_at": "2026-12-02T12:00:00Z",
+        },
+        now=now,
+    )["state"] == "failing"
+    assert compute_plaid_item_health(
+        {
+            "last_error_code": None,
+            "plaid_last_update_at": "2026-11-29T10:00:00Z",
+        },
+        now=now,
+    )["state"] == "failing"
+    assert compute_plaid_item_health(
+        {
+            "last_error_code": None,
+            "plaid_last_update_at": "2026-12-02T14:00:00Z",
+            "plaid_last_failed_at": "2026-12-01T10:00:00Z",
+        },
+        now=now,
+    )["state"] == "healthy"
+
+    phase = {"step": "failing"}
+    seen_link_payloads: List[Dict[str, Any]] = []
+    seen_paths: List[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen_paths.append(path)
+        body = json.loads(request.content.decode("utf-8"))
+
+        if path == "/transactions/sync":
+            return httpx.Response(
+                200,
+                json={"added": [], "modified": [], "removed": [], "accounts": [], "next_cursor": "c1", "has_more": False},
+            )
+        if path == "/accounts/get":
+            return httpx.Response(
+                200,
+                json={
+                    "accounts": [
+                        {
+                            "account_id": "aaa_crd_1",
+                            "name": "AAA Card",
+                            "mask": "2776",
+                            "type": "credit",
+                            "subtype": "credit card",
+                            "balances": {"current": 1560.08, "available": 6739.00, "limit": 8300.0},
+                        }
+                    ]
+                },
+            )
+        if path == "/item/get":
+            if phase["step"] == "failing":
+                return httpx.Response(
+                    200,
+                    json={
+                        "item": {"item_id": "item_aaa_1", "error": None, "consent_expiration_time": None},
+                        "status": {
+                            "transactions": {
+                                "last_successful_update": "2026-12-01T05:00:00Z",
+                                "last_failed_update": "2026-12-02T12:00:00Z",
+                            }
+                        },
+                    },
+                )
+            if phase["step"] == "error":
+                return httpx.Response(
+                    200,
+                    json={
+                        "item": {
+                            "item_id": "item_aaa_1",
+                            "error": {
+                                "error_type": "ITEM_ERROR",
+                                "error_code": "ITEM_LOGIN_REQUIRED",
+                                "error_message": "the login details of this item have changed",
+                            },
+                            "consent_expiration_time": None,
+                        },
+                        "status": {
+                            "transactions": {
+                                "last_successful_update": "2026-12-01T05:00:00Z",
+                                "last_failed_update": "2026-12-02T14:00:00Z",
+                            }
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "item": {"item_id": "item_aaa_1", "error": None, "consent_expiration_time": None},
+                    "status": {
+                        "transactions": {
+                            "last_successful_update": "2026-12-02T15:30:00Z",
+                            "last_failed_update": "2026-12-02T14:00:00Z",
+                        }
+                    },
+                },
+            )
+        if path == "/link/token/create":
+            seen_link_payloads.append(body)
+            if "redirect_uri" in body:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error_type": "INVALID_REQUEST",
+                        "error_code": "INVALID_FIELD",
+                        "error_message": "redirect_uri is not supported for this classic item",
+                    },
+                )
+            return httpx.Response(200, json={"link_token": "link-update-aaa-123", "expiration": "2026-12-03T00:00:00Z"})
+        return httpx.Response(404, json={"error_message": f"Unexpected {path}"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="cid_test",
+        plaid_secret="csec_test",
+        plaid_env="production",
+        plaid_redirect_uri="https://sol.example.com/oauth",
+    )
+    plaid = PlaidProvider(settings=settings, http_client=mock_client)
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-aaa-1", key_file)
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, name, logo_base64, encrypted_credentials, status)
+                VALUES ('plaid', 'item_aaa_1', 'AAA Visa Signature Credit Card', 'stub', ?, 'ok')
+                """,
+                (enc,),
+            ).lastrowid
+        )
+
+        # 1. Failing state from /item/get (last_failed_update > last_successful_update)
+        sync_single_institution(conn, inst_id, provider=plaid, today=date(2026, 12, 2), force_write=True)
+        h1 = _get_sync_health(conn)["institutions"][0]
+        assert h1["plaid_last_failed_at"] == "2026-12-02T12:00:00Z"
+        assert h1["last_error_code"] is None
+        assert h1["health"]["state"] == "failing"
+
+        # 2. Action Required from item.error
+        phase["step"] = "error"
+        sync_single_institution(conn, inst_id, provider=plaid, today=date(2026, 12, 2), force_write=True)
+        h2 = _get_sync_health(conn)["institutions"][0]
+        assert h2["last_error_code"] == "ITEM_LOGIN_REQUIRED"
+        assert "changed" in (h2["last_error_message"] or "")
+        assert h2["health"]["state"] == "action_required"
+
+        # 3. Auto-reset back to Healthy when /item/get succeeds & item.error is null
+        phase["step"] = "recovered"
+        sync_single_institution(conn, inst_id, provider=plaid, today=date(2026, 12, 2), force_write=True)
+        h3 = _get_sync_health(conn)["institutions"][0]
+        assert h3["last_error_code"] is None
+        assert h3["last_error_message"] is None
+        assert h3["health"]["state"] == "healthy"
+
+    # 4. Update Mode /link/token/create omits `products` & retries without `redirect_uri` for Classic item
+    lt = plaid.create_link_token(access_token_for_update="access-aaa-1")
+    assert lt["mode"] == "update"
+    assert lt["link_token"] == "link-update-aaa-123"
+    assert len(seen_link_payloads) == 2
+    assert "products" not in seen_link_payloads[0]
+    assert "products" not in seen_link_payloads[1]
+    assert "redirect_uri" not in seen_link_payloads[1]
+
+    # 5. /api/plaid/link-token returns structured error JSON on missing institution
+    with TestClient(app) as client:
+        r_missing = client.post("/api/plaid/link-token", json={"institution_id_for_update": 99999})
+        assert r_missing.status_code == 404
+        assert r_missing.json()["error_code"] == "INSTITUTION_NOT_FOUND"
+
+    # Zero paid endpoints ever called
+    for paid in ("/accounts/balance/get", "/transactions/refresh", "/investments/refresh", "/transactions/enrich"):
+        assert paid not in seen_paths
+
+
+
 

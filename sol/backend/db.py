@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS institutions (
     sync_cursor TEXT,                    -- Plaid /transactions/sync cursor
     status TEXT DEFAULT 'ok',            -- 'ok' | 'needs_reauth' | 'error'
     last_error TEXT,
+    last_error_code TEXT,
+    last_error_message TEXT,
     last_synced_at TEXT,
     plaid_last_update_at TEXT,
     plaid_last_failed_at TEXT,
@@ -522,6 +524,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "institutions", "plaid_last_update_at", "TEXT")
         _ensure_column(conn, "institutions", "plaid_last_failed_at", "TEXT")
         _ensure_column(conn, "institutions", "consent_expiration_time", "TEXT")
+        _ensure_column(conn, "institutions", "last_error_code", "TEXT")
+        _ensure_column(conn, "institutions", "last_error_message", "TEXT")
         _ensure_column(conn, "accounts", "official_name", "TEXT")
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")

@@ -582,6 +582,7 @@ export default function App() {
     }
   }
 
+  const [syncBannerDismissed, setSyncBannerDismissed] = useState(false);
   const unhealthyInstitutions = dashboard?.sync_health?.unhealthy_institutions || [];
   const accounts = dashboard?.accounts || [];
   const showMonthStepper = MONTH_TABS.has(activeTab);
@@ -833,25 +834,52 @@ export default function App() {
         </header>
 
         <main className="content-container">
-          {unhealthyInstitutions.length > 0 && (
-            <section className="sync-banner" role="alert">
-              <div>
-                <div className="sync-banner-title">
-                  Bank connection needs attention ({unhealthyInstitutions.length})
-                </div>
-                <div className="sync-banner-detail">
-                  {unhealthyInstitutions.map((i) => `${i.name}${i.last_error ? ` · ${i.last_error}` : ''}`).join(' · ')}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() => handleNavigate('settings', { subTab: 'plaid' })}
+          {unhealthyInstitutions.length > 0 && !syncBannerDismissed && (() => {
+            const hasActionReq = unhealthyInstitutions.some((i) => i.health?.state === 'action_required');
+            return (
+              <section
+                className="sync-banner"
+                role="alert"
+                style={
+                  !hasActionReq
+                    ? { borderColor: 'rgba(217, 119, 6, 0.4)', background: 'rgba(217, 119, 6, 0.08)' }
+                    : undefined
+                }
               >
-                Reconnect
-              </button>
-            </section>
-          )}
+                <div>
+                  <div className="sync-banner-title">
+                    {hasActionReq
+                      ? `Bank connection needs attention (${unhealthyInstitutions.length})`
+                      : `Bank sync degraded (${unhealthyInstitutions.length})`}
+                  </div>
+                  <div className="sync-banner-detail">
+                    {unhealthyInstitutions
+                      .map((i) => `${i.name}${(i.health?.reason || i.last_error) ? ` · ${i.health?.reason || i.last_error}` : ''}`)
+                      .join(' · ')}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${hasActionReq ? 'btn-danger' : 'btn-subtle'}`}
+                    onClick={() => handleNavigate('settings', { subTab: 'plaid' })}
+                  >
+                    {hasActionReq ? 'Reconnect' : 'Check Connections'}
+                  </button>
+                  {!hasActionReq && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      onClick={() => setSyncBannerDismissed(true)}
+                      aria-label="Dismiss"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </section>
+            );
+          })()}
 
           <ErrorBoundary key={`eb-${activeTab}-${navCounter}`} onGoHome={() => handleNavigate('dashboard')}>
             {activeTab === 'dashboard' && (

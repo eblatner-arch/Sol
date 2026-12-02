@@ -59,6 +59,9 @@ class ProviderSyncResult:
     plaid_last_update_at: Optional[str] = None
     plaid_last_failed_at: Optional[str] = None
     consent_expiration_time: Optional[str] = None
+    last_error_code: Optional[str] = None
+    last_error_message: Optional[str] = None
+    item_status_fetched: bool = False
     accounts_from_sync: int = 0
     accounts_from_get: int = 0
     sync_pages: int = 0
