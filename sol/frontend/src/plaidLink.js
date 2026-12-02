@@ -27,8 +27,10 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
   const Plaid = await loadPlaidScript();
   return new Promise((resolve, reject) => {
     let opened = false;
+    let openedAt = 0;
     let settled = false;
     let loadTimer = null;
+    let handler = null;
 
     const cleanupTimer = () => {
       if (loadTimer) {
@@ -37,11 +39,22 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
       }
     };
 
+    const safeDestroy = () => {
+      try {
+        if (handler && typeof handler.destroy === 'function') {
+          handler.destroy();
+        }
+      } catch {
+        // ignore destroy errors
+      }
+    };
+
     const config = {
       token: linkToken,
       onLoad: () => {
         if (opened || settled) return;
         opened = true;
+        openedAt = Date.now();
         cleanupTimer();
         try {
           handler.open();
@@ -50,6 +63,7 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
             resolve();
           }
         } catch (err) {
+          safeDestroy();
           if (!settled) {
             settled = true;
             reject(err);
@@ -58,11 +72,13 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
       },
       onSuccess: (publicToken, metadata) => {
         cleanupTimer();
+        const elapsedMs = openedAt ? Date.now() - openedAt : 0;
+        safeDestroy();
         if (!settled) {
           settled = true;
           resolve();
         }
-        if (onSuccess) onSuccess(publicToken, metadata);
+        if (onSuccess) onSuccess(publicToken, metadata, { elapsedMs });
       },
       onExit: (err, metadata) => {
         cleanupTimer();
@@ -74,6 +90,7 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
             metadata?.link_session_id || null
           );
         }
+        safeDestroy();
         if (!settled) {
           settled = true;
           resolve();
@@ -85,7 +102,6 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
       config.receivedRedirectUri = receivedRedirectUri;
     }
 
-    let handler;
     try {
       handler = Plaid.create(config);
     } catch (err) {
@@ -96,6 +112,7 @@ export async function openPlaidLinkModal({ linkToken, receivedRedirectUri, onSuc
     loadTimer = setTimeout(() => {
       if (!opened && !settled) {
         settled = true;
+        safeDestroy();
         reject(new Error('Plaid Link timed out while initializing. Please try again.'));
       }
     }, 15000);

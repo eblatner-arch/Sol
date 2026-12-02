@@ -347,6 +347,7 @@ class PlaidProvider(SyncProvider):
             payload["redirect_uri"] = effective_redirect
         if access_token_for_update:
             payload["access_token"] = access_token_for_update
+            payload["update"] = {"account_selection_enabled": True}
             # Update Mode must NEVER pass products / required_if_supported_products / optional_products
             for forbidden_key in ("products", "required_if_supported_products", "optional_products", "transactions"):
                 payload.pop(forbidden_key, None)
@@ -360,20 +361,36 @@ class PlaidProvider(SyncProvider):
         try:
             resp = self._post("/link/token/create", payload)
         except PlaidApiError as exc:
-            # If Update Mode fails because redirect_uri is unnecessary/misconfigured for a Classic item,
-            # retry once without redirect_uri before surfacing the error.
-            if access_token_for_update and effective_redirect and (
+            # If Update Mode fails because redirect_uri or account_selection_enabled is unsupported
+            # for a Classic item, retry cleanly without the rejected optional field(s).
+            if access_token_for_update and (
                 "redirect_uri" in str(exc).lower()
+                or "account_selection" in str(exc).lower()
                 or exc.error_code in ("INVALID_FIELD", "INVALID_CONFIGURATION")
             ):
-                logger.info(
-                    "Retrying Update Mode /link/token/create without redirect_uri after error (%s: %s)",
-                    exc.error_code,
-                    exc,
-                )
-                payload.pop("redirect_uri", None)
-                effective_redirect = ""
-                resp = self._post("/link/token/create", payload)
+                retried = False
+                if effective_redirect and (
+                    "redirect_uri" in str(exc).lower()
+                    or exc.error_code in ("INVALID_FIELD", "INVALID_CONFIGURATION")
+                ):
+                    payload.pop("redirect_uri", None)
+                    effective_redirect = ""
+                    retried = True
+                if "update" in payload and (
+                    "account_selection" in str(exc).lower()
+                    or not retried
+                ):
+                    payload.pop("update", None)
+                    retried = True
+                if retried:
+                    logger.info(
+                        "Retrying Update Mode /link/token/create with stripped optional fields after error (%s: %s)",
+                        exc.error_code,
+                        exc,
+                    )
+                    resp = self._post("/link/token/create", payload)
+                else:
+                    raise
             else:
                 raise
         return {

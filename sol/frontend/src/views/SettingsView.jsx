@@ -313,7 +313,7 @@ export default function SettingsView({
 
       await openPlaidLinkModal({
         linkToken: tokenRes.link_token,
-        onSuccess: async (publicToken, metadata) => {
+        onSuccess: async (publicToken, metadata, info) => {
           try {
             sessionStorage.removeItem('sol-plaid-oauth-state');
           } catch {
@@ -322,7 +322,11 @@ export default function SettingsView({
           try {
             if (updateInstitutionId) {
               await api.completeReauthSync(updateInstitutionId);
-              notify('Reconnected via Update Mode & synced');
+              if (info?.elapsedMs && info.elapsedMs < 1500) {
+                notify('Plaid verified this connection is already healthy (no re-login needed) · synced');
+              } else {
+                notify('Reconnected via Update Mode & synced');
+              }
             } else {
               const instName = metadata?.institution?.name || 'Plaid Institution';
               const plaidInstId = metadata?.institution?.institution_id || null;

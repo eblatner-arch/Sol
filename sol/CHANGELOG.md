@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.9
+
+- **Classic Item Reconnect Modal Fix:** Update Mode `/link/token/create` now passes `update: { account_selection_enabled: true }` (with automatic fallback if an institution rejects it) so clicking **Reconnect** on a healthy Classic (non-OAuth) item like AAA Visa opens the interactive Plaid Link modal instead of Plaid auto-succeeding and closing in a brief flash. Also destroys the Link handler cleanly on exit/success and clarifies the toast if Plaid auto-verifies a healthy connection without requiring re-login.
+
 ## 1.36.8
 
 - **3-Tier Plaid Sync Health (`Healthy` / `Failing` / `Action Required`):**
