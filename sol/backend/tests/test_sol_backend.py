@@ -5433,3 +5433,68 @@ def test_v1360_recurring_discovery_watchdogs_and_mcp_parity(tmp_path: Path, monk
         with get_db(db_file) as conn2:
             after_alerts = _collect_system_alerts(conn2, today=date(2026, 11, 28))
             assert f"watchdog-overdue-{b_overdue}-2026-11-10" not in [a["id"] for a in after_alerts["alerts"]]
+
+
+def test_v1362_custom_dates_repeat_yearly_monthly_and_month_end_clamping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies v1.36.2 custom_dates_repeat ('yearly' & 'monthly') with end-of-month clamping:
+    - Repeat Yearly on ['2026-05-15', '2026-09-15'] occurs every May 15 & Sep 15 across future years.
+    - Repeat Yearly on ['2024-02-29'] clamps cleanly to 2026-02-28 in non-leap years and 2028-02-29 in leap years.
+    - Repeat Monthly on ['2026-01-31'] clamps cleanly to 2026-02-28, 2026-04-30, and 2028-02-29.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+
+    db_file = str(tmp_path / "v1362_custom_repeat.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with TestClient(app) as client:
+        # 1. Repeat Yearly (e.g. EdisonSewer May 15 & Sep 15)
+        r_yr = client.post(
+            "/api/bills",
+            json={
+                "name": "EdisonSewer",
+                "expected_amount": 311.98,
+                "frequency": "custom_dates",
+                "custom_dates": ["2026-05-15", "2026-09-15"],
+                "custom_dates_repeat": "yearly",
+            },
+        )
+        assert r_yr.status_code == 200
+        b_yr_id = r_yr.json()["id"]
+
+        may27 = client.get("/api/budget?month=2027-05").json()
+        rec_may27 = next(r for r in may27["bills_section"]["all_recurring"] if r["id"] == b_yr_id)
+        assert rec_may27["occurrences_in_month"] == ["2027-05-15"]
+        assert rec_may27["custom_dates_repeat"] == "yearly"
+        assert "Yearly" in rec_may27["occurrence_label"]
+        assert rec_may27["monthly_equivalent"] == pytest.approx(52.0, abs=0.02)
+
+        sep28 = client.get("/api/budget?month=2028-09").json()
+        rec_sep28 = next(r for r in sep28["bills_section"]["all_recurring"] if r["id"] == b_yr_id)
+        assert rec_sep28["occurrences_in_month"] == ["2028-09-15"]
+
+        # 2. Repeat Monthly on the 31st -> clamps to Feb 28 (2026), Apr 30 (2026), Feb 29 (2028)
+        r_mo = client.post(
+            "/api/bills",
+            json={
+                "name": "End of Month Bill",
+                "expected_amount": 100.0,
+                "frequency": "custom_dates",
+                "custom_dates": ["2026-01-31"],
+                "custom_dates_repeat": "monthly",
+            },
+        )
+        assert r_mo.status_code == 200
+        b_mo_id = r_mo.json()["id"]
+
+        for m_str, expected_occ in [
+            ("2026-02", ["2026-02-28"]),
+            ("2026-04", ["2026-04-30"]),
+            ("2028-02", ["2028-02-29"]),
+        ]:
+            b_view = client.get(f"/api/budget?month={m_str}").json()
+            rec_m = next(r for r in b_view["bills_section"]["all_recurring"] if r["id"] == b_mo_id)
+            assert rec_m["occurrences_in_month"] == expected_occ

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.36.2
+
+- **Indented Multi-Occurrence Sub-Tiles in Recurring:** Recurring items occurring multiple times per month (such as semi-monthly paychecks or weekly bills) now automatically expand into indented per-occurrence sub-tiles showing exact per-date **Paid / Received** vs **Upcoming** status and amount, with a collapse toggle (`1/2 paid ▾`) and 1-tap editing from any tile.
+- **Repeat Yearly & Repeat Monthly on Pick Dates:** Added **One-Time | Repeat Yearly | Repeat Monthly** repeat modes for custom picked dates (`custom_dates_repeat`), with automatic end-of-month clamping (e.g., Day 31 slides back to Feb 28/29 and Apr 30).
+
 ## 1.36.1
 
 - **Recurring Screen Crash Fix:** Fixed a hook declaration order bug (`Cannot access 'D' before initialization`) in **Recurring** where `useEffect` referenced `allRecurring` before initialization, and added the missing `formatMoney` import in `App.jsx` for recurring price-hike alerts.

@@ -76,6 +76,13 @@ def parse_monthly_days(raw: Any) -> List[int]:
     return sorted(set(out))
 
 
+def normalize_custom_dates_repeat(raw: Any) -> str:
+    val = (str(raw or "none")).strip().lower()
+    if val in ("yearly", "monthly"):
+        return val
+    return "none"
+
+
 def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[str]:
     """
     Returns sorted ISO date strings ('YYYY-MM-DD') on which `bill` occurs during `month_str` ('YYYY-MM').
@@ -83,7 +90,7 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
       - frequency='weekly'       (every `interval_count` week(s) from anchor_date)
       - frequency='monthly'      (every `interval_count` month(s) on `monthly_days` or single `due_day`, clamping days > month length to last day)
       - frequency='yearly'       (every `interval_count` year(s) on anchor_date month/day)
-      - frequency='custom_dates' (exact user-picked calendar dates)
+      - frequency='custom_dates' (exact picked calendar dates, or repeating yearly/monthly with end-of-month clamping)
     """
     try:
         year = int(month_str[:4])
@@ -98,7 +105,21 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
     m_end = date(year, month, calendar.monthrange(year, month)[1])
 
     if freq == "custom_dates":
-        return [d for d in parse_custom_dates(bill.get("custom_dates")) if d[:7] == f"{year:04d}-{month:02d}"]
+        dates = parse_custom_dates(bill.get("custom_dates"))
+        repeat = normalize_custom_dates_repeat(bill.get("custom_dates_repeat"))
+        if repeat == "yearly":
+            md_pairs = sorted({(int(d[5:7]), int(d[8:10])) for d in dates})
+            return sorted(
+                {
+                    _clamped_day(year, month, day_num).isoformat()
+                    for (m_num, day_num) in md_pairs
+                    if m_num == month
+                }
+            )
+        if repeat == "monthly":
+            day_nums = sorted({int(d[8:10]) for d in dates})
+            return sorted({_clamped_day(year, month, day_num).isoformat() for day_num in day_nums})
+        return [d for d in dates if d[:7] == f"{year:04d}-{month:02d}"]
 
     if freq == "weekly":
         anchor = _anchor_date_for_bill(bill, year, month)
@@ -162,7 +183,7 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
 def get_next_occurrence_date(bill: Dict[str, Any], today: Optional[date] = None) -> Optional[str]:
     ref = today or date.today()
     freq = (bill.get("frequency") or "monthly").strip().lower()
-    if freq == "custom_dates":
+    if freq == "custom_dates" and normalize_custom_dates_repeat(bill.get("custom_dates_repeat")) == "none":
         for d in parse_custom_dates(bill.get("custom_dates")):
             if d >= ref.isoformat():
                 return d
@@ -194,6 +215,13 @@ def compute_monthly_equivalent(bill: Dict[str, Any]) -> float:
         dates = parse_custom_dates(bill.get("custom_dates"))
         if not dates:
             return 0.0
+        repeat = normalize_custom_dates_repeat(bill.get("custom_dates_repeat"))
+        if repeat == "yearly":
+            unique_md = {(d[5:7], d[8:10]) for d in dates}
+            return round((amt * len(unique_md)) / 12.0, 2)
+        if repeat == "monthly":
+            unique_days = {int(d[8:10]) for d in dates}
+            return round(amt * len(unique_days), 2)
         years = {d[:4] for d in dates}
         return round((amt * len(dates)) / (max(1, len(years)) * 12.0), 2)
     m_days = parse_monthly_days(bill.get("monthly_days"))
@@ -208,6 +236,19 @@ def format_occurrence_label(bill: Dict[str, Any]) -> str:
         dates = parse_custom_dates(bill.get("custom_dates"))
         if not dates:
             return "Custom dates"
+        repeat = normalize_custom_dates_repeat(bill.get("custom_dates_repeat"))
+        if repeat == "yearly":
+            unique_md = sorted({(int(d[5:7]), int(d[8:10])) for d in dates})
+            if len(unique_md) <= 3:
+                md_str = ", ".join(f"{calendar.month_abbr[m]} {day}" for m, day in unique_md)
+                return f"Yearly · {md_str}"
+            return f"{len(unique_md)} dates · Yearly"
+        if repeat == "monthly":
+            unique_days = sorted({int(d[8:10]) for d in dates})
+            if len(unique_days) == 1:
+                return f"Monthly · Day {unique_days[0]}"
+            days_str = ", ".join(str(x) for x in unique_days)
+            return f"{len(unique_days)}×/mo · Days {days_str}"
         return f"{len(dates)} custom date{'s' if len(dates) != 1 else ''}"
     if freq == "weekly":
         if interval == 1:
@@ -240,6 +281,7 @@ def enrich_bill_metadata(bill: Dict[str, Any], today: Optional[date] = None) -> 
     out["frequency"] = (out.get("frequency") or "monthly").strip().lower()
     out["interval_count"] = max(1, int(out.get("interval_count") or 1))
     out["custom_dates"] = parse_custom_dates(out.get("custom_dates"))
+    out["custom_dates_repeat"] = normalize_custom_dates_repeat(out.get("custom_dates_repeat"))
     out["monthly_days"] = parse_monthly_days(out.get("monthly_days"))
     out["occurrence_label"] = format_occurrence_label(out)
     out["next_due_date"] = get_next_occurrence_date(out, today=today)
@@ -526,6 +568,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "interval_count": b["interval_count"],
             "anchor_date": b.get("anchor_date"),
             "custom_dates": b["custom_dates"],
+            "custom_dates_repeat": b["custom_dates_repeat"],
             "monthly_days": b["monthly_days"],
             "occurrence_label": b["occurrence_label"],
             "occurrences_in_month": occurrences,

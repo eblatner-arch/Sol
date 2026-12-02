@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS bills (
     max_amount REAL,
     exclude_merchant_contains TEXT,
     auto_mark_reviewed INTEGER DEFAULT 0,
+    custom_dates_repeat TEXT NOT NULL DEFAULT 'none',
     exclude_from_budget INTEGER DEFAULT 0,
     exclude_from_reports INTEGER DEFAULT 0,
     include_transfer_in_budget INTEGER DEFAULT 0,
@@ -552,6 +553,7 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "max_amount", "REAL")
         _ensure_column(conn, "bills", "exclude_merchant_contains", "TEXT")
         _ensure_column(conn, "bills", "auto_mark_reviewed", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "bills", "custom_dates_repeat", "TEXT NOT NULL DEFAULT 'none'")
         _ensure_column(conn, "transactions", "pending_external_tx_id", "TEXT")
         _ensure_column(conn, "transactions", "is_bill", "INTEGER DEFAULT 0")
         _ensure_column(conn, "transactions", "bill_id", "INTEGER REFERENCES bills(id) ON DELETE SET NULL")

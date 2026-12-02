@@ -227,7 +227,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.1",
+    version="1.36.2",
     lifespan=lifespan,
 )
 
@@ -430,6 +430,7 @@ class BillCreatePayload(BaseModel):
     interval_count: int = Field(default=1, ge=1, le=60)
     anchor_date: Optional[str] = None
     custom_dates: List[str] = Field(default_factory=list)
+    custom_dates_repeat: str = "none"  # 'none' | 'yearly' | 'monthly'
     monthly_days: List[int] = Field(default_factory=list)
     category_id: Optional[int] = None
     account_id: Optional[int] = None
@@ -458,6 +459,7 @@ class BillUpdatePayload(BaseModel):
     interval_count: Optional[int] = Field(default=None, ge=1, le=60)
     anchor_date: Optional[str] = None
     custom_dates: Optional[List[str]] = None
+    custom_dates_repeat: Optional[str] = None
     monthly_days: Optional[List[int]] = None
     category_id: Optional[int] = None
     clear_category: bool = False
@@ -3150,17 +3152,20 @@ def api_create_bill(payload: BillCreatePayload):
     max_amt = round(abs(float(payload.max_amount)), 2) if payload.max_amount is not None else None
     exclude_contains = (payload.exclude_merchant_contains or "").strip() or None
     auto_mark_rev = 1 if payload.auto_mark_reviewed else 0
+    custom_repeat = (payload.custom_dates_repeat or "none").strip().lower()
+    if custom_repeat not in ("none", "yearly", "monthly"):
+        custom_repeat = "none"
 
     with get_db() as conn:
         cur = conn.execute(
             """
             INSERT INTO bills (
-                name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates, monthly_days,
+                name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates, custom_dates_repeat, monthly_days,
                 category_id, account_id, transfer_account_id, match_merchant_regex,
                 min_amount, max_amount, exclude_merchant_contains, auto_mark_reviewed,
                 is_autopay, is_subscription, flow_type, exclude_from_budget, exclude_from_reports,
                 include_transfer_in_budget, include_transfer_in_reports, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -3170,6 +3175,7 @@ def api_create_bill(payload: BillCreatePayload):
                 max(1, int(payload.interval_count)),
                 anchor,
                 json.dumps(custom_list),
+                custom_repeat,
                 json.dumps(monthly_days_list),
                 payload.category_id,
                 payload.account_id,
@@ -3242,6 +3248,16 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             if payload.custom_dates is not None
             else (existing["custom_dates"] or "[]")
         )
+        raw_repeat = (
+            payload.custom_dates_repeat
+            if payload.custom_dates_repeat is not None
+            else (existing["custom_dates_repeat"] if "custom_dates_repeat" in existing.keys() else "none")
+        )
+        custom_dates_repeat = (
+            str(raw_repeat or "none").strip().lower()
+            if str(raw_repeat or "none").strip().lower() in ("none", "yearly", "monthly")
+            else "none"
+        )
         category_id = None if payload.clear_category else (
             payload.category_id if payload.category_id is not None else existing["category_id"]
         )
@@ -3310,7 +3326,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             """
             UPDATE bills
             SET name = ?, expected_amount = ?, due_day = ?, monthly_days = ?, frequency = ?, interval_count = ?,
-                anchor_date = ?, custom_dates = ?, category_id = ?, account_id = ?,
+                anchor_date = ?, custom_dates = ?, custom_dates_repeat = ?, category_id = ?, account_id = ?,
                 transfer_account_id = ?, match_merchant_regex = ?, min_amount = ?, max_amount = ?,
                 exclude_merchant_contains = ?, auto_mark_reviewed = ?, is_autopay = ?, is_subscription = ?,
                 flow_type = ?, exclude_from_budget = ?, exclude_from_reports = ?,
@@ -3327,6 +3343,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 interval_count,
                 anchor_date,
                 custom_dates_json,
+                custom_dates_repeat,
                 category_id,
                 account_id,
                 transfer_account_id,
