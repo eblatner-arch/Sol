@@ -6118,3 +6118,236 @@ def test_depository_prefers_available_balance_credit_stays_current(
         assert hist["snapshots"][0]["current_balance"] == 14777.94
 
 
+def test_stuck_pending_csv_cutoff_in_place_reconcile_and_tombstone_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Reproduces and verifies the fix for stuck `Pending` transactions:
+    1. CSV-imported `is_pending = 1` rows dated BEFORE `sync_start_date` (e.g. Nov 27-29 with
+       cutoff Nov 30) resolve to `is_pending = 0` IN PLACE when Plaid's posted rows arrive,
+       while posted historical rows before `sync_start_date` remain skipped.
+    2. In-place pending->posted update preserves primary key `id`, `transfer_peer_tx_id`
+       (`±$4,000.00` linked transfer), `category_id`, `merchant_clean`, and `is_reviewed = 1`,
+       without colliding with `TxMatcher`.
+    3. Multiple pending charges at the same merchant on the same card (`Rover -$45.00` and
+       `Rover -$194.25`) both resolve cleanly via exact-cent priority matching.
+    4. `POST /api/accounts/{id}/clear-deleted-tombstones` resets `institutions.sync_cursor = NULL`
+       so unblocked transactions re-sync on cursor replay without duplicating older history.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.main import app
+    from sol.backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+
+    db_file = str(tmp_path / "stuck_pending.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-boa-pending", key_file)
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, name, logo_base64, encrypted_credentials, sync_cursor, status)
+                VALUES ('plaid', 'item_boa_pend', 'Bank of America', 'stub', ?, 'stale_tip_cursor', 'ok')
+                """,
+                (enc,),
+            ).lastrowid
+        )
+        chk_id = int(
+            conn.execute(
+                """
+                INSERT INTO accounts (institution_id, external_account_id, name, mask, account_type, sync_cadence, sync_start_date)
+                VALUES (?, 'boa_chk_3145', 'BOA Checking', '3145', 'checking', 'daily', '2026-11-30')
+                """,
+                (inst_id,),
+            ).lastrowid
+        )
+        ccr_id = int(
+            conn.execute(
+                """
+                INSERT INTO accounts (institution_id, external_account_id, name, mask, account_type, sync_cadence, sync_start_date)
+                VALUES (?, 'boa_ccr_8229', 'BOA CCR Online Shopping', '8229', 'credit', 'daily', '2026-11-30')
+                """,
+                (inst_id,),
+            ).lastrowid
+        )
+        prm_id = int(
+            conn.execute(
+                """
+                INSERT INTO accounts (institution_id, external_account_id, name, mask, account_type, sync_cadence, sync_start_date)
+                VALUES (?, 'boa_prm_8623', 'BOA Premium Rewards', '8623', 'credit', 'daily', '2026-11-30')
+                """,
+                (inst_id,),
+            ).lastrowid
+        )
+
+        grp_id = int(
+            conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Pets & Food', 'expense', 'flex')").lastrowid
+        )
+        cat_rover = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Pets & Food', 'Rover', 'flex')",
+                (grp_id,),
+            ).lastrowid
+        )
+        cat_food = int(
+            conn.execute(
+                "INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Pets & Food', 'Restaurants', 'flex')",
+                (grp_id,),
+            ).lastrowid
+        )
+
+        # Seed CSV-imported Pending rows before cutoff (Nov 27-29), including linked ±$4,000 transfer & two Rover charges
+        xfer_out_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean,
+                    is_pending, is_reviewed, is_transfer, transfer_account_id
+                ) VALUES (?, 'csv_boa_xfer_out', '2026-11-29', -4000.00, 'Bank Of America', 'Bank Of America', 1, 1, 1, ?)
+                """,
+                (chk_id, prm_id),
+            ).lastrowid
+        )
+        xfer_in_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean,
+                    is_pending, is_reviewed, is_transfer, transfer_account_id, transfer_peer_tx_id
+                ) VALUES (?, 'csv_boa_xfer_in', '2026-11-29', 4000.00, 'Bank Of America', 'Bank Of America', 1, 1, 1, ?, ?)
+                """,
+                (prm_id, chk_id, xfer_out_id),
+            ).lastrowid
+        )
+        conn.execute("UPDATE transactions SET transfer_peer_tx_id = ? WHERE id = ?", (xfer_in_id, xfer_out_id))
+
+        # Simplifi transfer with different merchant text from Plaid ('Bank Of America' vs 'FIDELITY BROKERAGE')
+        boa_4108_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean,
+                    is_pending, is_reviewed, is_transfer
+                ) VALUES (?, 'csv_boa_4108', '2026-11-28', 4108.28, 'Bank Of America', 'Bank Of America', 1, 1, 1)
+                """,
+                (chk_id,),
+            ).lastrowid
+        )
+        # LongHorn on Nov 27 (before Nov 30 cutoff)
+        lh_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean,
+                    category_id, is_pending, is_reviewed
+                ) VALUES (?, 'csv_lh_27', '2026-11-27', -63.13, 'LongHorn Steakhouse', 'LongHorn Steakhouse', ?, 1, 1)
+                """,
+                (prm_id, cat_food),
+            ).lastrowid
+        )
+        # Two Rover pending rows on the same card (-194.25 and -45.00)
+        rov1_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean,
+                    category_id, is_pending, is_reviewed
+                ) VALUES (?, 'csv_rov_194', '2026-11-29', -194.25, 'Rover', 'Rover', ?, 1, 1)
+                """,
+                (ccr_id, cat_rover),
+            ).lastrowid
+        )
+        rov2_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean,
+                    category_id, is_pending, is_reviewed
+                ) VALUES (?, 'csv_rov_45', '2026-11-29', -45.00, 'Rover', 'Rover', ?, 1, 1)
+                """,
+                (ccr_id, cat_rover),
+            ).lastrowid
+        )
+        # Tombstone one Plaid ID on BOA CCR so we can test Reset Blocked Transactions
+        conn.execute(
+            "INSERT INTO deleted_external_tx_ids (external_tx_id, account_id) VALUES ('plaid_wendys_1694', ?)",
+            (ccr_id,),
+        )
+
+    # Clear tombstones via API -> must clear deleted_external_tx_ids AND reset institutions.sync_cursor to NULL
+    with TestClient(app) as client:
+        clr = client.post(f"/api/accounts/{ccr_id}/clear-deleted-tombstones")
+        assert clr.status_code == 200
+        assert clr.json()["cleared"] == 1
+
+    with get_db(db_file) as conn:
+        assert conn.execute("SELECT sync_cursor FROM institutions WHERE id = ?", (inst_id,)).fetchone()[0] is None
+
+        seen_cursors: List[Optional[str]] = []
+
+        class _ReplayProvider(SyncProvider):
+            def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+                seen_cursors.append(sync_cursor)
+                return ProviderSyncResult(
+                    accounts=[
+                        NormalizedAccount("boa_chk_3145", "BOA Checking", None, "3145", "checking", 10055.95, 14777.94),
+                        NormalizedAccount("boa_ccr_8229", "BOA CCR Online Shopping", None, "8229", "credit", -2594.96, 3905.04, 6500.0),
+                        NormalizedAccount("boa_prm_8623", "BOA Premium Rewards", None, "8623", "credit", -3102.15, 6197.85, 9300.0),
+                    ],
+                    added=[
+                        NormalizedTransaction("plaid_xfer_out_4k", "boa_chk_3145", "2026-11-29", -4000.00, "Online Banking payment to CRD 8623", is_pending=False),
+                        NormalizedTransaction("plaid_xfer_in_4k", "boa_prm_8623", "2026-11-29", 4000.00, "ONLINE PAYMENT FROM CHK 3145", is_pending=False),
+                        NormalizedTransaction("plaid_4108", "boa_chk_3145", "2026-11-28", 4108.28, "DES:ACH DEPOSIT ID:9912", is_pending=False),
+                        NormalizedTransaction("plaid_lh_6313", "boa_prm_8623", "2026-11-29", -63.13, "LONGHORN STEAKHOUSE #5412", "LongHorn Steakhouse", is_pending=False),
+                        NormalizedTransaction("plaid_rov_194", "boa_ccr_8229", "2026-11-30", -194.25, "ROVER.COM", "Rover", is_pending=False),
+                        NormalizedTransaction("plaid_rov_45", "boa_ccr_8229", "2026-11-30", -45.00, "ROVER.COM", "Rover", is_pending=False),
+                        NormalizedTransaction("plaid_wendys_1694", "boa_ccr_8229", "2026-11-30", -16.94, "WENDYS #0412", "Wendy's", is_pending=False),
+                        # Old historical posted transactions from October/2025 -> MUST be skipped by cutoff / replay guard!
+                        NormalizedTransaction("plaid_old_oct_1", "boa_chk_3145", "2026-10-12", -88.00, "OLD UTILITY BILL", is_pending=False),
+                        NormalizedTransaction("plaid_old_2025", "boa_prm_8623", "2025-08-04", -120.00, "OLD HOTEL", is_pending=False),
+                    ],
+                    next_cursor="fresh_reconciled_cursor",
+                    status="ok",
+                )
+
+        res = sync_single_institution(
+            conn,
+            inst_id,
+            provider=_ReplayProvider(),
+            today=date(2026, 12, 2),
+            force_write=True,
+            reset_cursor=True,
+            reconcile_only_recent_days=14,
+            unblocked_ext_ids={"plaid_wendys_1694"},
+        )
+        assert seen_cursors == [None]
+        assert res["status"] == "ok"
+        assert res["pending_resolved"] == 6
+        assert res["tx_skipped_cutoff"] == 2
+
+        # Every single pre-existing pending row must now be is_pending == 0 with SAME id & preserved user metadata!
+        for orig_id in (xfer_out_id, xfer_in_id, boa_4108_id, lh_id, rov1_id, rov2_id):
+            row = conn.execute("SELECT * FROM transactions WHERE id = ?", (orig_id,)).fetchone()
+            assert row is not None
+            assert row["is_pending"] == 0
+            assert row["is_reviewed"] == 1
+
+        # Linked transfer peer IDs must still point to each other!
+        xo = conn.execute("SELECT transfer_peer_tx_id FROM transactions WHERE id = ?", (xfer_out_id,)).fetchone()
+        xi = conn.execute("SELECT transfer_peer_tx_id FROM transactions WHERE id = ?", (xfer_in_id,)).fetchone()
+        assert xo["transfer_peer_tx_id"] == xfer_in_id
+        assert xi["transfer_peer_tx_id"] == xfer_out_id
+
+        # Categories preserved on Rover & LongHorn, unblocked Wendy's imported, and old Oct/2025 skipped
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (rov1_id,)).fetchone()[0] == cat_rover
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (rov2_id,)).fetchone()[0] == cat_rover
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (lh_id,)).fetchone()[0] == cat_food
+        assert conn.execute("SELECT 1 FROM transactions WHERE external_tx_id = 'plaid_wendys_1694'").fetchone() is not None
+        assert conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 7
+
+
+

@@ -369,28 +369,33 @@ export default function SettingsView({
     }
   }
 
-  async function handleRunSync(institutionId = null) {
+  async function handleRunSync(institutionId = null, { resetCursor = false } = {}) {
     setSyncing(true);
     try {
       const isSyncAll = institutionId === null;
       const res = await api.runSync({
         institution_id: institutionId,
         daily_only: isSyncAll,
-        force_write: !isSyncAll,
+        force_write: !isSyncAll || resetCursor,
+        reset_cursor: resetCursor,
       });
       const results = res?.results || [];
       const syncedCount = results.filter((r) => r.status === 'ok').length;
       const skippedCount = results.filter((r) => r.status === 'skipped_cadence').length;
+      const pendingResolved = results.reduce((sum, r) => sum + Number(r.pending_resolved || 0), 0);
+      const pendingSuffix = pendingResolved > 0 ? ` · ${pendingResolved} pending resolved` : '';
       if (isSyncAll) {
         if (syncedCount === 0 && skippedCount > 0) {
           notify(`Skipped ${skippedCount} non-daily bank${skippedCount === 1 ? '' : 's'} (no daily accounts to sync)`);
         } else if (skippedCount > 0) {
-          notify(`Synced ${syncedCount} daily bank${syncedCount === 1 ? '' : 's'} · skipped ${skippedCount} non-daily`);
+          notify(`Synced ${syncedCount} daily bank${syncedCount === 1 ? '' : 's'} · skipped ${skippedCount} non-daily${pendingSuffix}`);
         } else {
-          notify(`Synced ${syncedCount} daily bank${syncedCount === 1 ? '' : 's'} cleanly`);
+          notify(`Synced ${syncedCount} daily bank${syncedCount === 1 ? '' : 's'} cleanly${pendingSuffix}`);
         }
+      } else if (resetCursor) {
+        notify(`Reconciled bank cleanly${pendingSuffix}`);
       } else {
-        notify('Sync completed cleanly');
+        notify(`Sync completed cleanly${pendingSuffix}`);
       }
       await loadSettingsData();
       if (onDataChanged) onDataChanged();
@@ -619,14 +624,19 @@ export default function SettingsView({
   async function handleClearTombstones(acct) {
     const ok = await confirm({
       title: 'Reset Blocked Plaid Transactions?',
-      message: `Allow Plaid to re-import ${acct.dismissed_tx_count} previously deleted transaction(s) for "${acct.name}"?`,
-      confirmLabel: 'Reset',
+      message: `Allow Plaid to re-import ${acct.dismissed_tx_count} previously deleted transaction(s) for "${acct.name}" and reconcile now?`,
+      confirmLabel: 'Reset & Re-sync',
       danger: false,
     });
     if (!ok) return;
     try {
       const res = await api.clearAccountTombstones(acct.id);
-      notify(`Cleared ${res.cleared} blocked Plaid transaction(s) for "${acct.name}"`);
+      const rec = res?.reconciled;
+      const extra = rec && rec.status === 'ok'
+        ? ` · re-synced (${rec.tx_added || 0} added, ${rec.pending_resolved || 0} pending resolved)`
+        : '';
+      notify(`Cleared ${res.cleared} blocked Plaid transaction(s) for "${acct.name}"${extra}`);
+      await loadSettingsData();
       if (onDataChanged) onDataChanged();
     } catch (err) {
       notify(err.message);
@@ -1119,10 +1129,22 @@ export default function SettingsView({
                           <button
                             type="button"
                             className="btn btn-subtle btn-sm"
+                            disabled={syncing}
                             onClick={() => handleRunSync(inst.id)}
                           >
                             Sync
                           </button>
+                          {(inst.product_scope || 'transactions') === 'transactions' && (
+                            <button
+                              type="button"
+                              className="btn btn-subtle btn-sm"
+                              disabled={syncing}
+                              title="Replay free Plaid /transactions/sync cursor ($0) to resolve stuck Pending or unblocked transactions"
+                              onClick={() => handleRunSync(inst.id, { resetCursor: true })}
+                            >
+                              Reconcile
+                            </button>
+                          )}
                           {(slots.unlimited || isSim) && (
                             <button
                               type="button"

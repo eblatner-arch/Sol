@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.36.7
+
+- **Fix Stuck `Pending` Transactions & Blocked-Transaction Resets:**
+  - **Pre-Cutoff Pending → Posted Resolution:** `sync_start_date` (*Ignore Plaid Before*) no longer blocks Plaid's posted update for transactions that were already imported as `Pending` on or before the cutoff date (while still skipping posted older history).
+  - **In-Place Pending → Posted Updates:** Settling a pending row now updates the existing row **in place** instead of `DELETE` + `INSERT`, preserving its database ID, `⇄ Linked` transfer peers (`transfer_peer_tx_id`), Simplifi/user categories, custom merchant names, notes, and `✓` reviewed state, with exact-cent priority matching when multiple charges exist at the same merchant (e.g. multiple `Rover` charges).
+  - **Reset Blocked Transactions Now Re-Syncs:** Clicking **blocked · Reset** (`POST /api/accounts/{id}/clear-deleted-tombstones`) now resets `sync_cursor` on that Plaid institution and immediately runs a safe `$0` `/transactions/sync` reconciliation replay instead of leaving the cursor past the unblocked transactions.
+  - **Automatic Startup Reconciliation + `Reconcile` Button:** On startup, Sol runs a one-time `$0` `/transactions/sync` cursor replay for any Plaid institution with stuck `Pending` rows (guarded against re-importing old history), adds a **Reconcile** button next to **Sync** in **Settings → Connected Banks**, and logs `pending_resolved` + any remaining `still_pending` rows to HAOS add-on logs.
+
 ## 1.36.6
 
 - **Prefer `available` Balance for Checking & Savings:** Checking and savings accounts now display Plaid's `available_balance` (falling back to `current_balance` when `null`) across Dashboard, Net Worth, Accounts, Settings, Balance History, and Emergency Binder — matching Bank of America's live headline balance immediately while deposits/bills are pending, while preserving raw posted `current_balance` in SQLite. Credit cards, loans, and investments continue to strictly use `current_balance`.

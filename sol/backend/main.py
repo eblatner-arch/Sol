@@ -194,6 +194,69 @@ async def _startup_backfill_institution_logos() -> None:
         pass
 
 
+async def _startup_reconcile_stuck_pending() -> None:
+    """
+    One-time startup reconciliation ($0 free /transactions/sync cursor replay) for any
+    connected Plaid `transactions` institution that has open accounts with stuck `is_pending = 1`
+    rows (e.g. pending rows imported from CSV before `sync_start_date` or orphaned after clearing tombstones).
+    """
+    settings = get_settings()
+    plaid = PlaidProvider(settings=settings)
+    if not settings.sync_enabled or not plaid.is_configured:
+        return
+
+    def _run() -> int:
+        with get_db() as conn:
+            if _get_app_setting(conn, "reconciled_stuck_pending_v1367") == "1":
+                return 0
+            inst_rows = conn.execute(
+                """
+                SELECT DISTINCT i.id, i.external_item_id
+                FROM institutions i
+                JOIN accounts a ON a.institution_id = i.id
+                JOIN transactions t ON t.account_id = a.id
+                WHERE i.provider = 'plaid'
+                  AND COALESCE(i.product_scope, 'transactions') = 'transactions'
+                  AND COALESCE(a.is_closed, 0) = 0
+                  AND t.is_pending = 1
+                ORDER BY i.id ASC
+                """
+            ).fetchall()
+            targets = [
+                int(r["id"])
+                for r in inst_rows
+                if not str(r["external_item_id"] or "").startswith("sim_")
+            ]
+            if not targets:
+                _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
+                return 0
+            all_ok = True
+            resolved_total = 0
+            for inst_id in targets:
+                res = sync_single_institution(
+                    conn,
+                    inst_id,
+                    provider=plaid,
+                    force_write=True,
+                    reset_cursor=True,
+                    reconcile_only_recent_days=14,
+                )
+                if res.get("status") == "ok":
+                    resolved_total += int(res.get("pending_resolved") or 0)
+                else:
+                    all_ok = False
+            if all_ok:
+                _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
+            return resolved_total
+
+    try:
+        resolved = await asyncio.to_thread(_run)
+        if resolved > 0:
+            publish_data_changed(source="plaid_sync", detail="reconcile_pending")
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -212,13 +275,15 @@ async def lifespan(app: FastAPI):
         )
     )
     logo_task = asyncio.create_task(_startup_backfill_institution_logos())
+    reconcile_task = asyncio.create_task(_startup_reconcile_stuck_pending())
     try:
         yield
     finally:
         stop_event.set()
         scheduler_task.cancel()
         logo_task.cancel()
-        for t in (scheduler_task, logo_task):
+        reconcile_task.cancel()
+        for t in (scheduler_task, logo_task, reconcile_task):
             try:
                 await t
             except asyncio.CancelledError:
@@ -227,7 +292,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.3",
+    version="1.36.7",
     lifespan=lifespan,
 )
 
@@ -634,6 +699,7 @@ class SyncRunRequest(BaseModel):
     institution_id: Optional[int] = None
     force_write: bool = False
     daily_only: Optional[bool] = None
+    reset_cursor: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1774,6 +1840,7 @@ def api_disconnect_institution(institution_id: int):
 @app.post("/api/sync/run")
 def api_run_sync(payload: SyncRunRequest):
     err_detail: Optional[str] = None
+    reconcile_days = 30 if payload.reset_cursor else None
     with get_db() as conn:
         try:
             if payload.institution_id is not None:
@@ -1786,13 +1853,17 @@ def api_run_sync(payload: SyncRunRequest):
                         provider=_LocalSimulatedPlaidProvider("followup"),
                         force_write=True,
                         daily_only=single_daily_only,
+                        reset_cursor=payload.reset_cursor,
+                        reconcile_only_recent_days=reconcile_days,
                     )
                     return {"results": [res]}
                 res = sync_single_institution(
                     conn,
                     payload.institution_id,
-                    force_write=payload.force_write,
+                    force_write=payload.force_write or payload.reset_cursor,
                     daily_only=single_daily_only,
+                    reset_cursor=payload.reset_cursor,
+                    reconcile_only_recent_days=reconcile_days,
                 )
                 if res.get("status") == "ok":
                     _upsert_app_setting(conn, "plaid_last_error", "")
@@ -1809,8 +1880,10 @@ def api_run_sync(payload: SyncRunRequest):
                             conn,
                             int(r["id"]),
                             provider=_LocalSimulatedPlaidProvider("followup"),
-                            force_write=payload.force_write,
+                            force_write=payload.force_write or payload.reset_cursor,
                             daily_only=all_daily_only,
+                            reset_cursor=payload.reset_cursor,
+                            reconcile_only_recent_days=reconcile_days,
                         )
                     )
                 else:
@@ -1818,8 +1891,10 @@ def api_run_sync(payload: SyncRunRequest):
                         sync_single_institution(
                             conn,
                             int(r["id"]),
-                            force_write=payload.force_write,
+                            force_write=payload.force_write or payload.reset_cursor,
                             daily_only=all_daily_only,
+                            reset_cursor=payload.reset_cursor,
+                            reconcile_only_recent_days=reconcile_days,
                         )
                     )
             if results and all(r.get("status") in ("ok", "skipped", "skipped_cadence") for r in results):
@@ -2284,9 +2359,52 @@ def api_zillow_refresh_account(account_id: int):
 
 @app.post("/api/accounts/{account_id}/clear-deleted-tombstones")
 def api_clear_account_tombstones(account_id: int):
+    reconciled: Optional[Dict[str, Any]] = None
     with get_db() as conn:
+        unblocked_ids = {
+            str(r["external_tx_id"]).strip()
+            for r in conn.execute(
+                "SELECT external_tx_id FROM deleted_external_tx_ids WHERE account_id = ?",
+                (account_id,),
+            ).fetchall()
+            if (r["external_tx_id"] or "").strip()
+        }
         cleared = clear_deleted_tombstones(conn, account_id=account_id)
-    return {"cleared": cleared}
+        acct_inst = conn.execute(
+            """
+            SELECT i.id AS inst_id, i.provider, i.product_scope, i.external_item_id
+            FROM accounts a
+            JOIN institutions i ON i.id = a.institution_id
+            WHERE a.id = ?
+            """,
+            (account_id,),
+        ).fetchone()
+        if (
+            acct_inst
+            and acct_inst["provider"] == "plaid"
+            and (acct_inst["product_scope"] or "transactions") == "transactions"
+        ):
+            inst_id = int(acct_inst["inst_id"])
+            # Reset incremental cursor so Plaid re-delivers unblocked & newly-posted transactions ($0 free)
+            conn.execute("UPDATE institutions SET sync_cursor = NULL WHERE id = ?", (inst_id,))
+            is_sim = str(acct_inst["external_item_id"] or "").startswith("sim_")
+            plaid = PlaidProvider()
+            if not is_sim and plaid.is_configured:
+                try:
+                    reconciled = sync_single_institution(
+                        conn,
+                        inst_id,
+                        provider=plaid,
+                        force_write=True,
+                        reset_cursor=True,
+                        reconcile_only_recent_days=14,
+                        unblocked_ext_ids=unblocked_ids or None,
+                    )
+                except Exception:
+                    reconciled = None
+    if cleared > 0 or reconciled:
+        publish_data_changed(source="plaid_sync", detail="clear_tombstones")
+    return {"cleared": cleared, "reconciled": reconciled}
 
 
 class AccountClosePayload(BaseModel):

@@ -357,6 +357,116 @@ def refresh_all_institution_logos(
     return {"checked": len(rows), "updated": updated}
 
 
+def _lookup_tx_by_ext_or_alias(conn: sqlite3.Connection, ext_id: Optional[str]) -> Optional[sqlite3.Row]:
+    clean_ext = (ext_id or "").strip()
+    if not clean_ext:
+        return None
+    row = conn.execute(
+        "SELECT * FROM transactions WHERE external_tx_id = ?",
+        (clean_ext,),
+    ).fetchone()
+    if row:
+        return row
+    alias_tx_id = lookup_alias(conn, clean_ext)
+    if alias_tx_id is not None:
+        return conn.execute("SELECT * FROM transactions WHERE id = ?", (alias_tx_id,)).fetchone()
+    return None
+
+
+def _find_smart_pending_match(
+    conn: sqlite3.Connection,
+    account_id: int,
+    ntx: NormalizedTransaction,
+    claimed_ids: Optional[set[int]] = None,
+) -> Optional[sqlite3.Row]:
+    """
+    Matches an incoming posted provider transaction against an existing `is_pending = 1` row
+    on the same account (within ±7 days), handling:
+      1. Exact cent match + similar merchant / normalized fingerprint (closest date wins, safe even with multiple charges).
+      2. Unique exact cent match on the same account within ±7d when no unclaimed posted CSV/manual row conflicts
+         (handles Simplifi/CSV merchant renames such as 'Bank Of America' vs Plaid 'ONLINE TRANSFER...').
+      3. Tip / hold tolerance (up to 35% or $25 under $75) + similar merchant when uniquely matched.
+    """
+    if ntx.is_pending:
+        return None
+    excluded = claimed_ids or set()
+    pend_cands = [
+        r
+        for r in conn.execute(
+            """
+            SELECT *
+            FROM transactions
+            WHERE account_id = ?
+              AND is_pending = 1
+              AND COALESCE(is_split_parent, 0) = 0
+              AND ((amount < 0 AND ? < 0) OR (amount > 0 AND ? > 0))
+              AND ABS(julianday(tx_date) - julianday(?)) <= 7
+            ORDER BY ABS(julianday(tx_date) - julianday(?)) ASC, id ASC
+            """,
+            (account_id, float(ntx.amount), float(ntx.amount), ntx.tx_date, ntx.tx_date),
+        ).fetchall()
+        if int(r["id"]) not in excluded
+    ]
+    if not pend_cands:
+        return None
+
+    in_abs = abs(float(ntx.amount))
+    in_fp = normalize_merchant_fingerprint(ntx.merchant_clean or ntx.merchant_raw)
+    ntx_texts = [ntx.merchant_clean, ntx.merchant_raw, ntx.counterparty_name]
+
+    exact_sim: List[sqlite3.Row] = []
+    exact_any: List[sqlite3.Row] = []
+    tip_sim: List[sqlite3.Row] = []
+
+    for pc in pend_cands:
+        pend_abs = abs(float(pc["amount"]))
+        is_exact = abs(in_abs - pend_abs) < 0.005
+        pc_fp = normalize_merchant_fingerprint(pc["merchant_clean"] or pc["merchant_raw"])
+        sim = merchants_similar(
+            [pc["merchant_clean"], pc["merchant_raw"]],
+            ntx_texts,
+        ) or (bool(in_fp) and in_fp == pc_fp)
+
+        if is_exact:
+            exact_any.append(pc)
+            if sim:
+                exact_sim.append(pc)
+        if sim:
+            tol = max(pend_abs * 0.35, 25.0 if pend_abs < 75.0 else 0.0)
+            if abs(in_abs - pend_abs) <= tol:
+                tip_sim.append(pc)
+
+    if exact_sim:
+        return exact_sim[0]
+
+    if len(exact_any) == 1:
+        # Ensure we don't steal a transaction that clearly belongs to an unclaimed posted row of the exact same amount
+        posted_same_amt = conn.execute(
+            """
+            SELECT id, merchant_clean, merchant_raw
+            FROM transactions
+            WHERE account_id = ?
+              AND is_pending = 0
+              AND COALESCE(is_split_parent, 0) = 0
+              AND ABS(amount - ?) < 0.005
+              AND ABS(julianday(tx_date) - julianday(?)) <= 7
+            """,
+            (account_id, float(ntx.amount), ntx.tx_date),
+        ).fetchall()
+        has_posted_conflict = any(
+            int(pr["id"]) not in excluded
+            and merchants_similar([pr["merchant_clean"], pr["merchant_raw"]], ntx_texts)
+            for pr in posted_same_amt
+        )
+        if not has_posted_conflict:
+            return exact_any[0]
+
+    if len(tip_sim) == 1:
+        return tip_sim[0]
+
+    return None
+
+
 def _upsert_synced_transaction(
     conn: sqlite3.Connection,
     account_id: int,
@@ -368,100 +478,232 @@ def _upsert_synced_transaction(
     cat_lookup: Optional[List[Dict[str, Any]]] = None,
     open_accounts: Optional[List[Dict[str, Any]]] = None,
     learned_merchant_map: Optional[Dict[str, str]] = None,
+    quiet_unchanged: bool = False,
+    suppress_insert: bool = False,
+    fallback_exact_amount_csv_match: bool = False,
+    resolved_pending_out: Optional[List[str]] = None,
 ) -> str:
     """
     Inserts or updates a provider transaction without duplicating existing CSV/manual rows:
-    - Preserves user edits & aliases when pending transactions post (including tip/amount adjustments).
+    - Updates pending rows IN PLACE when posted (preserving ID, transfer links, categories, notes, & review state).
     - Recognizes transactions via exact external_tx_id OR transaction_aliases.
-    - Fuzzy-matches against existing CSV/manual transactions (same account, exact amount, ±4d)
+    - Fuzzy-matches against existing CSV/manual transactions (same account, exact amount, ±7d)
       and links Plaid's external_tx_id to the existing row while preserving user edits.
-    Returns 'added' | 'modified' | 'matched_existing' | 'unchanged'.
+    Returns 'added' | 'modified' | 'matched_existing' | 'unchanged' | 'skipped_replay_old'.
     """
-    inherited: Dict[str, Any] = {}
-    inherited_aliases: List[str] = []
+    from .dedup_service import merge_transactions, source_kind
 
-    def _inherit_pending_row(pend_row: sqlite3.Row) -> None:
-        nonlocal inherited, inherited_aliases
-        inherited = {
-            "merchant_clean": pend_row["merchant_clean"],
-            "category_id": pend_row["category_id"],
-            "is_bill": pend_row["is_bill"],
-            "bill_id": pend_row["bill_id"],
-            "is_transfer": pend_row["is_transfer"],
-            "transfer_account_id": pend_row["transfer_account_id"],
-            "transfer_unlinked": pend_row["transfer_unlinked"],
-            "is_hidden": pend_row["is_hidden"],
-            "exclude_from_budget": pend_row["exclude_from_budget"],
-            "exclude_from_reports": pend_row["exclude_from_reports"],
-            "include_transfer_in_budget": pend_row["include_transfer_in_budget"],
-            "include_transfer_in_reports": pend_row["include_transfer_in_reports"],
-            "is_reviewed": pend_row["is_reviewed"],
-            "tags": pend_row["tags"],
-            "notes": pend_row["notes"],
+    active_matcher = matcher or TxMatcher(
+        conn, account_ids=[account_id], allowed_sources={"csv", "manual"}, window_days=7
+    )
+
+    def _record_resolved(label_date: str, label_merchant: Optional[str], label_amt: float) -> None:
+        if resolved_pending_out is not None:
+            resolved_pending_out.append(f"{label_date} {(label_merchant or 'Tx')[:28]} {label_amt:+.2f}")
+
+    existing = _lookup_tx_by_ext_or_alias(conn, ntx.external_tx_id)
+    pending_row = (
+        _lookup_tx_by_ext_or_alias(conn, ntx.pending_external_tx_id)
+        if ntx.pending_external_tx_id
+        else None
+    )
+    if pending_row is not None and int(pending_row["account_id"]) != int(account_id):
+        pending_row = None
+
+    if pending_row is None and existing is None and not ntx.is_pending:
+        pending_row = _find_smart_pending_match(
+            conn, account_id, ntx, claimed_ids=active_matcher.claimed
+        )
+
+    # If both a posted existing row AND a separate pending row matched, merge the pending row's edits onto existing
+    if existing is not None and pending_row is not None and int(existing["id"]) != int(pending_row["id"]):
+        was_pend = int(pending_row["is_pending"] or 0) == 1
+        active_matcher.claim(int(pending_row["id"]))
+        merge_transactions(conn, int(existing["id"]), int(pending_row["id"]))
+        if was_pend and not ntx.is_pending:
+            _record_resolved(ntx.tx_date, pending_row["merchant_clean"] or ntx.merchant_clean, ntx.amount)
+        existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(existing["id"]),)).fetchone()
+        pending_row = None
+
+    # In-place Pending -> Posted transition (never DELETE pend_row so transfer_peer_tx_id & aliases stay intact!)
+    if pending_row is not None and existing is None:
+        pid = int(pending_row["id"])
+        active_matcher.claim(pid)
+        was_pending = int(pending_row["is_pending"] or 0) == 1
+        old_ext_id = (pending_row["external_tx_id"] or "").strip()
+        is_reviewed = bool(int(pending_row["is_reviewed"] or 0))
+        has_custom_merchant = bool(
+            (pending_row["merchant_clean"] or "").strip()
+            and pending_row["merchant_clean"] != pending_row["merchant_raw"]
+        )
+
+        upd_fields: Dict[str, Any] = {
+            "merchant_clean": (
+                pending_row["merchant_clean"]
+                if (is_reviewed or has_custom_merchant)
+                else (ntx.merchant_clean or pending_row["merchant_clean"] or ntx.merchant_raw)
+            ),
+            "category_id": pending_row["category_id"],
+            "is_bill": pending_row["is_bill"],
+            "bill_id": pending_row["bill_id"],
+            "is_transfer": pending_row["is_transfer"],
+            "transfer_account_id": pending_row["transfer_account_id"],
+            "is_hidden": pending_row["is_hidden"],
+            "exclude_from_budget": pending_row["exclude_from_budget"],
+            "exclude_from_reports": pending_row["exclude_from_reports"],
+            "include_transfer_in_budget": pending_row["include_transfer_in_budget"],
+            "include_transfer_in_reports": pending_row["include_transfer_in_reports"],
+            "is_reviewed": pending_row["is_reviewed"],
+            "tags": pending_row["tags"] or "",
         }
-        inherited_aliases = [
-            r["alias"]
-            for r in conn.execute(
-                "SELECT alias FROM transaction_aliases WHERE transaction_id = ?",
-                (pend_row["id"],),
-            ).fetchall()
-        ]
-        if pend_row["external_tx_id"] and pend_row["external_tx_id"] != ntx.external_tx_id:
-            inherited_aliases.append(pend_row["external_tx_id"])
-        conn.execute("DELETE FROM transactions WHERE id = ?", (pend_row["id"],))
 
-    if ntx.pending_external_tx_id:
-        pending_row = conn.execute(
-            "SELECT * FROM transactions WHERE external_tx_id = ?",
-            (ntx.pending_external_tx_id,),
-        ).fetchone()
-        if pending_row:
-            _inherit_pending_row(pending_row)
+        if not pending_row["category_id"] and not pending_row["bill_id"] and not is_reviewed:
+            cand = {
+                "account_id": account_id,
+                "external_tx_id": ntx.external_tx_id,
+                "pending_external_tx_id": ntx.pending_external_tx_id,
+                "tx_date": ntx.tx_date,
+                "amount": ntx.amount,
+                "merchant_raw": ntx.merchant_raw,
+                "merchant_clean": upd_fields["merchant_clean"],
+                "category_id": None,
+                "is_bill": pending_row["is_bill"] or 0,
+                "bill_id": None,
+                "is_transfer": pending_row["is_transfer"] or 0,
+                "transfer_account_id": pending_row["transfer_account_id"],
+                "transfer_unlinked": pending_row["transfer_unlinked"] or 0,
+                "is_hidden": pending_row["is_hidden"] or 0,
+                "exclude_from_budget": pending_row["exclude_from_budget"] or 0,
+                "exclude_from_reports": pending_row["exclude_from_reports"] or 0,
+                "include_transfer_in_budget": pending_row["include_transfer_in_budget"] or 0,
+                "include_transfer_in_reports": pending_row["include_transfer_in_reports"] or 0,
+                "is_reviewed": 0,
+                "tags": upd_fields["tags"],
+                "notes": pending_row["notes"] or "",
+                "counterparty_name": ntx.counterparty_name,
+                "payment_channel": ntx.payment_channel,
+                "raw_payload": ntx.raw_payload,
+            }
+            enriched = evaluate_transaction_enrichment(
+                conn,
+                cand,
+                rules=rules,
+                bills=bills,
+                category_buckets=category_buckets,
+                cat_lookup=cat_lookup,
+                open_accounts=open_accounts,
+                learned_merchant_map=learned_merchant_map,
+            )
+            for k in (
+                "merchant_clean",
+                "category_id",
+                "is_bill",
+                "bill_id",
+                "is_transfer",
+                "transfer_account_id",
+                "is_hidden",
+                "exclude_from_budget",
+                "exclude_from_reports",
+                "include_transfer_in_budget",
+                "include_transfer_in_reports",
+                "is_reviewed",
+                "tags",
+            ):
+                upd_fields[k] = enriched[k]
 
-    existing = conn.execute(
-        "SELECT * FROM transactions WHERE external_tx_id = ?",
-        (ntx.external_tx_id,),
-    ).fetchone()
-    if not existing:
-        alias_tx_id = lookup_alias(conn, ntx.external_tx_id)
-        if alias_tx_id is not None:
-            existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (alias_tx_id,)).fetchone()
-
-    # Smart Pending -> Posted match even when Plaid omits pending_transaction_id or a tip changed the amount
-    if not existing and not inherited and not ntx.is_pending:
-        pend_cands = conn.execute(
+        conn.execute(
             """
-            SELECT *
-            FROM transactions
-            WHERE account_id = ?
-              AND is_pending = 1
-              AND COALESCE(is_split_parent, 0) = 0
-              AND ((amount < 0 AND ? < 0) OR (amount > 0 AND ? > 0))
-              AND ABS(julianday(tx_date) - julianday(?)) <= 5
-            ORDER BY tx_date DESC, id DESC
+            UPDATE transactions
+            SET external_tx_id = ?,
+                pending_external_tx_id = COALESCE(?, pending_external_tx_id),
+                tx_date = ?,
+                amount = ?,
+                is_pending = ?,
+                merchant_raw = ?,
+                merchant_clean = ?,
+                category_id = ?,
+                is_bill = ?,
+                bill_id = ?,
+                is_transfer = ?,
+                transfer_account_id = ?,
+                is_hidden = ?,
+                exclude_from_budget = ?,
+                exclude_from_reports = ?,
+                include_transfer_in_budget = ?,
+                include_transfer_in_reports = ?,
+                is_reviewed = ?,
+                tags = ?,
+                merchant_logo_url = COALESCE(?, merchant_logo_url),
+                merchant_website = COALESCE(?, merchant_website),
+                counterparty_name = COALESCE(?, counterparty_name),
+                payment_channel = COALESCE(?, payment_channel),
+                raw_payload = ?
+            WHERE id = ?
             """,
-            (account_id, float(ntx.amount), float(ntx.amount), ntx.tx_date),
-        ).fetchall()
-        in_abs = abs(float(ntx.amount))
-        in_fp = normalize_merchant_fingerprint(ntx.merchant_clean or ntx.merchant_raw)
-        matched_pend: List[sqlite3.Row] = []
-        for pc in pend_cands:
-            pend_abs = abs(float(pc["amount"]))
-            tol = max(pend_abs * 0.35, 25.0 if pend_abs < 75.0 else 0.0)
-            if abs(in_abs - pend_abs) > tol:
-                continue
-            pc_fp = normalize_merchant_fingerprint(pc["merchant_clean"] or pc["merchant_raw"])
-            sim = merchants_similar(
-                [pc["merchant_clean"], pc["merchant_raw"]],
-                [ntx.merchant_clean, ntx.merchant_raw],
-            ) or (bool(in_fp) and in_fp == pc_fp)
-            if sim:
-                matched_pend.append(pc)
-        if len(matched_pend) == 1:
-            _inherit_pending_row(matched_pend[0])
+            (
+                ntx.external_tx_id,
+                ntx.pending_external_tx_id,
+                ntx.tx_date,
+                ntx.amount,
+                1 if ntx.is_pending else 0,
+                ntx.merchant_raw,
+                upd_fields["merchant_clean"],
+                upd_fields["category_id"],
+                upd_fields["is_bill"],
+                upd_fields["bill_id"],
+                upd_fields["is_transfer"],
+                upd_fields["transfer_account_id"],
+                upd_fields["is_hidden"],
+                upd_fields["exclude_from_budget"],
+                upd_fields["exclude_from_reports"],
+                upd_fields["include_transfer_in_budget"],
+                upd_fields["include_transfer_in_reports"],
+                upd_fields["is_reviewed"],
+                upd_fields["tags"],
+                ntx.merchant_logo_url,
+                ntx.merchant_website,
+                ntx.counterparty_name,
+                ntx.payment_channel,
+                ntx.raw_payload,
+                pid,
+            ),
+        )
+        if old_ext_id and old_ext_id != ntx.external_tx_id:
+            add_alias(conn, old_ext_id, pid)
+        if was_pending and not ntx.is_pending:
+            _record_resolved(ntx.tx_date, upd_fields["merchant_clean"], ntx.amount)
+        return "added"
 
     if existing:
-        # Update date, amount, pending flag, raw_payload without clobbering user category/notes edits
+        eid = int(existing["id"])
+        active_matcher.claim(eid)
+        was_pending = int(existing["is_pending"] or 0) == 1
+
+        # If an orphaned CSV/manual pending row also exists for this now-posted transaction, merge it cleanly
+        if not ntx.is_pending:
+            orphan_pend = _find_smart_pending_match(
+                conn, account_id, ntx, claimed_ids=active_matcher.claimed | {eid}
+            )
+            if orphan_pend is not None and source_kind(orphan_pend["external_tx_id"]) in ("csv", "manual"):
+                active_matcher.claim(int(orphan_pend["id"]))
+                merge_transactions(conn, eid, int(orphan_pend["id"]))
+                _record_resolved(
+                    ntx.tx_date,
+                    orphan_pend["merchant_clean"] or existing["merchant_clean"] or ntx.merchant_clean,
+                    ntx.amount,
+                )
+                existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (eid,)).fetchone() or existing
+
+        new_is_pending = 1 if ntx.is_pending else 0
+        unchanged_core = (
+            existing["tx_date"] == ntx.tx_date
+            and round(float(existing["amount"]), 2) == round(float(ntx.amount), 2)
+            and int(existing["is_pending"] or 0) == new_is_pending
+        )
+        # Preserve manually reviewed date on already-posted rows while always updating pending->posted
+        keep_reviewed_date = bool(int(existing["is_reviewed"] or 0)) and not was_pending
+        effective_date = existing["tx_date"] if keep_reviewed_date else ntx.tx_date
+
         conn.execute(
             """
             UPDATE transactions
@@ -477,37 +719,66 @@ def _upsert_synced_transaction(
             WHERE id = ?
             """,
             (
-                ntx.tx_date,
+                effective_date,
                 ntx.amount,
-                1 if ntx.is_pending else 0,
+                new_is_pending,
                 ntx.merchant_raw,
                 ntx.merchant_logo_url,
                 ntx.merchant_website,
                 ntx.counterparty_name,
                 ntx.payment_channel,
                 ntx.raw_payload,
-                existing["id"],
+                eid,
             ),
         )
-        for al in inherited_aliases:
-            add_alias(conn, al, int(existing["id"]))
+        if was_pending and not ntx.is_pending:
+            _record_resolved(effective_date, existing["merchant_clean"] or ntx.merchant_clean, ntx.amount)
+        if quiet_unchanged and unchanged_core:
+            return "unchanged"
         return "modified"
 
     # Cross-source fuzzy match against pre-existing CSV / manual rows in the same account
-    active_matcher = matcher or TxMatcher(conn, account_ids=[account_id], allowed_sources={"csv", "manual"})
     matched_existing = active_matcher.match(
         account_id=account_id,
         tx_date=ntx.tx_date,
         amount=ntx.amount,
-        merchant_texts=[ntx.merchant_clean, ntx.merchant_raw],
+        merchant_texts=[ntx.merchant_clean, ntx.merchant_raw, ntx.counterparty_name],
         incoming_ext_id=ntx.external_tx_id,
     )
+    if matched_existing is None and fallback_exact_amount_csv_match:
+        # During cursor replay, avoid duplicating a CSV/manual row whose merchant was renamed in Simplifi/Monarch
+        exact_csv_cands = [
+            r
+            for r in conn.execute(
+                """
+                SELECT *
+                FROM transactions
+                WHERE account_id = ?
+                  AND split_parent_id IS NULL
+                  AND ABS(amount - ?) < 0.005
+                  AND ABS(julianday(tx_date) - julianday(?)) <= 5
+                ORDER BY ABS(julianday(tx_date) - julianday(?)) ASC, id ASC
+                """,
+                (account_id, float(ntx.amount), ntx.tx_date, ntx.tx_date),
+            ).fetchall()
+            if int(r["id"]) not in active_matcher.claimed
+            and source_kind(r["external_tx_id"]) in ("csv", "manual")
+        ]
+        if len(exact_csv_cands) == 1:
+            matched_existing = dict(exact_csv_cands[0])
+            active_matcher.claim(int(matched_existing["id"]))
+
     if matched_existing:
+        mid = int(matched_existing["id"])
+        prev_row = conn.execute(
+            "SELECT is_pending, merchant_clean FROM transactions WHERE id = ?", (mid,)
+        ).fetchone()
+        was_pending = bool(prev_row and int(prev_row["is_pending"] or 0) == 1)
         old_ext_id = str(matched_existing.get("external_tx_id") or "")
         is_manual_xfer = old_ext_id.startswith("manual_xfer_")
         is_reviewed = bool(int(matched_existing.get("is_reviewed") or 0))
         if old_ext_id and old_ext_id != ntx.external_tx_id:
-            add_alias(conn, old_ext_id, int(matched_existing["id"]))
+            add_alias(conn, old_ext_id, mid)
         conn.execute(
             """
             UPDATE transactions
@@ -534,7 +805,7 @@ def _upsert_synced_transaction(
                 ntx.external_tx_id,
                 ntx.pending_external_tx_id,
                 1 if ntx.is_pending else 0,
-                1 if is_manual_xfer else 0,
+                1 if (is_manual_xfer or (was_pending and not ntx.is_pending)) else 0,
                 ntx.tx_date,
                 1 if is_manual_xfer else 0,
                 ntx.merchant_raw,
@@ -549,12 +820,19 @@ def _upsert_synced_transaction(
                 ntx.raw_payload,
                 ntx.raw_payload,
                 ntx.raw_payload,
-                int(matched_existing["id"]),
+                mid,
             ),
         )
-        for al in inherited_aliases:
-            add_alias(conn, al, int(matched_existing["id"]))
+        if was_pending and not ntx.is_pending:
+            _record_resolved(
+                ntx.tx_date,
+                (prev_row["merchant_clean"] if prev_row else None) or ntx.merchant_clean,
+                ntx.amount,
+            )
         return "matched_existing"
+
+    if suppress_insert:
+        return "skipped_replay_old"
 
     candidate = {
         "account_id": account_id,
@@ -563,54 +841,53 @@ def _upsert_synced_transaction(
         "tx_date": ntx.tx_date,
         "amount": ntx.amount,
         "merchant_raw": ntx.merchant_raw,
-        "merchant_clean": inherited.get("merchant_clean") or ntx.merchant_clean or ntx.merchant_raw,
-        "category_id": inherited.get("category_id"),
-        "is_bill": inherited.get("is_bill", 0),
-        "bill_id": inherited.get("bill_id"),
-        "is_transfer": inherited.get("is_transfer", 0),
-        "transfer_account_id": inherited.get("transfer_account_id"),
-        "transfer_unlinked": inherited.get("transfer_unlinked", 0),
-        "is_hidden": inherited.get("is_hidden", 0),
-        "exclude_from_budget": inherited.get("exclude_from_budget", 0),
-        "exclude_from_reports": inherited.get("exclude_from_reports", 0),
-        "include_transfer_in_budget": inherited.get("include_transfer_in_budget", 0),
-        "include_transfer_in_reports": inherited.get("include_transfer_in_reports", 0),
-        "is_reviewed": inherited.get("is_reviewed", 0),
-        "tags": inherited.get("tags") or "",
-        "notes": inherited.get("notes") or "",
+        "merchant_clean": ntx.merchant_clean or ntx.merchant_raw,
+        "category_id": None,
+        "is_bill": 0,
+        "bill_id": None,
+        "is_transfer": 0,
+        "transfer_account_id": None,
+        "transfer_unlinked": 0,
+        "is_hidden": 0,
+        "exclude_from_budget": 0,
+        "exclude_from_reports": 0,
+        "include_transfer_in_budget": 0,
+        "include_transfer_in_reports": 0,
+        "is_reviewed": 0,
+        "tags": "",
+        "notes": "",
         "counterparty_name": ntx.counterparty_name,
         "payment_channel": ntx.payment_channel,
         "raw_payload": ntx.raw_payload,
     }
 
-    if not inherited.get("category_id") and not inherited.get("bill_id"):
-        enriched = evaluate_transaction_enrichment(
-            conn,
-            candidate,
-            rules=rules,
-            bills=bills,
-            category_buckets=category_buckets,
-            cat_lookup=cat_lookup,
-            open_accounts=open_accounts,
-            learned_merchant_map=learned_merchant_map,
-        )
-        candidate.update(
-            {
-                "merchant_clean": enriched["merchant_clean"],
-                "category_id": enriched["category_id"],
-                "is_bill": enriched["is_bill"],
-                "bill_id": enriched["bill_id"],
-                "is_transfer": enriched["is_transfer"],
-                "transfer_account_id": enriched["transfer_account_id"],
-                "is_hidden": enriched["is_hidden"],
-                "exclude_from_budget": enriched["exclude_from_budget"],
-                "exclude_from_reports": enriched["exclude_from_reports"],
-                "include_transfer_in_budget": enriched["include_transfer_in_budget"],
-                "include_transfer_in_reports": enriched["include_transfer_in_reports"],
-                "is_reviewed": enriched["is_reviewed"],
-                "tags": enriched["tags"],
-            }
-        )
+    enriched = evaluate_transaction_enrichment(
+        conn,
+        candidate,
+        rules=rules,
+        bills=bills,
+        category_buckets=category_buckets,
+        cat_lookup=cat_lookup,
+        open_accounts=open_accounts,
+        learned_merchant_map=learned_merchant_map,
+    )
+    candidate.update(
+        {
+            "merchant_clean": enriched["merchant_clean"],
+            "category_id": enriched["category_id"],
+            "is_bill": enriched["is_bill"],
+            "bill_id": enriched["bill_id"],
+            "is_transfer": enriched["is_transfer"],
+            "transfer_account_id": enriched["transfer_account_id"],
+            "is_hidden": enriched["is_hidden"],
+            "exclude_from_budget": enriched["exclude_from_budget"],
+            "exclude_from_reports": enriched["exclude_from_reports"],
+            "include_transfer_in_budget": enriched["include_transfer_in_budget"],
+            "include_transfer_in_reports": enriched["include_transfer_in_reports"],
+            "is_reviewed": enriched["is_reviewed"],
+            "tags": enriched["tags"],
+        }
+    )
 
     cur = conn.execute(
         """
@@ -656,8 +933,7 @@ def _upsert_synced_transaction(
             ntx.raw_payload,
         ),
     )
-    for al in inherited_aliases:
-        add_alias(conn, al, int(cur.lastrowid))
+    active_matcher.claim(int(cur.lastrowid))
     return "added"
 
 
@@ -1136,6 +1412,9 @@ def sync_single_institution(
     today: Optional[date] = None,
     force_write: bool = False,
     daily_only: bool = False,
+    reset_cursor: bool = False,
+    reconcile_only_recent_days: Optional[int] = None,
+    unblocked_ext_ids: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     d = today or date.today()
     today_str = d.strftime("%Y-%m-%d")
@@ -1166,7 +1445,7 @@ def sync_single_institution(
                 "status": "skipped_cadence",
                 "reason": "Skipped non-daily institution (monthly/manual accounts are excluded from Sync All to avoid 2FA prompts).",
             }
-    elif existing_accts and not force_write:
+    elif existing_accts and not force_write and not reset_cursor:
         any_due = any(should_write_account_update(a, today=d) for a in existing_accts)
         if not any_due:
             return {
@@ -1191,17 +1470,18 @@ def sync_single_institution(
         for a in existing_accts
         if not a.get("is_closed") and (a.get("external_account_id") or "").strip()
     ]
+    effective_cursor = None if reset_cursor else inst.get("sync_cursor")
     if isinstance(sync_provider, PlaidProvider):
         res = sync_provider.sync_institution(
             decrypted_credential=decrypted_token,
-            sync_cursor=inst.get("sync_cursor"),
+            sync_cursor=effective_cursor,
             product_scope=inst.get("product_scope") or "transactions",
             expected_account_ids=active_external_account_ids or None,
         )
     else:
         res = sync_provider.sync_institution(
             decrypted_credential=decrypted_token,
-            sync_cursor=inst.get("sync_cursor"),
+            sync_cursor=effective_cursor,
             product_scope=inst.get("product_scope") or "transactions",
         )
 
@@ -1443,12 +1723,24 @@ def sync_single_institution(
         tx_skipped_cutoff = 0
         tx_skipped_deleted = 0
         tx_removed = 0
+        resolved_pending_items: List[str] = []
+
+        replay_min_insert_date: Optional[str] = (
+            (d - timedelta(days=int(reconcile_only_recent_days))).strftime("%Y-%m-%d")
+            if reconcile_only_recent_days is not None
+            else None
+        )
 
         acct_ids_for_matcher = [int(a["id"]) for a in acct_map.values()]
         for a in existing_accts:
             if int(a["id"]) not in acct_ids_for_matcher:
                 acct_ids_for_matcher.append(int(a["id"]))
-        matcher = TxMatcher(conn, account_ids=acct_ids_for_matcher, allowed_sources={"csv", "manual"})
+        matcher = TxMatcher(
+            conn,
+            account_ids=acct_ids_for_matcher,
+            allowed_sources={"csv", "manual"},
+            window_days=7,
+        )
 
         for ntx in res.added + res.modified:
             acct_dict = acct_map.get(ntx.external_account_id)
@@ -1470,20 +1762,51 @@ def sync_single_institution(
             ):
                 continue
 
-            # Respect per-account Plaid sync start date cutoff (never re-import older history)
-            cutoff = (acct_dict.get("sync_start_date") or "").strip()
-            if cutoff and ntx.tx_date < cutoff:
-                tx_skipped_cutoff += 1
-                continue
+            acct_id_int = int(acct_dict["id"])
 
             # Never recreate a transaction that the user deliberately deleted in Sol
             if is_deleted_provider_tx(conn, ntx.external_tx_id, ntx.pending_external_tx_id):
                 tx_skipped_deleted += 1
                 continue
 
+            # Respect per-account Plaid sync start date cutoff (never re-import older history),
+            # EXCEPT when `ntx` updates an already-known transaction or resolves an `is_pending = 1` row!
+            cutoff = (acct_dict.get("sync_start_date") or "").strip()
+            if cutoff and ntx.tx_date < cutoff:
+                has_known_or_pending = (
+                    _lookup_tx_by_ext_or_alias(conn, ntx.external_tx_id) is not None
+                    or (
+                        bool(ntx.pending_external_tx_id)
+                        and _lookup_tx_by_ext_or_alias(conn, ntx.pending_external_tx_id) is not None
+                    )
+                    or (
+                        not ntx.is_pending
+                        and _find_smart_pending_match(
+                            conn, acct_id_int, ntx, claimed_ids=matcher.claimed
+                        )
+                        is not None
+                    )
+                )
+                if not has_known_or_pending:
+                    tx_skipped_cutoff += 1
+                    continue
+
+            unblocked_hit = bool(
+                unblocked_ext_ids
+                and (
+                    ntx.external_tx_id in unblocked_ext_ids
+                    or (ntx.pending_external_tx_id and ntx.pending_external_tx_id in unblocked_ext_ids)
+                )
+            )
+            suppress_old_insert = bool(
+                replay_min_insert_date is not None
+                and not unblocked_hit
+                and ntx.tx_date < replay_min_insert_date
+            )
+
             outcome = _upsert_synced_transaction(
                 conn,
-                account_id=int(acct_dict["id"]),
+                account_id=acct_id_int,
                 ntx=ntx,
                 rules=rules,
                 bills=bills,
@@ -1492,6 +1815,10 @@ def sync_single_institution(
                 cat_lookup=cat_lookup,
                 open_accounts=open_accounts,
                 learned_merchant_map=learned_merchant_map,
+                quiet_unchanged=reset_cursor,
+                suppress_insert=suppress_old_insert,
+                fallback_exact_amount_csv_match=reset_cursor and not unblocked_hit,
+                resolved_pending_out=resolved_pending_items,
             )
             if outcome == "added":
                 tx_added += 1
@@ -1591,9 +1918,12 @@ def sync_single_institution(
         )
         accounts_from_sync = int(getattr(res, "accounts_from_sync", 0) or 0)
         accounts_from_get = int(getattr(res, "accounts_from_get", 0) or 0)
-        msg_parts = ["Synced cleanly"]
+        pending_resolved = len(resolved_pending_items)
+        msg_parts = ["Reconciled cleanly" if reset_cursor else "Synced cleanly"]
         if accounts_from_sync or accounts_from_get:
             msg_parts.append(f"accts sync={accounts_from_sync}/get={accounts_from_get}")
+        if pending_resolved:
+            msg_parts.append(f"resolved {pending_resolved} pending")
         if accounts_taken_over:
             msg_parts.append(f"linked {accounts_taken_over} manual account(s)")
         if tx_matched_existing:
@@ -1623,6 +1953,21 @@ def sync_single_institution(
         conn.execute("RELEASE SAVEPOINT sync_inst_apply")
         raise
 
+    still_pending_rows = conn.execute(
+        """
+        SELECT t.tx_date, t.merchant_clean, t.amount, t.external_tx_id, a.name AS acct_name
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE a.institution_id = ?
+          AND COALESCE(a.is_closed, 0) = 0
+          AND t.is_pending = 1
+          AND COALESCE(t.is_split_parent, 0) = 0
+        ORDER BY t.tx_date DESC, t.id DESC
+        LIMIT 12
+        """,
+        (institution_id,),
+    ).fetchall()
+
     change_summaries = [
         (
             f"{c['account_name']}"
@@ -1633,14 +1978,17 @@ def sync_single_institution(
         for c in balance_changes
     ]
     logger.info(
-        "Sync complete for %s (id=%s): tx added=%d modified=%d removed=%d | "
+        "Sync complete for %s (id=%s%s): tx added=%d modified=%d removed=%d pending_resolved=%d still_pending=%d | "
         "accounts from_sync=%d from_get=%d written=%d | "
         "plaid_last_update_at=%s | balance_changes=[%s]",
         inst.get("name"),
         institution_id,
+        ", cursor_replay" if reset_cursor else "",
         tx_added,
         tx_modified,
         tx_removed,
+        pending_resolved,
+        len(still_pending_rows),
         accounts_from_sync,
         accounts_from_get,
         balances_written,
@@ -1649,6 +1997,14 @@ def sync_single_institution(
     )
     for diag in account_diagnostics:
         logger.info("  [%s] %s", inst.get("name"), diag)
+    if resolved_pending_items:
+        logger.info("  [%s] Resolved pending -> posted: %s", inst.get("name"), "; ".join(resolved_pending_items[:15]))
+    if still_pending_rows:
+        still_desc = [
+            f"{r['tx_date']} {(r['merchant_clean'] or 'Tx')[:24]} {float(r['amount']):+.2f} ({r['acct_name']}, id={str(r['external_tx_id'] or '')[:10]})"
+            for r in still_pending_rows
+        ]
+        logger.info("  [%s] Still pending in DB: %s", inst.get("name"), "; ".join(still_desc))
 
     return {
         "institution_id": institution_id,
@@ -1660,6 +2016,7 @@ def sync_single_institution(
         "tx_skipped_cutoff": tx_skipped_cutoff,
         "tx_skipped_deleted": tx_skipped_deleted,
         "tx_removed": tx_removed,
+        "pending_resolved": pending_resolved,
         "balances_written": balances_written,
         "accounts_from_sync": accounts_from_sync,
         "accounts_from_get": accounts_from_get,

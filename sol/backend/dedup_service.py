@@ -372,6 +372,31 @@ def merge_transactions(conn: sqlite3.Connection, keep_id: int, remove_id: int, m
         if int(rem.get(flag) or 0) and not int(keep.get(flag) or 0) and source_kind(rem["external_tx_id"]) != "provider":
             conn.execute(f"UPDATE transactions SET {flag} = 1 WHERE id = ?", (keep["id"],))
 
+    if int(keep.get("is_pending") or 0) and not int(rem.get("is_pending") or 0):
+        conn.execute(
+            "UPDATE transactions SET is_pending = 0, tx_date = ? WHERE id = ?",
+            (rem["tx_date"], keep["id"]),
+        )
+    conn.execute(
+        """
+        UPDATE transactions
+        SET merchant_logo_url = COALESCE(merchant_logo_url, ?),
+            merchant_website = COALESCE(merchant_website, ?),
+            counterparty_name = COALESCE(counterparty_name, ?),
+            payment_channel = COALESCE(payment_channel, ?),
+            raw_payload = COALESCE(raw_payload, ?)
+        WHERE id = ?
+        """,
+        (
+            rem.get("merchant_logo_url"),
+            rem.get("merchant_website"),
+            rem.get("counterparty_name"),
+            rem.get("payment_channel"),
+            rem.get("raw_payload"),
+            keep["id"],
+        ),
+    )
+
     if rem.get("transfer_peer_tx_id") and not keep.get("transfer_peer_tx_id"):
         conn.execute(
             "UPDATE transactions SET transfer_peer_tx_id = ?, is_transfer = 1 WHERE id = ?",
