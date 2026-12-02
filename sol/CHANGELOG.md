@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.1
+
+- **Recurring Screen Crash Fix:** Fixed a hook declaration order bug (`Cannot access 'D' before initialization`) in **Recurring** where `useEffect` referenced `allRecurring` before initialization, and added the missing `formatMoney` import in `App.jsx` for recurring price-hike alerts.
+
 ## 1.36.0
 
 - **3-Tier Smart Recurring Matching & Guardrails:** Rebuilt recurring bill/subscription/paycheck matching with scoring across Tier 1 (`match_merchant_regex`), Tier 2 (truncated ACH/merchant token matching like `ACH HOLD SOMERSET REGAL B` → `Somerset Regal Bank`), and Tier 3 (account + amount + unpaid due-window), plus `min_amount`, `max_amount`, `exclude_merchant_contains`, `auto_mark_reviewed`, and a Transfer Override Guard that prevents non-transfer recurring bills/paychecks from being hidden as Plaid `TRANSFER_OUT`.

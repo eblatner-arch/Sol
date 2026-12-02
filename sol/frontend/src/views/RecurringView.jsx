@@ -77,14 +77,14 @@ export default function RecurringView({
     }
   }
 
-  useEffect(() => {
-    loadSuggestions();
-  }, [allRecurring.length]);
-
   const allRecurring = budget?.bills_section?.all_recurring || budget?.bills_section?.items || [];
   const thisMonthItems = budget?.bills_section?.items || [];
   const wf = budget?.waterfall || {};
   const monthlyAvg = budget?.bills_section?.monthly_average_total ?? wf.planned_bills_total ?? 0;
+
+  useEffect(() => {
+    loadSuggestions();
+  }, [allRecurring.length]);
 
   const visibleItems = allRecurring.filter((item) => {
     const isInc = (item.flow_type || 'expense') === 'income';

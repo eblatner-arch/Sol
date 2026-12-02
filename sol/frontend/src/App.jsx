@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, clearApiCache, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
+import { api, clearApiCache, formatMoney, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
 import { openPlaidLinkModal } from './plaidLink';
 import SheetModal from './components/SheetModal';
