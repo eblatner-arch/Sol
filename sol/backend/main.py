@@ -213,9 +213,14 @@ async def _startup_reconcile_stuck_pending() -> None:
         with get_db() as conn:
             if _get_app_setting(conn, "reconciled_stuck_pending_v1367") == "1":
                 return 0
+            raw_done = _get_app_setting(conn, "reconciled_stuck_pending_v1367_ids") or "[]"
+            try:
+                completed_ids = {int(x) for x in json.loads(raw_done) if str(x).isdigit()}
+            except Exception:
+                completed_ids = set()
             inst_rows = conn.execute(
                 """
-                SELECT DISTINCT i.id, i.external_item_id
+                SELECT DISTINCT i.id, i.external_item_id, i.status
                 FROM institutions i
                 JOIN accounts a ON a.institution_id = i.id
                 JOIN transactions t ON t.account_id = a.id
@@ -230,6 +235,8 @@ async def _startup_reconcile_stuck_pending() -> None:
                 int(r["id"])
                 for r in inst_rows
                 if not str(r["external_item_id"] or "").startswith("sim_")
+                and int(r["id"]) not in completed_ids
+                and str(r["status"] or "").lower() != "needs_reauth"
             ]
             if not targets:
                 _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
@@ -248,9 +255,16 @@ async def _startup_reconcile_stuck_pending() -> None:
                         reset_cursor=True,
                         reconcile_only_recent_days=14,
                     )
-                    if res.get("status") == "ok":
+                    st = str(res.get("status") or "").lower()
+                    if st == "ok":
                         resolved_total += int(res.get("pending_resolved") or 0)
-                    else:
+                        completed_ids.add(inst_id)
+                        _upsert_app_setting(
+                            conn,
+                            "reconciled_stuck_pending_v1367_ids",
+                            json.dumps(sorted(completed_ids)),
+                        )
+                    elif st != "needs_reauth":
                         all_ok = False
             except Exception as exc:
                 all_ok = False
@@ -851,11 +865,12 @@ def compute_plaid_item_health(
     last_fail = _parse_iso_utc(item.get("plaid_last_failed_at"))
     consent_exp = _parse_iso_utc(item.get("consent_expiration_time"))
 
+    status_lower = (item.get("status") or "").lower()
     err_code = (item.get("last_error_code") or "").strip() or None
-    if not err_code and (item.get("status") or "").lower() in ("needs_reauth", "error"):
-        err_code = (item.get("last_error") or item.get("status") or "SYNC_ERROR").strip()
+    if not err_code and status_lower == "needs_reauth":
+        err_code = (item.get("last_error") or "ITEM_LOGIN_REQUIRED").strip()
 
-    # 1. Action Required (Red)
+    # 1. Action Required (Red): real Plaid item/login errors or imminent consent expiry
     if err_code:
         return {
             "state": "action_required",
@@ -875,7 +890,15 @@ def compute_plaid_item_health(
             "banner_urgent": True,
         }
 
-    # 2. Failing / Degraded (Amber)
+    # 2. Failing / Degraded (Amber): transient sync errors, failed background updates, or >48h stale
+    if status_lower == "error":
+        failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
+        return {
+            "state": "failing",
+            "label": "Failing",
+            "reason": (item.get("last_error") or "Last sync failed").strip(),
+            "banner_urgent": failing_for_24h,
+        }
     if last_fail is not None and (last_success is None or last_fail > last_success):
         failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
         return {

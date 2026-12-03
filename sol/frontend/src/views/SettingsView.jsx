@@ -467,7 +467,12 @@ export default function SettingsView({
       await loadSettingsData();
       if (onDataChanged) onDataChanged();
     } catch (err) {
-      notify(err.message);
+      const bankName =
+        institutionId !== null
+          ? institutions.find((i) => i.id === institutionId)?.name
+          : null;
+      const msg = err?.message || 'Sync failed';
+      notify(bankName && !msg.includes(bankName) ? `${bankName}: ${msg}` : msg);
     } finally {
       setSyncing(false);
     }

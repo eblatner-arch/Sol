@@ -1546,7 +1546,7 @@ def _sync_single_institution_locked(
             "UPDATE institutions SET status = 'error', last_error = ? WHERE id = ?",
             ("Missing encrypted credentials", institution_id),
         )
-        return {"institution_id": institution_id, "status": "error", "error": "Missing encrypted credentials"}
+        return {"institution_id": institution_id, "institution_name": inst.get("name"), "status": "error", "error": "Missing encrypted credentials"}
 
     sync_provider = provider or PlaidProvider()
     if not (inst.get("logo_base64") or "").strip() and isinstance(sync_provider, PlaidProvider):
@@ -1591,6 +1591,7 @@ def _sync_single_institution_locked(
         )
         return {
             "institution_id": institution_id,
+            "institution_name": inst.get("name"),
             "status": res.status,
             "error": res.error_message,
             "last_error_code": err_code,
@@ -1807,7 +1808,14 @@ def _sync_single_institution_locked(
         category_buckets = {int(r["id"]): r["budget_bucket"] for r in cat_lookup}
         open_accounts = [
             dict(r)
-            for r in conn.execute("SELECT id, name, account_type, mask FROM accounts WHERE COALESCE(is_closed, 0) = 0").fetchall()
+            for r in conn.execute(
+                """
+                SELECT a.id, a.name, a.account_type, a.mask, COALESCE(i.name, '') AS institution_name
+                FROM accounts a
+                LEFT JOIN institutions i ON i.id = a.institution_id
+                WHERE COALESCE(a.is_closed, 0) = 0
+                """
+            ).fetchall()
         ]
         learned_merchant_map = build_learned_merchant_map(conn)
 

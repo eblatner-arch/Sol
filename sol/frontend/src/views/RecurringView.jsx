@@ -18,8 +18,13 @@ function formatDateMonthDay(iso) {
   return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
+function localTodayIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function emptyDraft() {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localTodayIso();
   return {
     id: null,
     name: '',
@@ -123,7 +128,7 @@ export default function RecurringView({
 
   // Build calendar cells for active YYYY-MM
   const calendarData = useMemo(() => {
-    const [yStr, mStr] = String(month || new Date().toISOString().slice(0, 7)).split('-');
+    const [yStr, mStr] = String(month || localTodayIso().slice(0, 7)).split('-');
     const year = Number(yStr) || new Date().getFullYear();
     const monIdx = (Number(mStr) || 1) - 1;
     const firstDow = new Date(year, monIdx, 1).getDay();
@@ -146,7 +151,7 @@ export default function RecurringView({
     return { cells, byDate };
   }, [month, visibleItems]);
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = localTodayIso();
   const activeDayIso = useMemo(() => {
     if (selectedDay && selectedDay.startsWith(month)) return selectedDay;
     if (todayIso.startsWith(month)) return todayIso;
@@ -172,7 +177,7 @@ export default function RecurringView({
   }
 
   function openEdit(item) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localTodayIso();
     setDraft({
       id: item.id,
       name: item.name || '',
@@ -426,7 +431,7 @@ export default function RecurringView({
                           anchor_date:
                             s.anchor_date ||
                             (s.frequency === 'weekly' || s.frequency === 'yearly' || Number(s.interval_count || 1) > 1
-                              ? new Date().toISOString().slice(0, 10)
+                              ? localTodayIso()
                               : ''),
                           is_subscription: s.is_subscription ? 1 : 0,
                           flow_type: s.flow_type === 'income' ? 'income' : 'expense',
@@ -1015,7 +1020,7 @@ export default function RecurringView({
                         frequency: val,
                         anchor_date:
                           !draft.id && !draft.anchor_date && (val === 'weekly' || val === 'yearly')
-                            ? new Date().toISOString().slice(0, 10)
+                            ? localTodayIso()
                             : draft.anchor_date,
                       })
                     }
