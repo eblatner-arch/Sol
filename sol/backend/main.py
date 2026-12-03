@@ -330,7 +330,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.14",
+    version="1.36.15",
     lifespan=lifespan,
 )
 
@@ -1144,7 +1144,7 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "institution_id": int(inst_dict["id"]),
                 }
             )
-        elif st == "error" or is_transient_code:
+        elif (st == "error" or is_transient_code) and health.get("banner_urgent"):
             alerts.append(
                 {
                     "id": f"plaid-inst-{inst_dict['id']}",
@@ -1187,22 +1187,6 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                 "title": "Plaid connection / API error",
                 "detail": plaid_global_err,
                 "action_label": "Check Plaid Settings",
-                "action_tab": "settings",
-                "action_subtab": "plaid",
-                "dismissible": True,
-            }
-        )
-    plaid_sync_err = _get_app_setting(conn, "plaid_sync_last_error").strip()
-    if plaid_sync_err:
-        alerts.append(
-            {
-                "id": "plaid-sync-error",
-                "source": "plaid",
-                "source_label": "Plaid",
-                "severity": "warning",
-                "title": "Recent bank sync issue",
-                "detail": plaid_sync_err,
-                "action_label": "Check Connections",
                 "action_tab": "settings",
                 "action_subtab": "plaid",
                 "dismissible": True,
@@ -2203,18 +2187,14 @@ def api_run_sync(payload: SyncRunRequest):
                     reconcile_only_recent_days=reconcile_days,
                 )
                 res.setdefault("institution_name", inst_name)
-                if res.get("status") == "ok":
-                    _upsert_app_setting(conn, "plaid_sync_last_error", "")
-                elif res.get("status") not in ("skipped", "skipped_cadence"):
-                    _upsert_app_setting(
-                        conn,
-                        "plaid_sync_last_error",
-                        f"{inst_name}: {res.get('error') or res.get('status')}",
-                    )
                 return {"results": [res]}
             except Exception as exc:
                 err_detail = f"{inst_name}: {exc}"
-        _set_service_error("plaid_sync_last_error", err_detail)
+                try:
+                    with get_db() as err_conn:
+                        record_institution_sync_exception(err_conn, payload.institution_id, str(exc))
+                except Exception:
+                    pass
         raise HTTPException(status_code=400, detail=err_detail)
 
     # Sync All defaults to daily_only=True so monthly/manual (2FA) institutions are never touched.
@@ -2264,15 +2244,6 @@ def api_run_sync(payload: SyncRunRequest):
                 "status": "error",
                 "error": str(exc),
             })
-    failed_rows = [r for r in results if r.get("status") not in ("ok", "skipped", "skipped_cadence")]
-    if failed_rows:
-        summary = "; ".join(
-            f"{r.get('institution_name') or 'Bank'}: {r.get('error') or r.get('status')}"
-            for r in failed_rows[:3]
-        )
-        _set_service_error("plaid_sync_last_error", summary)
-    elif results:
-        _set_service_error("plaid_sync_last_error", "")
     return {"results": results}
 
 

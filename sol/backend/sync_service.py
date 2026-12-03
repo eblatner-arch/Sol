@@ -1485,28 +1485,6 @@ def sync_single_institution(
             reconcile_only_recent_days=reconcile_only_recent_days,
             unblocked_ext_ids=unblocked_ext_ids,
         )
-        # Clear stale global plaid_sync_last_error once a sync succeeds and no active bank with open accounts is in error
-        if res.get("status") == "ok":
-            remaining_err = conn.execute(
-                """
-                SELECT 1 FROM institutions i
-                WHERE i.provider = 'plaid'
-                  AND lower(COALESCE(i.status, 'ok')) IN ('error', 'needs_reauth')
-                  AND EXISTS (
-                      SELECT 1 FROM accounts a
-                      WHERE a.institution_id = i.id
-                        AND COALESCE(a.is_closed, 0) = 0
-                  )
-                LIMIT 1
-                """
-            ).fetchone()
-            if not remaining_err:
-                conn.execute(
-                    """
-                    INSERT INTO app_settings (key, value) VALUES ('plaid_sync_last_error', '')
-                    ON CONFLICT(key) DO UPDATE SET value = ''
-                    """
-                )
         # Commit while still holding the per-institution lock so any concurrent sync
         # waiting on this lock sees the committed cursor and rows immediately.
         conn.commit()

@@ -62,32 +62,8 @@ function getConsentBadge(iso) {
   };
 }
 
-function computePlaidItemHealth(inst, nowMs = Date.now()) {
-  if (inst?.health?.state) return inst.health;
-  const STALE_MS = 48 * 60 * 60 * 1000;
-  const CONSENT_WARN_MS = 7 * 24 * 60 * 60 * 1000;
-
-  const lastSuccessMs = inst?.plaid_last_update_at ? new Date(inst.plaid_last_update_at).getTime() : NaN;
-  const lastFailMs = inst?.plaid_last_failed_at ? new Date(inst.plaid_last_failed_at).getTime() : NaN;
-  const consentExpMs = inst?.consent_expiration_time ? new Date(inst.consent_expiration_time).getTime() : NaN;
-
-  const errCode =
-    inst?.last_error_code ||
-    (inst?.status && inst.status !== 'ok' ? inst.last_error || inst.status : null);
-
-  if (errCode) {
-    return { state: 'action_required', label: 'Action Required', reason: errCode };
-  }
-  if (!Number.isNaN(consentExpMs) && consentExpMs - nowMs <= CONSENT_WARN_MS) {
-    return { state: 'action_required', label: 'Action Required', reason: 'Consent expiring soon' };
-  }
-  if (!Number.isNaN(lastFailMs) && (Number.isNaN(lastSuccessMs) || lastFailMs > lastSuccessMs)) {
-    return { state: 'failing', label: 'Failing', reason: 'Last background bank update failed' };
-  }
-  if (inst?.has_daily_account !== false && !Number.isNaN(lastSuccessMs) && nowMs - lastSuccessMs > STALE_MS) {
-    return { state: 'failing', label: 'Failing', reason: 'No bank update in over 48 hours' };
-  }
-  return { state: 'healthy', label: 'Healthy', reason: null };
+function computePlaidItemHealth(inst) {
+  return inst?.health || { state: 'healthy', label: 'Healthy', reason: null };
 }
 
 function MerchantLogoAvatar({ merchant }) {

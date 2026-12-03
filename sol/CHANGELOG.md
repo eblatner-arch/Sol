@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.15
+
+- **Zero Duplicate Sync Alerts & 24-Hour Bell Grace Window (D2, D3, D4):** Removed the redundant `plaid_sync_last_error` global alert so bank sync errors live solely on each institution (auto-clearing on its next clean sync without duplicating or touching link/API errors); applied the 24-hour `banner_urgent` grace window to transient bank/Plaid sync errors in the notification bell so a brief 3 AM blip stays quiet while still showing amber **Failing** in Settings; removed the unused client-side health fallback in `SettingsView.jsx`.
+
 ## 1.36.14
 
 - **Plaid Alert Accuracy & Separate Sync Errors (C1, C2, C3):** Removed the non-functional dismiss button on per-bank amber **sync failing** alerts (they clear automatically on the next clean sync); downgraded temporary Plaid outage/rate-limit codes (`INSTITUTION_DOWN`, `INSTITUTION_NOT_RESPONDING`, `RATE_LIMIT_EXCEEDED`, `INTERNAL_SERVER_ERROR`, `PLANNED_MAINTENANCE`, `PRODUCT_NOT_READY`) from red **Action Required** to amber **Failing**; split Sync All errors into `plaid_sync_last_error` so clean scheduled syncs auto-clear old sync errors without wiping link/disconnect errors or being blocked by 0-account failed links.

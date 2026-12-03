@@ -7382,3 +7382,83 @@ def test_v13612_r1_r9_followup_review_fixes(tmp_path: Path, monkeypatch: pytest.
             row = conn.execute("SELECT expected_amount, anchor_date FROM bills WHERE id = ?", (yr_id,)).fetchone()
             assert row["expected_amount"] == pytest.approx(18.0)
             assert row["anchor_date"] is None
+
+
+def test_v13615_plaid_alert_tiers_grace_window_and_no_duplicates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Regression tests for v1.36.13-v1.36.15 Plaid health & bell alerts (N1, B2, C1, C2, D2, D3):
+    - Real login error (ITEM_LOGIN_REQUIRED / needs_reauth) -> red action_required + red non-dismissible bell alert.
+    - Transient Plaid outage (INSTITUTION_DOWN) or transient status='error' with recent success (<24h) ->
+      amber Failing on bank card, NO bell alert yet (24h grace window).
+    - Same transient error after >24h -> amber Failing + single non-dismissible amber warning in bell (no duplicate).
+    - Global plaid_last_error (link/API errors) stays independent and dismissible.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sol.backend.main import _collect_system_alerts, compute_plaid_item_health
+
+    db_file = str(tmp_path / "v13615_alerts.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    now = datetime.now(timezone.utc)
+    recent_ok = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_ok = (now - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Unit checks on compute_plaid_item_health
+    h_reauth = compute_plaid_item_health(
+        {"status": "needs_reauth", "last_error_code": "ITEM_LOGIN_REQUIRED", "plaid_last_update_at": recent_ok},
+        now=now,
+    )
+    assert h_reauth["state"] == "action_required" and h_reauth["banner_urgent"] is True
+
+    h_down_recent = compute_plaid_item_health(
+        {"status": "error", "last_error_code": "INSTITUTION_DOWN", "last_error_message": "Bank maintenance", "plaid_last_update_at": recent_ok},
+        now=now,
+    )
+    assert h_down_recent["state"] == "failing" and h_down_recent["banner_urgent"] is False
+
+    h_down_stale = compute_plaid_item_health(
+        {"status": "error", "last_error_code": "INSTITUTION_DOWN", "last_error_message": "Bank maintenance", "plaid_last_update_at": stale_ok},
+        now=now,
+    )
+    assert h_down_stale["state"] == "failing" and h_down_stale["banner_urgent"] is True
+
+    with get_db(db_file) as conn:
+        # 1. Re-login bank (red, non-dismissible)
+        i_reauth = int(conn.execute(
+            "INSERT INTO institutions (provider, external_item_id, name, status, last_error_code, plaid_last_update_at) VALUES ('plaid', 'item_r', 'Chase', 'needs_reauth', 'ITEM_LOGIN_REQUIRED', ?)",
+            (recent_ok,),
+        ).lastrowid)
+        # 2. Recent transient blip (<24h) -> amber card only, quiet in bell
+        i_blip = int(conn.execute(
+            "INSERT INTO institutions (provider, external_item_id, name, status, last_error, last_error_code, plaid_last_update_at) VALUES ('plaid', 'item_b', 'Ally', 'error', 'Temporary timeout', 'INSTITUTION_DOWN', ?)",
+            (recent_ok,),
+        ).lastrowid)
+        # 3. Persistent transient outage (>24h) -> single amber non-dismissible warning in bell
+        i_outage = int(conn.execute(
+            "INSERT INTO institutions (provider, external_item_id, name, status, last_error, last_error_code, plaid_last_update_at) VALUES ('plaid', 'item_o', 'Citi', 'error', 'Rate limited', 'RATE_LIMIT_EXCEEDED', ?)",
+            (stale_ok,),
+        ).lastrowid)
+        # Independent API/link error in plaid_last_error -> red dismissible alert
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('plaid_last_error', 'Link token failed') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+
+        alerts = _collect_system_alerts(conn)["alerts"]
+        by_id = {a["id"]: a for a in alerts}
+
+        assert by_id[f"plaid-inst-{i_reauth}"]["severity"] == "error"
+        assert by_id[f"plaid-inst-{i_reauth}"]["dismissible"] is False
+
+        assert f"plaid-inst-{i_blip}" not in by_id
+
+        assert by_id[f"plaid-inst-{i_outage}"]["severity"] == "warning"
+        assert by_id[f"plaid-inst-{i_outage}"]["dismissible"] is False
+        assert "plaid-sync-error" not in by_id
+
+        assert by_id["plaid-api-error"]["severity"] == "error"
+        assert by_id["plaid-api-error"]["dismissible"] is True
