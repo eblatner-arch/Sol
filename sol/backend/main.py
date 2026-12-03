@@ -330,7 +330,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.13",
+    version="1.36.14",
     lifespan=lifespan,
 )
 
@@ -854,14 +854,25 @@ def _parse_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
         return None
 
 
+_PLAID_TRANSIENT_ERROR_CODES = frozenset({
+    "INSTITUTION_DOWN",
+    "INSTITUTION_NOT_RESPONDING",
+    "RATE_LIMIT_EXCEEDED",
+    "INTERNAL_SERVER_ERROR",
+    "PLANNED_MAINTENANCE",
+    "PRODUCT_NOT_READY",
+    "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
+})
+
+
 def compute_plaid_item_health(
     item: Dict[str, Any],
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     Computes 3-tier Plaid Item health in strict priority order:
-      1. action_required (Red): last_error_code != None (or needs_reauth/error) OR consent_expiration_time <= 7 days
-      2. failing (Amber): last_error_code == None AND (last_failed_update > last_successful_update OR >48h since last_successful_update)
+      1. action_required (Red): real Plaid login/item error (non-transient last_error_code or needs_reauth) OR consent_expiration_time <= 7 days
+      2. failing (Amber): transient Plaid outage/rate-limit code, transient status='error', last_failed_update > last_successful_update, or >48h stale
       3. healthy (Green): none of the above
     """
     now_dt = now or datetime.now(timezone.utc)
@@ -875,11 +886,12 @@ def compute_plaid_item_health(
 
     status_lower = (item.get("status") or "").lower()
     err_code = (item.get("last_error_code") or "").strip() or None
+    is_transient_code = bool(err_code and err_code.upper() in _PLAID_TRANSIENT_ERROR_CODES)
     if not err_code and status_lower == "needs_reauth":
         err_code = (item.get("last_error") or "ITEM_LOGIN_REQUIRED").strip()
 
     # 1. Action Required (Red): real Plaid item/login errors or imminent consent expiry
-    if err_code:
+    if err_code and (status_lower == "needs_reauth" or not is_transient_code):
         return {
             "state": "action_required",
             "label": "Action Required",
@@ -898,13 +910,14 @@ def compute_plaid_item_health(
             "banner_urgent": True,
         }
 
-    # 2. Failing / Degraded (Amber): transient sync errors, failed background updates, or >48h stale
-    if status_lower == "error":
+    # 2. Failing / Degraded (Amber): transient Plaid outages, transient sync errors, failed background updates, or >48h stale
+    if is_transient_code or status_lower == "error":
         failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
+        reason = (item.get("last_error_message") or item.get("last_error") or err_code or "Last sync failed").strip()
         return {
             "state": "failing",
             "label": "Failing",
-            "reason": (item.get("last_error") or "Last sync failed").strip(),
+            "reason": reason,
             "banner_urgent": failing_for_24h,
         }
     if last_fail is not None and (last_success is None or last_fail > last_success):
@@ -1104,8 +1117,9 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
         inst_dict["has_daily_account"] = bool(inst_dict.get("has_daily_account", 1))
         st = (inst_dict.get("status") or "ok").lower()
         err_code = (inst_dict.get("last_error_code") or "").strip()
+        is_transient_code = bool(err_code and err_code.upper() in _PLAID_TRANSIENT_ERROR_CODES)
         health = compute_plaid_item_health(inst_dict, now=now_utc)
-        if st == "needs_reauth" or err_code:
+        if st == "needs_reauth" or (err_code and not is_transient_code):
             is_reauth = st == "needs_reauth" or err_code == "ITEM_LOGIN_REQUIRED"
             alerts.append(
                 {
@@ -1130,7 +1144,7 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "institution_id": int(inst_dict["id"]),
                 }
             )
-        elif st == "error":
+        elif st == "error" or is_transient_code:
             alerts.append(
                 {
                     "id": f"plaid-inst-{inst_dict['id']}",
@@ -1138,11 +1152,11 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "source_label": "Plaid",
                     "severity": "warning",
                     "title": f"{inst_dict['name']} sync failing",
-                    "detail": inst_dict.get("last_error") or inst_dict.get("last_error_message") or "Last sync failed",
+                    "detail": inst_dict.get("last_error_message") or inst_dict.get("last_error") or (f"Temporary issue: {err_code}" if err_code else "Last sync failed"),
                     "action_label": "Check Connections",
                     "action_tab": "settings",
                     "action_subtab": "plaid",
-                    "dismissible": True,
+                    "dismissible": False,
                     "institution_id": int(inst_dict["id"]),
                 }
             )
@@ -1173,6 +1187,22 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                 "title": "Plaid connection / API error",
                 "detail": plaid_global_err,
                 "action_label": "Check Plaid Settings",
+                "action_tab": "settings",
+                "action_subtab": "plaid",
+                "dismissible": True,
+            }
+        )
+    plaid_sync_err = _get_app_setting(conn, "plaid_sync_last_error").strip()
+    if plaid_sync_err:
+        alerts.append(
+            {
+                "id": "plaid-sync-error",
+                "source": "plaid",
+                "source_label": "Plaid",
+                "severity": "warning",
+                "title": "Recent bank sync issue",
+                "detail": plaid_sync_err,
+                "action_label": "Check Connections",
                 "action_tab": "settings",
                 "action_subtab": "plaid",
                 "dismissible": True,
@@ -1596,6 +1626,7 @@ def api_clear_alert(payload: ClearAlertPayload):
         gdrive_clear_last_error()
     elif src == "plaid":
         _set_service_error("plaid_last_error", "")
+        _set_service_error("plaid_sync_last_error", "")
     elif src == "zillow":
         with get_db() as conn:
             if payload.account_id is not None:
@@ -2173,17 +2204,17 @@ def api_run_sync(payload: SyncRunRequest):
                 )
                 res.setdefault("institution_name", inst_name)
                 if res.get("status") == "ok":
-                    _upsert_app_setting(conn, "plaid_last_error", "")
+                    _upsert_app_setting(conn, "plaid_sync_last_error", "")
                 elif res.get("status") not in ("skipped", "skipped_cadence"):
                     _upsert_app_setting(
                         conn,
-                        "plaid_last_error",
+                        "plaid_sync_last_error",
                         f"{inst_name}: {res.get('error') or res.get('status')}",
                     )
                 return {"results": [res]}
             except Exception as exc:
                 err_detail = f"{inst_name}: {exc}"
-        _set_service_error("plaid_last_error", err_detail)
+        _set_service_error("plaid_sync_last_error", err_detail)
         raise HTTPException(status_code=400, detail=err_detail)
 
     # Sync All defaults to daily_only=True so monthly/manual (2FA) institutions are never touched.
@@ -2239,9 +2270,9 @@ def api_run_sync(payload: SyncRunRequest):
             f"{r.get('institution_name') or 'Bank'}: {r.get('error') or r.get('status')}"
             for r in failed_rows[:3]
         )
-        _set_service_error("plaid_last_error", summary)
+        _set_service_error("plaid_sync_last_error", summary)
     elif results:
-        _set_service_error("plaid_last_error", "")
+        _set_service_error("plaid_sync_last_error", "")
     return {"results": results}
 
 

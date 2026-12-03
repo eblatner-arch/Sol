@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.14
+
+- **Plaid Alert Accuracy & Separate Sync Errors (C1, C2, C3):** Removed the non-functional dismiss button on per-bank amber **sync failing** alerts (they clear automatically on the next clean sync); downgraded temporary Plaid outage/rate-limit codes (`INSTITUTION_DOWN`, `INSTITUTION_NOT_RESPONDING`, `RATE_LIMIT_EXCEEDED`, `INTERNAL_SERVER_ERROR`, `PLANNED_MAINTENANCE`, `PRODUCT_NOT_READY`) from red **Action Required** to amber **Failing**; split Sync All errors into `plaid_sync_last_error` so clean scheduled syncs auto-clear old sync errors without wiping link/disconnect errors or being blocked by 0-account failed links.
+
 ## 1.36.13
 
 - **Transient Sync Health & Per-Bank Startup Reconcile (N1, N2):** Reserved red **Action Required** for real Plaid item/login errors (`last_error_code`, `needs_reauth`, or expiring consent) while transient sync exceptions show amber **Failing**; tracked startup pending-reconcile completion per institution so one bank needing re-login never forces healthy banks to re-run on restart.
