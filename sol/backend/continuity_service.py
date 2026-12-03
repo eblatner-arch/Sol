@@ -143,6 +143,7 @@ def _load_recurring_directory(conn: sqlite3.Connection, ref_date: Optional[date]
         LEFT JOIN categories c ON c.id = b.category_id
         LEFT JOIN accounts a ON a.id = b.account_id
         LEFT JOIN institutions i ON i.id = a.institution_id
+        WHERE COALESCE(lower(b.flow_type), 'expense') != 'income'
         ORDER BY b.is_active DESC, b.sort_order ASC, b.due_day ASC, b.name ASC
         """
     ).fetchall()

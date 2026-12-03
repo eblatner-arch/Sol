@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.17
+
+- **Exclude Recurring Income from Family Financial Guide & Add Autopay Toggle:** Filtered `flow_type = 'income'` (such as paychecks) out of the Family Financial Guide PDF/HTML and `Recurring-Bills-and-Subscriptions.csv` so Section 2 and monthly/annual bill totals reflect expenses only; added an **Autopay** checkbox directly in **Recurring → Edit** so bills requiring manual approval can be toggled to **Manual Pay** in one tap.
+
 ## 1.36.16
 
 - **Full PDF Family Financial Guide:** Replaced `00-START-HERE-Family-Financial-Guide.html` with a native, print-ready PDF (`00-START-HERE-Family-Financial-Guide.pdf` generated via ReportLab) in both Google Drive daily backups and the Emergency Mirror folder, plus `GET /api/export/family-guide.pdf` in **Settings → Exports & Backups**, so Google Drive previews it cleanly on both desktop and mobile instead of showing raw HTML source.

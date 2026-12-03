@@ -49,6 +49,7 @@ function emptyDraft() {
     max_amount: '',
     exclude_merchant_contains: '',
     auto_mark_reviewed: false,
+    is_autopay: true,
     is_transfer: false,
     is_skipped: false,
     exclude_from_budget: false,
@@ -211,6 +212,7 @@ export default function RecurringView({
           : '',
       exclude_merchant_contains: item.exclude_merchant_contains || '',
       auto_mark_reviewed: Boolean(item.auto_mark_reviewed),
+      is_autopay: item.is_autopay !== undefined && item.is_autopay !== null ? Boolean(item.is_autopay) : true,
       is_transfer: Boolean(item.transfer_account_id || item.is_transfer_bill || item.include_transfer_in_budget || item.include_transfer_in_reports),
       is_skipped: Boolean(item.is_skipped),
       exclude_from_budget: Boolean(item.exclude_from_budget),
@@ -289,6 +291,7 @@ export default function RecurringView({
       clear_amount_bounds: draft.min_amount === '' && draft.max_amount === '',
       exclude_merchant_contains: (draft.exclude_merchant_contains || '').trim() || null,
       auto_mark_reviewed: draft.auto_mark_reviewed ? 1 : 0,
+      is_autopay: draft.is_autopay ? 1 : 0,
       exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
       exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
       include_transfer_in_budget: draft.include_transfer_in_budget ? 1 : 0,
@@ -1424,6 +1427,16 @@ export default function RecurringView({
                   />
                   ⇄ Mark as Transfer
                 </label>
+                {draft.flow_type !== 'income' && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.is_autopay)}
+                      onChange={(e) => setDraft({ ...draft, is_autopay: e.target.checked })}
+                    />
+                    Autopay
+                  </label>
+                )}
               </div>
               {draft.is_transfer && (
                 <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
