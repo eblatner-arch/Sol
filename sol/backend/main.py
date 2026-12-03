@@ -231,17 +231,25 @@ async def _startup_reconcile_stuck_pending() -> None:
                 ORDER BY i.id ASC
                 """
             ).fetchall()
-            targets = [
-                int(r["id"])
+            eligible_rows = [
+                r
                 for r in inst_rows
                 if not str(r["external_item_id"] or "").startswith("sim_")
                 and int(r["id"]) not in completed_ids
-                and str(r["status"] or "").lower() != "needs_reauth"
+            ]
+            has_reauth_deferred = any(
+                str(r["status"] or "").lower() == "needs_reauth" for r in eligible_rows
+            )
+            targets = [
+                int(r["id"])
+                for r in eligible_rows
+                if str(r["status"] or "").lower() != "needs_reauth"
             ]
             if not targets:
-                _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
+                if not has_reauth_deferred:
+                    _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
                 return 0
-        all_ok = True
+        all_ok = not has_reauth_deferred
         resolved_total = 0
         for inst_id in targets:
             started = utc_now_iso()
@@ -264,7 +272,7 @@ async def _startup_reconcile_stuck_pending() -> None:
                             "reconciled_stuck_pending_v1367_ids",
                             json.dumps(sorted(completed_ids)),
                         )
-                    elif st != "needs_reauth":
+                    else:
                         all_ok = False
             except Exception as exc:
                 all_ok = False
@@ -322,7 +330,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.12",
+    version="1.36.13",
     lifespan=lifespan,
 )
 
@@ -1096,7 +1104,8 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
         inst_dict["has_daily_account"] = bool(inst_dict.get("has_daily_account", 1))
         st = (inst_dict.get("status") or "ok").lower()
         err_code = (inst_dict.get("last_error_code") or "").strip()
-        if st != "ok" or err_code:
+        health = compute_plaid_item_health(inst_dict, now=now_utc)
+        if st == "needs_reauth" or err_code:
             is_reauth = st == "needs_reauth" or err_code == "ITEM_LOGIN_REQUIRED"
             alerts.append(
                 {
@@ -1112,7 +1121,7 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "detail": inst_dict.get("last_error") or inst_dict.get("last_error_message") or (
                         "Reconnect via Plaid Update Mode (uses 0 Trial slots)."
                         if is_reauth
-                        else (f"Error: {err_code}" if err_code else f"Status: {inst_dict['status']}")
+                        else f"Error: {err_code}"
                     ),
                     "action_label": "Fix in Accounts & Sync",
                     "action_tab": "settings",
@@ -1121,24 +1130,38 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "institution_id": int(inst_dict["id"]),
                 }
             )
-        else:
-            health = compute_plaid_item_health(inst_dict, now=now_utc)
-            if health.get("state") == "failing" and health.get("banner_urgent"):
-                alerts.append(
-                    {
-                        "id": f"plaid-degraded-{inst_dict['id']}",
-                        "source": "plaid",
-                        "source_label": "Plaid",
-                        "severity": "warning",
-                        "title": f"{inst_dict['name']} sync degraded",
-                        "detail": health.get("reason") or "Last background bank update failed",
-                        "action_label": "Check Connections",
-                        "action_tab": "settings",
-                        "action_subtab": "plaid",
-                        "dismissible": False,
-                        "institution_id": int(inst_dict["id"]),
-                    }
-                )
+        elif st == "error":
+            alerts.append(
+                {
+                    "id": f"plaid-inst-{inst_dict['id']}",
+                    "source": "plaid",
+                    "source_label": "Plaid",
+                    "severity": "warning",
+                    "title": f"{inst_dict['name']} sync failing",
+                    "detail": inst_dict.get("last_error") or inst_dict.get("last_error_message") or "Last sync failed",
+                    "action_label": "Check Connections",
+                    "action_tab": "settings",
+                    "action_subtab": "plaid",
+                    "dismissible": True,
+                    "institution_id": int(inst_dict["id"]),
+                }
+            )
+        elif health.get("state") == "failing" and health.get("banner_urgent"):
+            alerts.append(
+                {
+                    "id": f"plaid-degraded-{inst_dict['id']}",
+                    "source": "plaid",
+                    "source_label": "Plaid",
+                    "severity": "warning",
+                    "title": f"{inst_dict['name']} sync degraded",
+                    "detail": health.get("reason") or "Last background bank update failed",
+                    "action_label": "Check Connections",
+                    "action_tab": "settings",
+                    "action_subtab": "plaid",
+                    "dismissible": False,
+                    "institution_id": int(inst_dict["id"]),
+                }
+            )
     plaid_global_err = _get_app_setting(conn, "plaid_last_error").strip()
     if plaid_global_err:
         alerts.append(

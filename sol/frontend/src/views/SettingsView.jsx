@@ -438,7 +438,7 @@ export default function SettingsView({
         const firstErr = failedResults[0];
         const instName =
           firstErr.institution_name ||
-          institutions.find((i) => i.id === (firstErr.institution_id ?? institutionId))?.name;
+          (instInfo?.institutions || []).find((i) => i.id === (firstErr.institution_id ?? institutionId))?.name;
         const errLabel = instName
           ? `${instName}: ${firstErr.error || firstErr.status}`
           : firstErr.error || firstErr.status;
@@ -469,7 +469,7 @@ export default function SettingsView({
     } catch (err) {
       const bankName =
         institutionId !== null
-          ? institutions.find((i) => i.id === institutionId)?.name
+          ? (instInfo?.institutions || []).find((i) => i.id === institutionId)?.name
           : null;
       const msg = err?.message || 'Sync failed';
       notify(bankName && !msg.includes(bankName) ? `${bankName}: ${msg}` : msg);

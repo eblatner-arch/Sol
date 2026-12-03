@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.36.13
+
+- **Transient Sync Health & Per-Bank Startup Reconcile (N1, N2):** Reserved red **Action Required** for real Plaid item/login errors (`last_error_code`, `needs_reauth`, or expiring consent) while transient sync exceptions show amber **Failing**; tracked startup pending-reconcile completion per institution so one bank needing re-login never forces healthy banks to re-run on restart.
+- **Local Dates, Sync Query Efficiency, Error Labels & Docs (N3, N4, I1, I4):** Switched **Recurring** date defaults from UTC (`toISOString()`) to local time; included `institution_name` in sync's preloaded `open_accounts` to avoid extra DB queries during credit-card transfer checks; included the bank name on single-bank sync failure toasts/returns; updated `DOCS.md` to point Cloudflare Tunnel at Sol's internal HAOS add-on hostname (`http://<addon-hostname>:8000`).
+
 ## 1.36.12
 
 - **Home Assistant Ingress & Closed LAN Port 8000:** Enabled Home Assistant Ingress (`ingress: true`, `ingress_port: 8000`, sidebar panel) so local access is gated behind HAOS login, and disabled host LAN port `8000/tcp` by default (`null`) while keeping internal Docker networking available for Cloudflare Tunnel.
