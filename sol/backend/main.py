@@ -43,6 +43,7 @@ from .budget_service import (
 from .config import get_settings
 from .continuity_service import (
     build_family_financial_guide_html,
+    build_family_financial_guide_pdf,
     export_accounts_directory_csv,
     export_recurring_csv,
 )
@@ -330,7 +331,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.15",
+    version="1.36.16",
     lifespan=lifespan,
 )
 
@@ -5328,6 +5329,20 @@ def api_export_balances_csv(account_id: Optional[int] = Query(default=None)):
         content=csv_data,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/family-guide.pdf")
+def api_export_family_guide_pdf(download: bool = Query(default=False)):
+    day_str = date.today().isoformat()
+    with get_db() as conn:
+        pdf_bytes = build_family_financial_guide_pdf(conn, backup_date=day_str)
+    disp = "attachment" if download else "inline"
+    filename = f"00-START-HERE-Family-Financial-Guide-{day_str}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{filename}"'},
     )
 
 

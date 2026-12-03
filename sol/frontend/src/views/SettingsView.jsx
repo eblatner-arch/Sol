@@ -2300,11 +2300,11 @@ export default function SettingsView({
               </div>
             </div>
             <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-              <a className="btn btn-primary" href="./api/export/family-guide.html" target="_blank" rel="noreferrer" style={{ textDecoration: 'none' }}>
-                Open Guide (View / Print PDF) ↗
+              <a className="btn btn-primary" href="./api/export/family-guide.pdf" target="_blank" rel="noreferrer" style={{ textDecoration: 'none' }}>
+                Open Guide (PDF) ↗
               </a>
-              <a className="btn btn-subtle" href="./api/export/family-guide.html?download=1" download style={{ textDecoration: 'none' }}>
-                ⬇ Download Guide (.html)
+              <a className="btn btn-subtle" href="./api/export/family-guide.pdf?download=1" download style={{ textDecoration: 'none' }}>
+                ⬇ Download Guide (.pdf)
               </a>
               <a className="btn btn-subtle" href="./api/export/accounts-directory.csv" download style={{ textDecoration: 'none' }}>
                 ↓ Accounts Directory (.csv)

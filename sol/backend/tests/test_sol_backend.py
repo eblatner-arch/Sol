@@ -1225,7 +1225,7 @@ def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypa
         assert last_res["backup_date"] == "2026-11-29"
         uploaded_names = {u["name"] for u in last_res["uploaded"]}
         assert uploaded_names == {
-            "00-START-HERE-Family-Financial-Guide.html",
+            "00-START-HERE-Family-Financial-Guide.pdf",
             "Accounts-Directory-2026-11-29.csv",
             "Recurring-Bills-and-Subscriptions-2026-11-29.csv",
             "sol-2026-11-29.backup",
@@ -1269,19 +1269,20 @@ def test_full_backup_and_google_drive_7_day_rolling_retention(tmp_path, monkeypa
         assert em_id is not None
         em_names = {u["name"] for u in last_res["emergency_uploaded"]}
         assert em_names == {
-            "00-START-HERE-Family-Financial-Guide.html",
+            "00-START-HERE-Family-Financial-Guide.pdf",
             "Accounts-Directory-Latest.csv",
             "Recurring-Bills-and-Subscriptions-Latest.csv",
             "Monarch-Money-Export-Latest.zip",
             "Quicken-Simplifi-Export-Latest.zip",
             "Sol-Full-Backup-Latest.backup",
         }
-        # Verify the Emergency Family Guide references -Latest filenames
+        # Verify the Emergency Family Guide is a valid PDF
         em_guide = next(
             e for e in drive_entries.values()
-            if e["name"] == "00-START-HERE-Family-Financial-Guide.html" and em_id in e["parents"]
+            if e["name"] == "00-START-HERE-Family-Financial-Guide.pdf" and em_id in e["parents"]
         )
-        assert "Monarch-Money-Export-Latest.zip" in em_guide["content"].decode("utf-8")
+        assert em_guide["content"].startswith(b"%PDF-")
+        assert len(em_guide["content"]) > 1500
 
         # Simulate user dragging & renaming the Emergency folder into Important Documents/In Case of Emergency
         drive_entries[em_id]["parents"] = ["user_existing_ice_folder"]
@@ -1541,7 +1542,13 @@ def test_account_reorder_type_change_and_family_continuity_exports(tmp_path, mon
         assert "Yes (Autopay)" in rec_csv
         assert "Quarterly" in rec_csv
 
-        # Check Family Financial Guide HTML
+        # Check Family Financial Guide PDF + HTML
+        pdf_resp = client.get("/api/export/family-guide.pdf")
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers.get("content-type", "").startswith("application/pdf")
+        assert pdf_resp.content.startswith(b"%PDF-")
+        assert len(pdf_resp.content) > 1500
+
         guide_resp = client.get("/api/export/family-guide.html")
         assert guide_resp.status_code == 200
         html_body = guide_resp.text

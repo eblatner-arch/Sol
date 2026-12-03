@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.16
+
+- **Full PDF Family Financial Guide:** Replaced `00-START-HERE-Family-Financial-Guide.html` with a native, print-ready PDF (`00-START-HERE-Family-Financial-Guide.pdf` generated via ReportLab) in both Google Drive daily backups and the Emergency Mirror folder, plus `GET /api/export/family-guide.pdf` in **Settings → Exports & Backups**, so Google Drive previews it cleanly on both desktop and mobile instead of showing raw HTML source.
+
 ## 1.36.15
 
 - **Zero Duplicate Sync Alerts & 24-Hour Bell Grace Window (D2, D3, D4):** Removed the redundant `plaid_sync_last_error` global alert so bank sync errors live solely on each institution (auto-clearing on its next clean sync without duplicating or touching link/API errors); applied the 24-hour `banner_urgent` grace window to transient bank/Plaid sync errors in the notification bell so a brief 3 AM blip stays quiet while still showing amber **Failing** in Settings; removed the unused client-side health fallback in `SettingsView.jsx`.

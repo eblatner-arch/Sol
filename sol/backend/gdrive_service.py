@@ -42,7 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import Settings, get_settings
 from .continuity_service import (
-    build_family_financial_guide_html,
+    build_family_financial_guide_pdf,
     export_accounts_directory_csv,
     export_recurring_csv,
 )
@@ -820,8 +820,8 @@ def build_daily_backup_artifacts(
 
     conn = connect_db(s.database_path)
     try:
-        family_guide_dated = build_family_financial_guide_html(conn, backup_date=day_str, use_latest_filenames=False).encode("utf-8")
-        family_guide_latest = build_family_financial_guide_html(conn, backup_date=day_str, use_latest_filenames=True).encode("utf-8")
+        family_guide_dated = build_family_financial_guide_pdf(conn, backup_date=day_str, use_latest_filenames=False)
+        family_guide_latest = build_family_financial_guide_pdf(conn, backup_date=day_str, use_latest_filenames=True)
         accounts_dir_csv = export_accounts_directory_csv(conn).encode("utf-8")
         recurring_csv = export_recurring_csv(conn, ref_date=ref_d).encode("utf-8")
         monarch_zip = build_export_bundle_zip(conn, fmt="monarch")
@@ -832,7 +832,7 @@ def build_daily_backup_artifacts(
         conn.close()
 
     artifacts: List[Tuple[str, str, bytes]] = [
-        ("00-START-HERE-Family-Financial-Guide.html", "text/html", family_guide_dated),
+        ("00-START-HERE-Family-Financial-Guide.pdf", "application/pdf", family_guide_dated),
         (f"Accounts-Directory-{day_str}.csv", "text/csv", accounts_dir_csv),
         (f"Recurring-Bills-and-Subscriptions-{day_str}.csv", "text/csv", recurring_csv),
         (f"sol-{day_str}.backup", "application/octet-stream", backup_bytes),
@@ -843,7 +843,7 @@ def build_daily_backup_artifacts(
     ]
 
     emergency_artifacts: List[Tuple[str, str, bytes]] = [
-        ("00-START-HERE-Family-Financial-Guide.html", "text/html", family_guide_latest),
+        ("00-START-HERE-Family-Financial-Guide.pdf", "application/pdf", family_guide_latest),
         ("Accounts-Directory-Latest.csv", "text/csv", accounts_dir_csv),
         ("Recurring-Bills-and-Subscriptions-Latest.csv", "text/csv", recurring_csv),
         ("Monarch-Money-Export-Latest.zip", "application/zip", monarch_zip),

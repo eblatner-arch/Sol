@@ -681,3 +681,444 @@ def build_family_financial_guide_html(
 </body>
 </html>
 """
+
+
+def build_family_financial_guide_pdf(
+    conn: sqlite3.Connection,
+    backup_date: Optional[str] = None,
+    use_latest_filenames: bool = False,
+) -> bytes:
+    """
+    Generates a clean, print-ready PDF version of the Household Financial Guide using
+    ReportLab so it previews natively on both desktop and mobile in Google Drive.
+    """
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import (
+        KeepTogether,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
+    today_d = date.fromisoformat(backup_date) if backup_date else date.today()
+    day_str = today_d.isoformat()
+    generated_pretty = datetime.now().strftime("%B %d, %Y at %I:%M %p")
+
+    acct_csv_name = "Accounts-Directory-Latest.csv" if use_latest_filenames else f"Accounts-Directory-{day_str}.csv"
+    rec_csv_name = "Recurring-Bills-and-Subscriptions-Latest.csv" if use_latest_filenames else f"Recurring-Bills-and-Subscriptions-{day_str}.csv"
+    monarch_zip_name = "Monarch-Money-Export-Latest.zip" if use_latest_filenames else f"sol-monarch-{day_str}.zip"
+    simplifi_zip_name = "Quicken-Simplifi-Export-Latest.zip" if use_latest_filenames else f"sol-simplifi-{day_str}.zip"
+    sol_backup_name = "Sol-Full-Backup-Latest.backup" if use_latest_filenames else f"sol-{day_str}.backup"
+
+    all_accounts = _load_accounts_directory(conn)
+    active_accounts = [a for a in all_accounts if not a.get("is_hidden")]
+    hidden_accounts = [a for a in all_accounts if a.get("is_hidden")]
+
+    total_assets = round(
+        sum(float(a["current_balance"]) for a in active_accounts if a.get("current_balance") is not None and float(a["current_balance"]) > 0),
+        2,
+    )
+    total_liabilities = round(
+        sum(abs(float(a["current_balance"])) for a in active_accounts if a.get("current_balance") is not None and float(a["current_balance"]) < 0),
+        2,
+    )
+    net_worth = round(total_assets - total_liabilities, 2)
+
+    all_bills = _load_recurring_directory(conn, ref_date=today_d)
+    active_bills = [b for b in all_bills if b.get("is_active")]
+    manual_pay_bills = [b for b in active_bills if not b.get("is_autopay")]
+    monthly_recurring_total = round(sum(float(b.get("monthly_equivalent") or 0) for b in active_bills), 2)
+    annual_recurring_total = round(monthly_recurring_total * 12.0, 2)
+
+    cur_month = today_d.strftime("%Y-%m")
+    cat_rows = conn.execute(
+        """
+        SELECT
+            c.group_name,
+            c.name,
+            c.include_in_budget,
+            mb.planned_amount
+        FROM categories c
+        LEFT JOIN monthly_budgets mb
+            ON mb.scope_type = 'category' AND mb.category_id = c.id AND mb.month = ?
+        WHERE c.budget_bucket NOT IN ('transfer', 'ignored')
+        ORDER BY c.include_in_budget DESC, c.group_name ASC, c.sort_order ASC, c.name ASC
+        """,
+        (cur_month,),
+    ).fetchall()
+
+    # Palette matching Sol's calm stone/forest aesthetic
+    c_ink = colors.HexColor("#1C1B18")
+    c_ink2 = colors.HexColor("#524F49")
+    c_muted = colors.HexColor("#78746C")
+    c_bg = colors.HexColor("#F6F4F0")
+    c_header_bg = colors.HexColor("#EFECE5")
+    c_border = colors.HexColor("#DDD8CE")
+    c_accent = colors.HexColor("#1D5B4C")
+    c_warn_bg = colors.HexColor("#FFF7ED")
+    c_warn_border = colors.HexColor("#FDBA74")
+    c_warn_ink = colors.HexColor("#9A3412")
+    c_ok_ink = colors.HexColor("#067647")
+
+    e = html.escape
+    styles = getSampleStyleSheet()
+    s_title = ParagraphStyle("SolTitle", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=c_ink, spaceAfter=4)
+    s_lead = ParagraphStyle("SolLead", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, leading=13.5, textColor=c_ink2, spaceAfter=4)
+    s_meta = ParagraphStyle("SolMeta", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=11, textColor=c_muted, spaceAfter=10)
+    s_h2 = ParagraphStyle("SolH2", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=c_ink, spaceBefore=14, spaceAfter=4)
+    s_h3 = ParagraphStyle("SolH3", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10.5, leading=14, textColor=c_accent, spaceBefore=9, spaceAfter=3)
+    s_body = ParagraphStyle("SolBody", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=13, textColor=c_ink2, spaceAfter=5)
+    s_step = ParagraphStyle("SolStep", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=13, textColor=c_ink, leftIndent=14, firstLineIndent=-10, spaceAfter=3)
+    s_th = ParagraphStyle("SolTH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.5, leading=10, textColor=c_muted)
+    s_th_r = ParagraphStyle("SolTHR", parent=s_th, alignment=2)
+    s_cell = ParagraphStyle("SolCell", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=11.5, textColor=c_ink)
+    s_cell_r = ParagraphStyle("SolCellR", parent=s_cell, alignment=2)
+    s_sub = ParagraphStyle("SolSub", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, leading=10, textColor=c_muted)
+    s_kpi_lbl = ParagraphStyle("SolKpiLbl", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.5, leading=10, textColor=c_muted)
+    s_kpi_val = ParagraphStyle("SolKpiVal", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=14, leading=18, textColor=c_ink)
+    s_grp_l = ParagraphStyle("SolGrpL", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, leading=12, textColor=c_ink)
+    s_grp_r = ParagraphStyle("SolGrpR", parent=s_grp_l, alignment=2)
+    s_warn = ParagraphStyle("SolWarn", parent=styles["Normal"], fontName="Helvetica", fontSize=8.8, leading=12.5, textColor=c_warn_ink)
+
+    buf = io.BytesIO()
+    page_w = letter[0] - 1.0 * inch
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        leftMargin=0.5 * inch,
+        rightMargin=0.5 * inch,
+        topMargin=0.55 * inch,
+        bottomMargin=0.6 * inch,
+        title=f"Household Financial Guide - {day_str}",
+        author="Sol Household Budget",
+    )
+
+    def _draw_footer(canvas, doc_obj):
+        canvas.saveState()
+        canvas.setStrokeColor(c_border)
+        canvas.setLineWidth(0.5)
+        canvas.line(0.5 * inch, 0.45 * inch, letter[0] - 0.5 * inch, 0.45 * inch)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(c_muted)
+        canvas.drawString(0.5 * inch, 0.30 * inch, f"Household Financial Guide  |  Snapshot {day_str}  |  Sol Household Budget")
+        canvas.drawRightString(letter[0] - 0.5 * inch, 0.30 * inch, f"Page {doc_obj.page}")
+        canvas.restoreState()
+
+    story: List[Any] = []
+
+    # Header
+    story.append(Paragraph("Household Financial Guide", s_title))
+    story.append(
+        Paragraph(
+            "Everything you need in one place: every financial account and where it is held, every recurring bill "
+            "&amp; subscription, our monthly budget categories, and step-by-step instructions to continue tracking "
+            "our finances in <b>Monarch Money</b>, <b>Quicken Simplifi</b>, or <b>Sol</b>.",
+            s_lead,
+        )
+    )
+    story.append(Paragraph(f"Snapshot date: <b>{e(day_str)}</b>  ·  Generated {e(generated_pretty)} by Sol Household Budget", s_meta))
+
+    # 4-Column KPI Summary Cards
+    nw_color = "#157347" if net_worth >= 0 else "#B42318"
+    kpi_data = [
+        [
+            [Paragraph("NET WORTH", s_kpi_lbl), Paragraph(f'<font color="{nw_color}">{e(_fmt_money(net_worth))}</font>', s_kpi_val)],
+            [Paragraph("TOTAL ASSETS", s_kpi_lbl), Paragraph(f'<font color="#157347">{e(_fmt_money(total_assets))}</font>', s_kpi_val)],
+            [Paragraph("TOTAL LIABILITIES", s_kpi_lbl), Paragraph(f'<font color="#B42318">{e(_fmt_money(-total_liabilities if total_liabilities else 0.0))}</font>', s_kpi_val)],
+            [Paragraph("RECURRING / MO", s_kpi_lbl), Paragraph(e(_fmt_money(monthly_recurring_total)), s_kpi_val)],
+        ]
+    ]
+    kpi_tbl = Table(kpi_data, colWidths=[page_w / 4.0] * 4)
+    kpi_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), c_bg),
+                ("BOX", (0, 0), (-1, -1), 0.75, c_border),
+                ("INNERGRID", (0, 0), (-1, -1), 0.75, c_border),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+        )
+    )
+    story.append(kpi_tbl)
+    story.append(Spacer(1, 8))
+
+    # Section 1: All Accounts
+    story.append(Paragraph(f"1. All Accounts &amp; Where They Are Held ({len(active_accounts)} Active)", s_h2))
+    story.append(
+        Paragraph(
+            f"Every bank, credit card, investment, loan, and property account in our household. "
+            f"A spreadsheet version is also saved alongside this file as <font name='Courier'>{e(acct_csv_name)}</font>.",
+            s_body,
+        )
+    )
+
+    acct_col_widths = [page_w * 0.27, page_w * 0.25, page_w * 0.14, page_w * 0.09, page_w * 0.14, page_w * 0.11]
+    seen_ids: set[int] = set()
+
+    def _append_account_group(group_title: str, grp_accts: List[Dict[str, Any]], grp_sum: Optional[float]):
+        grp_header = Table(
+            [[Paragraph(f"{e(group_title)} ({len(grp_accts)})", s_grp_l), Paragraph(e(_fmt_money(grp_sum)) if grp_sum is not None else "", s_grp_r)]],
+            colWidths=[page_w * 0.75, page_w * 0.25],
+        )
+        grp_header.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), c_header_bg),
+                    ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        rows: List[List[Any]] = [
+            [
+                Paragraph("ACCOUNT", s_th),
+                Paragraph("WHERE IT IS HELD", s_th),
+                Paragraph("TYPE", s_th),
+                Paragraph("OWNER", s_th),
+                Paragraph("BALANCE", s_th_r),
+                Paragraph("UPDATED", s_th_r),
+            ]
+        ]
+        for a in grp_accts:
+            mask_txt = f" <font color='#78746C' name='Courier'>..{e(str(a['mask']))}</font>" if a.get("mask") else ""
+            acct_cell = f"<b>{e(a['name'])}</b>{mask_txt}"
+            if a.get("details_note"):
+                acct_cell += f"<br/><font size='7.2' color='#78746C'>{e(a['details_note'])}</font>"
+            where_cell = f"<b>{e(a['where_held'])}</b><br/><font size='7.2' color='#78746C'>{e(a['sync_source'])} · {e(a['schedule_label'])}</font>"
+            bal_val = a.get("current_balance")
+            bal_str = e(_fmt_money(bal_val))
+            if bal_val is not None and float(bal_val) > 0:
+                bal_html = f"<b><font color='#157347'>{bal_str}</font></b>"
+            elif bal_val is not None and float(bal_val) < 0:
+                bal_html = f"<b><font color='#B42318'>{bal_str}</font></b>"
+            else:
+                bal_html = bal_str
+            rows.append(
+                [
+                    Paragraph(acct_cell, s_cell),
+                    Paragraph(where_cell, s_cell),
+                    Paragraph(e(ACCOUNT_TYPE_LABELS.get(a.get("account_type") or "", a.get("account_type") or "")), s_cell),
+                    Paragraph(e(a.get("owner") or "Joint"), s_cell),
+                    Paragraph(bal_html, s_cell_r),
+                    Paragraph(f"<font name='Courier' size='7.5' color='#78746C'>{e(a.get('latest_balance_date') or '—')}</font>", s_cell_r),
+                ]
+            )
+        tbl = Table(rows, colWidths=acct_col_widths, repeatRows=1)
+        tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), c_bg),
+                    ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+                    ("LINEBELOW", (0, 0), (-1, -1), 0.4, c_border),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        story.append(Spacer(1, 5))
+        if len(grp_accts) <= 8:
+            story.append(KeepTogether([grp_header, tbl]))
+        else:
+            story.append(grp_header)
+            story.append(tbl)
+
+    for group_title, type_set in ACCOUNT_GROUP_ORDER:
+        grp_accts = [a for a in active_accounts if (a.get("account_type") or "") in type_set]
+        if not grp_accts:
+            continue
+        for a in grp_accts:
+            seen_ids.add(int(a["id"]))
+        grp_sum = sum(float(a["current_balance"] or 0.0) for a in grp_accts)
+        _append_account_group(group_title, grp_accts, grp_sum)
+
+    other_accts = [a for a in active_accounts if int(a["id"]) not in seen_ids]
+    if other_accts:
+        _append_account_group("Other Accounts", other_accts, None)
+    if not active_accounts:
+        story.append(Paragraph("No accounts recorded yet.", s_body))
+    if hidden_accounts:
+        h_items = ", ".join(f"{e(a['name'])} ({e(a['where_held'])})" for a in hidden_accounts)
+        story.append(Spacer(1, 4))
+        story.append(Paragraph(f"<b>Hidden accounts archived in CSVs:</b> {h_items}", s_sub))
+
+    # Section 2: Recurring Bills & Subscriptions
+    story.append(Paragraph(f"2. All Recurring Bills &amp; Subscriptions ({len(active_bills)} Active)", s_h2))
+    story.append(
+        Paragraph(
+            f"Estimated total: <b>{e(_fmt_money(monthly_recurring_total))}/month</b> "
+            f"({e(_fmt_money(annual_recurring_total))}/year). "
+            f"A spreadsheet copy is saved as <font name='Courier'>{e(rec_csv_name)}</font>.",
+            s_body,
+        )
+    )
+
+    if manual_pay_bills:
+        m_names = ", ".join(f"<b>{e(b['name'])}</b> ({e(b.get('occurrence_label') or 'Monthly')})" for b in manual_pay_bills)
+        callout = Table(
+            [[Paragraph(f"<b>Action Needed — Bills NOT on Autopay ({len(manual_pay_bills)}):</b><br/>{m_names}", s_warn)]],
+            colWidths=[page_w],
+        )
+        callout.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), c_warn_bg),
+                    ("BOX", (0, 0), (-1, -1), 0.75, c_warn_border),
+                    ("TOPPADDING", (0, 0), (-1, -1), 7),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 9),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+                ]
+            )
+        )
+        story.append(Spacer(1, 3))
+        story.append(callout)
+        story.append(Spacer(1, 6))
+
+    if active_bills:
+        rec_col_widths = [page_w * 0.25, page_w * 0.20, page_w * 0.12, page_w * 0.20, page_w * 0.11, page_w * 0.12]
+        rec_rows: List[List[Any]] = [
+            [
+                Paragraph("BILL / SUBSCRIPTION", s_th),
+                Paragraph("SCHEDULE &amp; NEXT DUE", s_th),
+                Paragraph("PAYMENT", s_th),
+                Paragraph("PAID FROM", s_th),
+                Paragraph("AMOUNT", s_th_r),
+                Paragraph("EST. MONTHLY", s_th_r),
+            ]
+        ]
+        for b in active_bills:
+            kind_label = "Subscription" if b.get("is_subscription") else "Bill"
+            next_due = b.get("next_due_date") or "—"
+            pay_html = (
+                f"<b><font color='{c_ok_ink.hexval()}'>Autopay</font></b>"
+                if b.get("is_autopay")
+                else f"<b><font color='{c_warn_ink.hexval()}'>Manual Pay</font></b>"
+            )
+            rec_rows.append(
+                [
+                    Paragraph(f"<b>{e(b['name'])}</b><br/><font size='7.2' color='#78746C'>{kind_label} · {e(b.get('category_name') or 'Uncategorized')}</font>", s_cell),
+                    Paragraph(f"{e(b.get('occurrence_label') or 'Monthly')}<br/><font size='7.2' color='#78746C'>Next: {e(next_due)}</font>", s_cell),
+                    Paragraph(pay_html, s_cell),
+                    Paragraph(f"{e(b['payment_account_label'])}<br/><font size='7.2' color='#78746C'>{e(b['payment_institution'])}</font>", s_cell),
+                    Paragraph(f"<b>{e(_fmt_money(b.get('expected_amount')))}</b>", s_cell_r),
+                    Paragraph(f"<font color='#78746C'>{e(_fmt_money(b.get('monthly_equivalent')))}/mo</font>", s_cell_r),
+                ]
+            )
+        rec_tbl = Table(rec_rows, colWidths=rec_col_widths, repeatRows=1)
+        rec_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), c_bg),
+                    ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+                    ("LINEBELOW", (0, 0), (-1, -1), 0.4, c_border),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        story.append(rec_tbl)
+    else:
+        story.append(Paragraph("No active recurring bills or subscriptions recorded yet.", s_body))
+
+    # Section 3: How to Continue
+    story.append(Paragraph("3. How to Continue in Monarch Money, Quicken Simplifi, or Sol", s_h2))
+    story.append(
+        Paragraph(
+            "You do <b>not</b> need to maintain our self-hosted Home Assistant app if you prefer a standard commercial app. "
+            "Every transaction and historical balance is already exported in this same Google Drive folder in both "
+            "Monarch Money and Quicken Simplifi formats:",
+            s_body,
+        )
+    )
+    story.append(Paragraph("Option A — Continue in Monarch Money (Easiest All-in-One)", s_h3))
+    for idx, step in enumerate(
+        [
+            "Create an account at <b>monarchmoney.com</b> and link each bank/card listed in Section 1 above.",
+            f"Open <font name='Courier'>{e(monarch_zip_name)}</font> in this Google Drive folder.",
+            "To import transaction history, upload <font name='Courier'>All_Accounts_Transactions.csv</font> (or individual files from the <font name='Courier'>Accounts/</font> folder into each matching account).",
+            "To keep our historical Net Worth chart, upload <font name='Courier'>All_Accounts_Balances.csv</font> (or files from <font name='Courier'>Balances/</font>) under Monarch's <i>Upload Balance History</i> option.",
+            "Use Section 2 above to verify recurring bills and autopay dates inside Monarch's <i>Recurring</i> tab.",
+        ],
+        start=1,
+    ):
+        story.append(Paragraph(f"{idx}. {step}", s_step))
+
+    story.append(Paragraph("Option B — Continue in Quicken Simplifi", s_h3))
+    for idx, step in enumerate(
+        [
+            "Create an account at <b>simplifi.quicken.com</b> and connect our banks from Section 1.",
+            f"Open <font name='Courier'>{e(simplifi_zip_name)}</font> in this Google Drive folder.",
+            "Inside <font name='Courier'>Accounts/</font>, there is one ready-to-import CSV per account matching Simplifi's exact 7-column template (<font name='Courier'>Date,Payee,Amount,Category,Tags,Notes,Check_No</font> with <font name='Courier'>M/D/YY</font> dates). Open each account in the Simplifi Web App → <i>Import Transactions</i> and upload its matching file.",
+            "To restore historical Net Worth &amp; investment graphs, open each account → <i>Import Transactions → Import Historical Balance</i> and upload its matching <font name='Courier'>Date,Amount</font> CSV from <font name='Courier'>Balances/</font>.",
+        ],
+        start=1,
+    ):
+        story.append(Paragraph(f"{idx}. {step}", s_step))
+
+    story.append(Paragraph("Option C — Keep Using Sol (Home Assistant)", s_h3))
+    story.append(
+        Paragraph(
+            f"1. If you ever reinstall Sol on a new machine, open <b>Sol → Settings → Exports &amp; Backups</b>, "
+            f"tap <b>Restore .backup / .db</b>, and select <font name='Courier'>{e(sol_backup_name)}</font> from this folder. "
+            "Everything (accounts, history, rules, recurring bills, and settings) comes back intact.",
+            s_step,
+        )
+    )
+
+    # Section 4: Monthly Budget Categories
+    story.append(Paragraph(f"4. Monthly Budget Categories ({e(cur_month)})", s_h2))
+    story.append(Paragraph("Our household spending categories and any planned monthly targets:", s_body))
+    if cat_rows:
+        cat_by_group: Dict[str, List[str]] = {}
+        for cr in cat_rows:
+            planned = cr["planned_amount"]
+            planned_txt = f" ({_fmt_money(planned)}/mo)" if planned is not None and float(planned) > 0 else ""
+            cat_by_group.setdefault(cr["group_name"] or "Other", []).append(f"{cr['name']}{planned_txt}")
+        cat_table_rows = []
+        for grp_name, items in cat_by_group.items():
+            cat_table_rows.append(
+                [
+                    Paragraph(f"<b>{e(grp_name)}</b>", s_cell),
+                    Paragraph(e(", ".join(items)), s_cell),
+                ]
+            )
+        cat_tbl = Table(cat_table_rows, colWidths=[page_w * 0.25, page_w * 0.75])
+        cat_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+                    ("LINEBELOW", (0, 0), (-1, -1), 0.4, c_border),
+                    ("BACKGROUND", (0, 0), (0, -1), c_bg),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        story.append(cat_tbl)
+    else:
+        story.append(Paragraph("No categories configured yet.", s_body))
+
+    doc.build(story, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
+    return buf.getvalue()
+
