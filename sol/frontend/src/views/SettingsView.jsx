@@ -425,13 +425,33 @@ export default function SettingsView({
       const results = res?.results || [];
       const syncedCount = results.filter((r) => r.status === 'ok').length;
       const skippedCount = results.filter((r) => r.status === 'skipped_cadence').length;
+      const failedResults = results.filter(
+        (r) => r.status && r.status !== 'ok' && r.status !== 'skipped' && r.status !== 'skipped_cadence'
+      );
       const pendingResolved = results.reduce((sum, r) => sum + Number(r.pending_resolved || 0), 0);
       const stalePruned = results.reduce((sum, r) => sum + Number(r.stale_pending_pruned || 0), 0);
       const pendingParts = [];
       if (pendingResolved > 0) pendingParts.push(`${pendingResolved} pending resolved`);
       if (stalePruned > 0) pendingParts.push(`${stalePruned} vanished hold${stalePruned === 1 ? '' : 's'} removed`);
       const pendingSuffix = pendingParts.length > 0 ? ` · ${pendingParts.join(', ')}` : '';
-      if (isSyncAll) {
+      if (failedResults.length > 0) {
+        const firstErr = failedResults[0];
+        const instName =
+          firstErr.institution_name ||
+          institutions.find((i) => i.id === (firstErr.institution_id ?? institutionId))?.name;
+        const errLabel = instName
+          ? `${instName}: ${firstErr.error || firstErr.status}`
+          : firstErr.error || firstErr.status;
+        if (isSyncAll) {
+          notify(
+            syncedCount > 0
+              ? `Synced ${syncedCount} bank${syncedCount === 1 ? '' : 's'}, but ${failedResults.length} failed (${errLabel})`
+              : `Sync failed for ${failedResults.length} bank${failedResults.length === 1 ? '' : 's'} (${errLabel})`
+          );
+        } else {
+          notify(`Sync failed: ${errLabel}`);
+        }
+      } else if (isSyncAll) {
         if (syncedCount === 0 && skippedCount > 0) {
           notify(`Skipped ${skippedCount} non-daily bank${skippedCount === 1 ? '' : 's'} (no daily accounts to sync)`);
         } else if (skippedCount > 0) {

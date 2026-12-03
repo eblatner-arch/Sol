@@ -83,9 +83,72 @@ def normalize_custom_dates_repeat(raw: Any) -> str:
     return "none"
 
 
+def _apply_bill_date_bounds(bill: Dict[str, Any], occs: List[str]) -> List[str]:
+    start_d = (bill.get("start_date") or "").strip()[:10]
+    end_d = (bill.get("end_date") or "").strip()[:10]
+    if not start_d and not end_d:
+        return occs
+    out: List[str] = []
+    for d in occs:
+        if start_d and d < start_d:
+            continue
+        if end_d and d > end_d:
+            continue
+        out.append(d)
+    return out
+
+
+def _shift_month_str(month_str: str, delta_months: int) -> str:
+    y = int(month_str[:4])
+    m = int(month_str[5:7]) + delta_months
+    while m < 1:
+        m += 12
+        y -= 1
+    while m > 12:
+        m -= 12
+        y += 1
+    return f"{y:04d}-{m:02d}"
+
+
+def assign_tx_to_nearest_bill_occurrence(
+    bill: Dict[str, Any],
+    tx_date: str,
+    window_days: int = 7,
+) -> Optional[str]:
+    """
+    Finds the nearest scheduled occurrence of `bill` within ±`window_days` of `tx_date`,
+    crossing month boundaries cleanly (e.g. a Nov 29 paycheck maps to its Dec 1 due date).
+    Returns the occurrence ISO date ('YYYY-MM-DD') or None if no occurrence falls within the window.
+    """
+    clean_d = (tx_date or "").strip()[:10]
+    if len(clean_d) != 10:
+        return None
+    try:
+        tx_dt = date.fromisoformat(clean_d)
+    except ValueError:
+        return None
+    base_month = clean_d[:7]
+    cand_occs: List[str] = []
+    for delta in (-1, 0, 1):
+        cand_occs.extend(get_bill_occurrences_in_month(bill, _shift_month_str(base_month, delta)))
+    best_occ: Optional[str] = None
+    best_dist = window_days + 1
+    for occ in cand_occs:
+        try:
+            occ_dt = date.fromisoformat(occ[:10])
+        except ValueError:
+            continue
+        dist = abs((tx_dt - occ_dt).days)
+        if dist <= window_days and dist < best_dist:
+            best_dist = dist
+            best_occ = occ[:10]
+    return best_occ
+
+
 def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[str]:
     """
     Returns sorted ISO date strings ('YYYY-MM-DD') on which `bill` occurs during `month_str` ('YYYY-MM').
+    Respects optional `start_date` and `end_date` bounds on the bill.
     Supports:
       - frequency='weekly'       (every `interval_count` week(s) from anchor_date)
       - frequency='monthly'      (every `interval_count` month(s) on `monthly_days` or single `due_day`, clamping days > month length to last day)
@@ -109,17 +172,19 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
         repeat = normalize_custom_dates_repeat(bill.get("custom_dates_repeat"))
         if repeat == "yearly":
             md_pairs = sorted({(int(d[5:7]), int(d[8:10])) for d in dates})
-            return sorted(
+            occs = sorted(
                 {
                     _clamped_day(year, month, day_num).isoformat()
                     for (m_num, day_num) in md_pairs
                     if m_num == month
                 }
             )
+            return _apply_bill_date_bounds(bill, occs)
         if repeat == "monthly":
             day_nums = sorted({int(d[8:10]) for d in dates})
-            return sorted({_clamped_day(year, month, day_num).isoformat() for day_num in day_nums})
-        return [d for d in dates if d[:7] == f"{year:04d}-{month:02d}"]
+            occs = sorted({_clamped_day(year, month, day_num).isoformat() for day_num in day_nums})
+            return _apply_bill_date_bounds(bill, occs)
+        return _apply_bill_date_bounds(bill, [d for d in dates if d[:7] == f"{year:04d}-{month:02d}"])
 
     if freq == "weekly":
         anchor = _anchor_date_for_bill(bill, year, month)
@@ -140,17 +205,30 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
             if cur >= m_start:
                 dates.append(cur.isoformat())
             cur += timedelta(days=step)
-        return dates
+        return _apply_bill_date_bounds(bill, dates)
 
     if freq == "yearly":
-        anchor = _anchor_date_for_bill(bill, year, month)
+        raw_anchor = (bill.get("anchor_date") or "").strip()
+        if raw_anchor:
+            anchor = _anchor_date_for_bill(bill, year, month)
+        else:
+            # Legacy rows without anchor_date fall back to start_date or created_at month (never every month!)
+            fallback_src = (bill.get("start_date") or bill.get("created_at") or "").strip()[:10]
+            try:
+                fb_dt = date.fromisoformat(fallback_src) if len(fallback_src) == 10 else None
+            except ValueError:
+                fb_dt = None
+            if fb_dt is not None:
+                anchor = _clamped_day(fb_dt.year, fb_dt.month, int(bill.get("due_day") or fb_dt.day))
+            else:
+                anchor = _clamped_day(year, 1, int(bill.get("due_day") or 1))
         if month != anchor.month:
             return []
-        if (bill.get("anchor_date") or "").strip() and year < anchor.year:
+        if raw_anchor and year < anchor.year:
             return []
         if (year - anchor.year) % interval != 0:
             return []
-        return [_clamped_day(year, month, anchor.day).isoformat()]
+        return _apply_bill_date_bounds(bill, [_clamped_day(year, month, anchor.day).isoformat()])
 
     # Default: monthly (every `interval` month(s), supporting 1 or many days of month)
     due_day = int(bill.get("due_day") or 1)
@@ -168,7 +246,7 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
             except ValueError:
                 pass
         target_days = m_days if m_days else [due_day]
-        return sorted({_clamped_day(year, month, d).isoformat() for d in target_days})
+        return _apply_bill_date_bounds(bill, sorted({_clamped_day(year, month, d).isoformat() for d in target_days}))
 
     anchor = _anchor_date_for_bill(bill, year, 1)
     month_diff = (year - anchor.year) * 12 + (month - anchor.month)
@@ -177,21 +255,26 @@ def get_bill_occurrences_in_month(bill: Dict[str, Any], month_str: str) -> List[
     if month_diff % interval != 0:
         return []
     target_days = m_days if m_days else [anchor.day if raw_anchor else due_day]
-    return sorted({_clamped_day(year, month, d).isoformat() for d in target_days})
+    return _apply_bill_date_bounds(bill, sorted({_clamped_day(year, month, d).isoformat() for d in target_days}))
 
 
 def get_next_occurrence_date(bill: Dict[str, Any], today: Optional[date] = None) -> Optional[str]:
     ref = today or date.today()
+    ref_iso = ref.isoformat()
+    end_d = (bill.get("end_date") or "").strip()[:10]
+    if end_d and ref_iso > end_d:
+        return None
     freq = (bill.get("frequency") or "monthly").strip().lower()
     if freq == "custom_dates" and normalize_custom_dates_repeat(bill.get("custom_dates_repeat")) == "none":
-        for d in parse_custom_dates(bill.get("custom_dates")):
-            if d >= ref.isoformat():
+        for d in _apply_bill_date_bounds(bill, parse_custom_dates(bill.get("custom_dates"))):
+            if d >= ref_iso:
                 return d
         return None
     # Scan up to 36 months ahead for the first occurrence >= ref
     y, m = ref.year, ref.month
-    ref_iso = ref.isoformat()
     for _ in range(36):
+        if end_d and f"{y:04d}-{m:02d}" > end_d[:7]:
+            break
         occs = get_bill_occurrences_in_month(bill, f"{y:04d}-{m:02d}")
         for d in occs:
             if d >= ref_iso:
@@ -371,10 +454,16 @@ def _split_tiles(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         is_income = item.get("flow_type") == "income"
         n = len(occ)
         per_planned = round(float(item.get("planned_amount") or 0) / n, 2)
-        # Extra matches beyond occurrence count fold into the last tile
+        # Assign each matched tx to its nearest occurrence tile by date
+        occ_dates = [date.fromisoformat(d) for d in occ]
         buckets: List[List[Dict[str, Any]]] = [[] for _ in range(n)]
-        for i, t in enumerate(matched):
-            buckets[min(i, n - 1)].append(t)
+        for t in matched:
+            try:
+                td = date.fromisoformat(str(t["tx_date"])[:10])
+                best_idx = min(range(n), key=lambda k: abs((td - occ_dates[k]).days))
+            except ValueError:
+                best_idx = n - 1
+            buckets[best_idx].append(t)
         for idx, d in enumerate(occ):
             ms = buckets[idx]
             paid = sum(t["amount"] for t in ms if t["amount"] > 0) if is_income else sum(-t["amount"] for t in ms)
@@ -401,6 +490,34 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     target_month = month or current_month_str()
     targets = _resolve_budget_targets(conn, target_month)
 
+    try:
+        t_year = int(target_month[:4])
+        t_mon = int(target_month[5:7])
+    except (ValueError, IndexError):
+        td = date.today()
+        t_year, t_mon = td.year, td.month
+    m_start_dt = date(t_year, t_mon, 1)
+    m_end_dt = date(t_year, t_mon, calendar.monthrange(t_year, t_mon)[1])
+    buf_start_iso = (m_start_dt - timedelta(days=7)).isoformat()
+    buf_end_iso = (m_end_dt + timedelta(days=7)).isoformat()
+
+    # Preload active bills so cross-month bill/paycheck transactions (e.g. Nov 29 for Dec 1 due date)
+    # are assigned to their nearest occurrence within ±7 days instead of strict calendar-month bucketing.
+    bill_rows = conn.execute(
+        """
+        SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name,
+               c.budget_bucket AS category_bucket, a.name AS account_name,
+               ta.name AS transfer_account_name
+        FROM bills b
+        LEFT JOIN categories c ON c.id = b.category_id
+        LEFT JOIN accounts a ON a.id = b.account_id
+        LEFT JOIN accounts ta ON ta.id = b.transfer_account_id
+        WHERE b.is_active = 1
+        ORDER BY b.due_day ASC, b.sort_order ASC, b.id ASC
+        """
+    ).fetchall()
+    bills_by_id: Dict[int, Dict[str, Any]] = {int(r["id"]): dict(r) for r in bill_rows}
+
     tx_rows = conn.execute(
         """
         SELECT
@@ -416,14 +533,17 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN categories c ON c.id = t.category_id
         LEFT JOIN category_groups cg ON cg.id = c.group_id
-        WHERE strftime('%Y-%m', t.tx_date) = ?
+        WHERE (
+            strftime('%Y-%m', t.tx_date) = ?
+            OR (t.bill_id IS NOT NULL AND t.tx_date >= ? AND t.tx_date <= ?)
+        )
           AND t.is_hidden = 0
           AND COALESCE(t.is_split_parent, 0) = 0
           AND a.is_hidden = 0
           AND COALESCE(c.budget_bucket, '') != 'ignored'
         ORDER BY t.tx_date DESC, t.id DESC
         """,
-        (target_month,),
+        (target_month, buf_start_iso, buf_end_iso),
     ).fetchall()
 
     actual_income = 0.0
@@ -437,6 +557,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     for row in tx_rows:
         tx = dict(row)
         amt = float(tx["amount"])
+        tx_cal_month = str(tx["tx_date"])[:7]
         is_bill_tx = bool(tx.get("is_bill")) or (tx.get("bill_id") is not None)
         cat_bucket = tx.get("category_bucket")
         grp_section = tx.get("group_section")
@@ -444,11 +565,21 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
         excluded_budget = bool(tx.get("exclude_from_budget"))
         opted_in_xfer_budget = bool(tx.get("include_transfer_in_budget"))
 
-        # Linked recurring transactions ALWAYS count toward Paid status on their recurring schedule
+        # Linked recurring transactions ALWAYS count toward Paid status on their nearest occurrence's month (±7d)
         # (even if marked as a transfer). For transfers, only match the outflow side (amt < 0).
         if tx.get("bill_id") is not None:
-            if (not is_xfer) or amt < 0:
-                bill_txs_by_bill_id.setdefault(int(tx["bill_id"]), []).append(tx)
+            bid = int(tx["bill_id"])
+            b_def = bills_by_id.get(bid)
+            if b_def is not None:
+                nearest_occ = assign_tx_to_nearest_bill_occurrence(b_def, tx["tx_date"], window_days=7)
+                assigned_month = nearest_occ[:7] if nearest_occ else tx_cal_month
+            else:
+                assigned_month = tx_cal_month
+            if assigned_month == target_month and ((not is_xfer) or amt < 0):
+                bill_txs_by_bill_id.setdefault(bid, []).append(tx)
+            continue
+
+        if tx_cal_month != target_month:
             continue
 
         if excluded_budget:
@@ -478,19 +609,7 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
     planned_income = round(targets.get(("income", 0, 0, 0, "income"), 0.0), 2)
     income_basis = planned_income if planned_income > 0 else actual_income
 
-    bill_rows = conn.execute(
-        """
-        SELECT b.*, c.name AS category_name, c.icon AS category_icon, c.group_name AS category_group_name,
-               c.budget_bucket AS category_bucket, a.name AS account_name,
-               ta.name AS transfer_account_name
-        FROM bills b
-        LEFT JOIN categories c ON c.id = b.category_id
-        LEFT JOIN accounts a ON a.id = b.account_id
-        LEFT JOIN accounts ta ON ta.id = b.transfer_account_id
-        WHERE b.is_active = 1
-        ORDER BY b.due_day ASC, b.sort_order ASC, b.id ASC
-        """
-    ).fetchall()
+    # bill_rows already loaded above for cross-month occurrence assignment
 
     try:
         skipped_bill_ids = {
@@ -567,6 +686,8 @@ def get_monthly_budget_view(conn: sqlite3.Connection, month: Optional[str] = Non
             "frequency": b["frequency"],
             "interval_count": b["interval_count"],
             "anchor_date": b.get("anchor_date"),
+            "start_date": b.get("start_date"),
+            "end_date": b.get("end_date"),
             "custom_dates": b["custom_dates"],
             "custom_dates_repeat": b["custom_dates_repeat"],
             "monthly_days": b["monthly_days"],

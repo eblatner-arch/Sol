@@ -2594,18 +2594,19 @@ def test_sync_all_daily_only_skips_monthly_and_manual_2fa_institutions(tmp_path,
 
         assert r_mix["status"] == "ok"
         assert r_mix["balances_written"] == 1
-        assert r_mix["tx_added"] == 1
+        # v1.36.11 (#1): daily_only only gates balance writes so per-Item cursor advances never drop transactions
+        assert r_mix["tx_added"] == 2
         assert r_2fa_m["status"] == "skipped_cadence"
         assert r_2fa_man["status"] == "skipped_cadence"
 
         # Crucial: Plaid was NEVER called for either 2FA institution!
         assert called_creds == ["tok_mixed"]
 
-        # Inside mixed bank: daily account got balance + tx; monthly account got neither!
+        # Inside mixed bank: daily account got balance + tx; monthly account skipped balance write but preserved its tx!
         assert conn.execute("SELECT COUNT(*) FROM account_balances WHERE account_id = ?", (a_daily,)).fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM account_balances WHERE account_id = ?", (a_monthly_mix,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM transactions WHERE account_id = ?", (a_daily,)).fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM transactions WHERE account_id = ?", (a_monthly_mix,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM transactions WHERE account_id = ?", (a_monthly_mix,)).fetchone()[0] == 1
 
         # Explicit single-bank sync on the 2FA monthly bank STILL works when user triggers it directly
         r_single = sync_single_institution(conn, i_2fa_monthly, provider=provider, force_write=True, daily_only=False)
@@ -5329,7 +5330,8 @@ def test_v1360_smart_history_mask_transfers_learned_names_and_tip_merge(tmp_path
             bills=[],
             category_buckets=cat_buckets,
         )
-        assert st_post == "added"
+        # v1.36.11 (#9): pending->posted settlement returns 'modified' instead of inflating 'added'
+        assert st_post == "modified"
         assert conn.execute("SELECT id FROM transactions WHERE external_tx_id = 'plaid_pend_1'").fetchone() is None
         merged = dict(conn.execute("SELECT * FROM transactions WHERE external_tx_id = 'plaid_post_1'").fetchone())
         assert merged["is_pending"] == 0
@@ -6852,6 +6854,531 @@ def test_v13610_pending_toggle_reconcile_prune_and_alerts(temp_db: str):
         assert f"plaid-degraded-{somerset_id}" not in alert_ids
 
 
+def test_v13611_sync_daily_only_removals_and_per_institution_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Regression test for v1.36.11 #1 & #5:
+    - #1: `daily_only=True` still processes `removed_external_tx_ids` for non-daily
+      `transactions`-mode accounts on a mixed Plaid item (no ghost rows left behind).
+    - #5: `sync_all_institutions` isolates a raising institution so subsequent banks
+      still complete and commit cleanly.
+    """
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.providers.base import NormalizedAccount, ProviderSyncResult, SyncProvider
+    from sol.backend.sync_service import sync_all_institutions, sync_single_institution
+
+    db_file = str(tmp_path / "v13611_sync.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    init_db(db_file)
+
+    class _MixedRemovalAndFailureProvider(SyncProvider):
+        provider_name = "plaid"
+
+        def sync_institution(self, decrypted_credential: str, sync_cursor=None, product_scope="transactions"):
+            if decrypted_credential == "tok_boom":
+                raise RuntimeError("Simulated bank timeout")
+            return ProviderSyncResult(
+                accounts=[
+                    NormalizedAccount("ext_d", "Daily Checking", None, "1111", "checking", 2000.0),
+                    NormalizedAccount("ext_m", "Monthly Checking", None, "2222", "checking", 5000.0),
+                ],
+                added=[],
+                modified=[],
+                removed_external_tx_ids=["plaid_ghost_on_monthly"],
+                next_cursor="cur_after_remove",
+                status="ok",
+            )
+
+    provider = _MixedRemovalAndFailureProvider()
+    with get_db(db_file) as conn:
+        i_bad = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_bad', 'Failing Bank', ?, 'ok')",
+                (encrypt_secret("tok_boom", key_file),),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_bad', 'Bad Checking', 'checking', 'transactions', 'daily')",
+            (i_bad,),
+        )
+
+        i_ok = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_ok', 'Good Bank', ?, 'ok')",
+                (encrypt_secret("tok_ok", key_file),),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_d', 'Daily Checking', 'checking', 'transactions', 'daily')",
+            (i_ok,),
+        )
+        a_monthly = int(
+            conn.execute(
+                "INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence) VALUES (?, 'ext_m', 'Monthly Checking', 'checking', 'transactions', 'monthly')",
+                (i_ok,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending) VALUES (?, 'plaid_ghost_on_monthly', '2026-12-01', -45.0, 'GHOST HOLD', 'Ghost Hold', 1)",
+            (a_monthly,),
+        )
+        conn.commit()
+
+        results = sync_all_institutions(conn, provider=provider, force_write=False, daily_only=True)
+        by_id = {r["institution_id"]: r for r in results}
+        assert by_id[i_bad]["status"] == "error"
+        assert "Simulated bank timeout" in by_id[i_bad]["error"]
+        assert by_id[i_ok]["status"] == "ok"
+        assert by_id[i_ok]["tx_removed"] == 1
+        # Ghost row on monthly-cadence account was removed despite daily_only=True
+        assert conn.execute("SELECT id FROM transactions WHERE external_tx_id = 'plaid_ghost_on_monthly'").fetchone() is None
+
+
+def test_v13611_cross_month_recurring_matching_anchor_default_and_date_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Regression test for v1.36.11 #2, #13, #14:
+    - #2: A paycheck due on the 1st that posts Nov 29 assigns to December (not November).
+    - #13: Yearly bills without anchor_date default anchor_date on create, and legacy
+      anchor-less yearly rows occur once a year rather than every month.
+    - #14: Recurring start_date and end_date bound monthly occurrences and next due date.
+    """
+    from fastapi.testclient import TestClient
+    from sol.backend.budget_service import get_bill_occurrences_in_month, get_next_occurrence_date
+    from sol.backend.main import app
+
+    db_file = str(tmp_path / "v13611_recurring.db")
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with TestClient(app) as client:
+        chk = client.post("/api/accounts", json={"name": "Checking", "account_type": "checking"}).json()["id"]
+
+        # #2: Paycheck due 1st of month
+        pay_id = client.post(
+            "/api/bills",
+            json={
+                "name": "Airline Payroll",
+                "expected_amount": 5000.0,
+                "due_day": 1,
+                "flow_type": "income",
+                "account_id": chk,
+                "match_merchant_regex": "airline payroll",
+            },
+        ).json()["id"]
+
+        # Nov 1 paycheck posts Nov 1; Dec 1 paycheck posts early on Nov 29!
+        client.post(
+            "/api/transactions",
+            json={"account_id": chk, "tx_date": "2026-11-01", "amount": 5000.0, "merchant_raw": "AIRLINE PAYROLL 1"},
+        )
+        client.post(
+            "/api/transactions",
+            json={"account_id": chk, "tx_date": "2026-11-29", "amount": 5200.0, "merchant_raw": "AIRLINE PAYROLL 2"},
+        )
+
+        b_nov = client.get("/api/budget?month=2026-11").json()
+        b_dec = client.get("/api/budget?month=2026-12").json()
+        nov_item = next(i for i in b_nov["income_section"]["items"] if i["id"] == pay_id)
+        dec_item = next(i for i in b_dec["income_section"]["items"] if i["id"] == pay_id)
+        assert nov_item["is_paid"] is True
+        assert nov_item["actual_paid"] == pytest.approx(5000.0)
+        assert dec_item["is_paid"] is True
+        assert dec_item["actual_paid"] == pytest.approx(5200.0)
+
+        # #13: Yearly bill created without anchor_date gets a defaulted anchor_date
+        yr_resp = client.post(
+            "/api/bills",
+            json={"name": "Annual Prime", "expected_amount": 139.0, "frequency": "yearly", "due_day": 10},
+        )
+        assert yr_resp.status_code == 200
+        yr_id = yr_resp.json()["id"]
+        with get_db(db_file) as conn:
+            yr_row = dict(conn.execute("SELECT * FROM bills WHERE id = ?", (yr_id,)).fetchone())
+            assert yr_row["anchor_date"] is not None
+
+        # Legacy yearly row with anchor_date=NULL only occurs in 1 month per year (not 12!)
+        legacy_yearly = {"frequency": "yearly", "interval_count": 1, "due_day": 15, "anchor_date": None, "created_at": "2026-04-01"}
+        occ_months = [m for m in range(1, 13) if get_bill_occurrences_in_month(legacy_yearly, f"2026-{m:02d}")]
+        assert occ_months == [4]
+
+        # #14: start_date and end_date bound occurrences & next occurrence
+        bounded_id = client.post(
+            "/api/bills",
+            json={
+                "name": "Seasonal Pool",
+                "expected_amount": 100.0,
+                "due_day": 10,
+                "start_date": "2026-06-01",
+                "end_date": "2026-08-31",
+            },
+        ).json()["id"]
+        with get_db(db_file) as conn:
+            b_row = dict(conn.execute("SELECT * FROM bills WHERE id = ?", (bounded_id,)).fetchone())
+            assert get_bill_occurrences_in_month(b_row, "2026-05") == []
+            assert get_bill_occurrences_in_month(b_row, "2026-06") == ["2026-06-10"]
+            assert get_bill_occurrences_in_month(b_row, "2026-09") == []
+            assert get_next_occurrence_date(b_row, today=date(2026, 9, 1)) is None
+
+
+def test_v13611_rules_transfer_guard_reviewed_protection_and_consolidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Regression test for v1.36.11 #3, #4, #6, #7, #11:
+    - #3: Transfer Override Guard preserves linked transfers (transfer_peer_tx_id) & CC payments.
+    - #4: apply_rules_to_existing does not rename/reset reviewed bill-linked transactions.
+    - #6: rule_matches_tx safely handles account_id=None without TypeError.
+    - #7: Single-token Tier-2 bill ('Amazon', $12) enforces tighter tolerance & ±7d unpaid window.
+    - #11: consolidate_redundant_bill_rules anchors exact patterns and preserves distinct rules.
+    """
+    from sol.backend.rules import (
+        apply_rules_to_existing,
+        consolidate_redundant_bill_rules,
+        evaluate_transaction_enrichment,
+        rule_matches_tx,
+    )
+
+    db_file = str(tmp_path / "v13611_rules.db")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    init_db(db_file)
+
+    # #6: account_id=None with match_account_id returns False (no TypeError)
+    assert rule_matches_tx(
+        {"enabled": 1, "match_account_id": 5, "match_merchant_regex": "test"},
+        {"account_id": None, "amount": -10.0, "merchant_raw": "TEST"},
+    ) is False
+
+    with get_db(db_file) as conn:
+        chk = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking', 'checking')").lastrowid)
+        cc = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Sapphire', 'credit')").lastrowid)
+        g = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Bills', 'expense', 'fixed')").lastrowid)
+        c_bills = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Bills', 'General Bills', 'fixed')", (g,)).lastrowid)
+        c_other = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Bills', 'Other', 'fixed')", (g,)).lastrowid)
+
+        # #3: Non-transfer-shaped bill matching a CC payment or linked transfer preserves is_transfer=1
+        b_cc = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex) VALUES ('Sapphire Payment', 1200.0, 15, ?, ?, 'sapphire')",
+            (c_bills, chk),
+        ).lastrowid)
+        e_cc = evaluate_transaction_enrichment(
+            conn,
+            {
+                "account_id": chk,
+                "tx_date": "2026-11-15",
+                "amount": -1200.0,
+                "merchant_raw": "SAPPHIRE AUTOPAY",
+                "is_transfer": 1,
+                "transfer_account_id": cc,
+                "transfer_peer_tx_id": 999,
+            },
+        )
+        assert e_cc["bill_id"] == b_cc
+        assert e_cc["is_transfer"] == 1
+        assert e_cc["transfer_account_id"] == cc
+
+        # #4: Already-reviewed bill-linked tx is NOT renamed or stripped of transfer flags on apply_rules_to_existing
+        tx_rev_bill = int(conn.execute(
+            """
+            INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, bill_id, is_bill, is_transfer, is_reviewed)
+            VALUES (?, '2026-11-15', -1200.0, 'SAPPHIRE AUTOPAY LONG DESCRIPTION HERE', 'My Custom Reviewed Name', ?, ?, 1, 1, 1)
+            """,
+            (chk, c_other, b_cc),
+        ).lastrowid)
+        apply_rules_to_existing(conn, only_uncategorized=False)
+        rev_row = dict(conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_rev_bill,)).fetchone())
+        assert rev_row["merchant_clean"] == "My Custom Reviewed Name"
+        assert rev_row["category_id"] == c_other
+        assert rev_row["is_transfer"] == 1
+
+        # #7: Single-token small bill ('Amazon', $12, due day 15) rejects $25 purchase on day 2
+        conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id) VALUES ('Amazon', 12.0, 15, ?, ?)",
+            (c_bills, cc),
+        )
+        e_amz_far = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": cc, "tx_date": "2026-11-02", "amount": -25.0, "merchant_raw": "AMAZON MKTPLACE"},
+        )
+        assert e_amz_far["bill_id"] is None
+
+        # #11: Exact rule anchors as ^...$; rule with distinct category is preserved
+        b_exact = int(conn.execute("INSERT INTO bills (name, expected_amount, due_day, category_id) VALUES ('Hulu', 18.0, 5, ?)", (c_bills,)).lastrowid)
+        r_exact = int(conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, set_bill_id, set_is_bill, enabled) VALUES (10, 'exact', 'Hulu', ?, 1, 1)",
+            (b_exact,),
+        ).lastrowid)
+        r_distinct_cat = int(conn.execute(
+            "INSERT INTO rules (priority, match_type, match_merchant_regex, set_category_id, set_bill_id, set_is_bill, enabled) VALUES (20, 'contains', 'hulu', ?, ?, 1, 1)",
+            (c_other, b_exact),
+        ).lastrowid)
+        cons = consolidate_redundant_bill_rules(conn)
+        assert r_exact in cons["deleted_rule_ids"]
+        assert r_distinct_cat not in cons["deleted_rule_ids"]
+        b_exact_row = conn.execute("SELECT match_merchant_regex FROM bills WHERE id = ?", (b_exact,)).fetchone()
+        assert b_exact_row["match_merchant_regex"] == "^Hulu$"
+
+
+def test_v13611_transfers_pending_income_discovery_and_watchdogs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Regression test for v1.36.11 #8, #9, #10, #12, #15, #16:
+    - #8: auto_link_transfers skips keyword-less checking->checking links & respects reviewed categories.
+    - #9: Plaid pending match rejects mismatched merchant even on unique exact cents.
+    - #10: >= $250 inflow does NOT default to Other Income.
+    - #12: discover_recurring_suggestions drops stale cancelled subs & detects 1st/15th semi-monthly.
+    - #15: Price-hike watchdog respects bill max_amount.
+    - #16: Overdue autopay skips income bills and unhealthy Plaid institutions.
+    """
+    from sol.backend.main import _collect_system_alerts
+    from sol.backend.smart_enrichment import discover_recurring_suggestions, smart_guess_category_id
+    from sol.backend.sync_service import _find_smart_pending_match
+    from sol.backend.transfer_service import auto_link_transfers
+
+    db_file = str(tmp_path / "v13611_quality.db")
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    with get_db(db_file) as conn:
+        seed_default_categories(conn)
+        inst_bad = int(
+            conn.execute(
+                "INSERT INTO institutions (provider, external_item_id, name, status, last_error_code) VALUES ('plaid', 'item_err_1', 'Broken Bank', 'needs_reauth', 'ITEM_LOGIN_REQUIRED')"
+            ).lastrowid
+        )
+        chk1 = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking A', 'checking')").lastrowid)
+        chk2 = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Checking B', 'checking')").lastrowid)
+        cc = int(conn.execute("INSERT INTO accounts (name, account_type) VALUES ('Visa Card', 'credit')").lastrowid)
+        chk_bad = int(conn.execute("INSERT INTO accounts (institution_id, name, account_type) VALUES (?, 'Broken Checking', 'checking')", (inst_bad,)).lastrowid)
+        groc_id = int(conn.execute("SELECT id FROM categories WHERE name = 'Groceries'").fetchone()["id"])
+
+        # #8: Checking -> Checking round-number without transfer keywords must NOT auto-link
+        conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, '2026-11-20', -100.0, 'LOCAL HARDWARE STORE', 'Local Hardware')", (chk1,))
+        conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, '2026-11-21', 100.0, 'REIMBURSEMENT', 'Reimbursement')", (chk2,))
+        assert auto_link_transfers(conn)["linked_pairs"] == 0
+
+        # #8: Reviewed transfer pair keeps its explicit category
+        t_out = int(conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, '2026-11-22', -250.0, 'VISA AUTOPAY', 'Visa Autopay', ?, 1)", (chk1, groc_id)).lastrowid)
+        t_in = int(conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, category_id, is_reviewed) VALUES (?, '2026-11-22', 250.0, 'PAYMENT THANK YOU', 'Payment Thank You', NULL, 0)", (cc,)).lastrowid)
+        assert auto_link_transfers(conn)["linked_pairs"] == 1
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (t_out,)).fetchone()["category_id"] == groc_id
+        assert conn.execute("SELECT category_id FROM transactions WHERE id = ?", (t_in,)).fetchone()["category_id"] is not None
+
+        # #9: Plaid pending match must NOT merge two unrelated merchants just because cents match
+        from sol.backend.providers.base import NormalizedTransaction
+        conn.execute("INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending) VALUES (?, 'plaid_p_abc', '2026-11-25', -33.47, 'TRADER JOES #100', 'Trader Joes', 1)", (cc,))
+        no_match = _find_smart_pending_match(
+            conn,
+            account_id=cc,
+            ntx=NormalizedTransaction(
+                external_tx_id="plaid_post_shell",
+                external_account_id="ext_cc",
+                tx_date="2026-11-26",
+                amount=-33.47,
+                merchant_raw="SHELL OIL 5555",
+                merchant_clean="Shell",
+                is_pending=False,
+            ),
+        )
+        assert no_match is None
+
+        # #10: >= $250 inflow does NOT auto-label as Other Income
+        cat_lookup = [dict(r) for r in conn.execute("SELECT id, group_name, name, budget_bucket FROM categories").fetchall()]
+        assert smart_guess_category_id(conn, "RANDOM DEPOSIT 999", "Random Deposit", 500.0, cat_lookup=cat_lookup) is None
+
+        # #12: Stale cancelled sub skipped; semi-monthly 1st/15th paycheck detected as monthly_days=[1, 15]
+        for dt in ("2026-01-10", "2026-02-10", "2026-03-10", "2026-04-10"):
+            conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, ?, -19.99, 'OLD CANCELLED GYM', 'Old Cancelled Gym')", (cc, dt))
+        for dt in ("2026-10-01", "2026-10-15", "2026-11-01", "2026-11-15"):
+            conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, ?, 4500.0, 'ACME PAYROLL', 'Acme Payroll')", (chk1, dt))
+        sugs = discover_recurring_suggestions(conn, lookback_days=400, today=date(2026, 11, 28))
+        by_name = {s["name"]: s for s in sugs}
+        assert "Old Cancelled Gym" not in by_name
+        assert "Paycheck Direct Deposit" in by_name
+        assert by_name["Paycheck Direct Deposit"]["frequency"] == "monthly"
+        assert by_name["Paycheck Direct Deposit"]["monthly_days"] == [1, 15]
+
+        # #15 & #16: Watchdog respects max_amount, skips income overdue, and skips unhealthy Plaid bank
+        b_var = int(conn.execute("INSERT INTO bills (name, expected_amount, max_amount, due_day, account_id, is_autopay, is_active) VALUES ('Electric', 100.0, 200.0, 20, ?, 1, 1)", (chk1,)).lastrowid)
+        conn.execute("INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, bill_id, is_bill) VALUES (?, '2026-11-20', -175.0, 'ELECTRIC CO', 'Electric', ?, 1)", (chk1, b_var))
+        b_inc = int(conn.execute("INSERT INTO bills (name, expected_amount, due_day, account_id, flow_type, is_autopay, is_active) VALUES ('Side Income', 500.0, 10, ?, 'income', 1, 1)", (chk1,)).lastrowid)
+        b_broken = int(conn.execute("INSERT INTO bills (name, expected_amount, due_day, account_id, is_autopay, is_active) VALUES ('Broken Bank Bill', 80.0, 10, ?, 1, 1)", (chk_bad,)).lastrowid)
+
+        alerts = _collect_system_alerts(conn, today=date(2026, 11, 28))["alerts"]
+        alert_ids = {a["id"] for a in alerts}
+        assert not any(aid.startswith(f"watchdog-hike-{b_var}-") for aid in alert_ids)
+        assert not any(aid.startswith(f"watchdog-overdue-{b_inc}-") for aid in alert_ids)
+        assert not any(aid.startswith(f"watchdog-overdue-{b_broken}-") for aid in alert_ids)
 
 
 
+
+
+
+
+
+def test_v13612_r1_r9_followup_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Regression tests for v1.36.12 (follow-up review R1-R9):
+    - R1: New checking outflow 'CHASE CREDIT CRD AUTOPAY' matching a recurring 'Bills' item stays is_transfer=1.
+    - R2/R3: Sync All exception persists error to institutions + sync_logs + plaid_last_error, and commits inside lock.
+    - R4: Editing amount on a legacy yearly bill without anchor_date does NOT stamp today's month onto anchor_date.
+    - R6: Bill past end_date (or before start_date) does NOT match transactions in rules.py; MCP schema exposes start_date/end_date.
+    - R8: Weekly bills match consecutive weeks via Tier 3 (account + exact amount) without week 1 blocking week 2.
+    - R9: $100 checking purchase + $100 credit-card refund within 5 days with no transfer keyword does NOT auto-link as a transfer.
+    """
+    from fastapi.testclient import TestClient
+
+    from sol.backend import main
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.mcp_service import MCP_TOOLS
+    from sol.backend.providers.base import NormalizedAccount, ProviderSyncResult, SyncProvider
+    from sol.backend.rules import evaluate_transaction_enrichment
+    from sol.backend.sync_service import sync_all_institutions
+    from sol.backend.transfer_service import auto_link_transfers
+
+    db_file = str(tmp_path / "v13612_fixes.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    # R6 (MCP schema check)
+    by_name = {t["name"]: t["inputSchema"]["properties"] for t in MCP_TOOLS}
+    assert "start_date" in by_name["create_recurring_bill"]
+    assert "end_date" in by_name["create_recurring_bill"]
+    assert "start_date" in by_name["update_recurring_bill"]
+    assert "end_date" in by_name["update_recurring_bill"]
+
+    with get_db(db_file) as conn:
+        chk = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('BOA Checking', 'checking', '3145')").lastrowid)
+        cc = int(conn.execute("INSERT INTO accounts (name, account_type, mask) VALUES ('Chase Sapphire', 'credit', '9012')").lastrowid)
+        g_bills = int(conn.execute("INSERT INTO category_groups (name, section, budget_bucket) VALUES ('Bills', 'expense', 'fixed')").lastrowid)
+        c_bill = int(conn.execute("INSERT INTO categories (group_id, group_name, name, budget_bucket) VALUES (?, 'Bills', 'Bills', 'fixed')", (g_bills,)).lastrowid)
+
+        # R1: New Chase CC autopay matching a recurring item in 'Bills' category stays is_transfer=1 (tracked card)
+        b_cc = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, flow_type) VALUES ('Chase Card Autopay', 500.0, 15, ?, ?, 'chase credit crd', 'expense')",
+            (c_bill, chk),
+        ).lastrowid)
+        enr_cc = evaluate_transaction_enrichment(
+            conn,
+            {
+                "account_id": chk,
+                "tx_date": "2026-12-15",
+                "amount": -500.0,
+                "merchant_raw": "CHASE CREDIT CRD AUTOPAY",
+                "is_transfer": 0,
+            },
+        )
+        assert enr_cc["bill_id"] == b_cc
+        assert enr_cc["is_transfer"] == 1
+        assert enr_cc["transfer_account_id"] == cc
+
+        # I3: CC autopay to an UNTRACKED card (e.g. Discover not in Sol) MUST NOT be hidden as a transfer
+        b_untracked_cc = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, flow_type) VALUES ('Discover Card Payment', 250.0, 20, ?, ?, 'discover credit crd', 'expense')",
+            (c_bill, chk),
+        ).lastrowid)
+        enr_untracked = evaluate_transaction_enrichment(
+            conn,
+            {
+                "account_id": chk,
+                "tx_date": "2026-12-20",
+                "amount": -250.0,
+                "merchant_raw": "DISCOVER CREDIT CRD AUTOPAY",
+                "is_transfer": 0,
+            },
+        )
+        assert enr_untracked["bill_id"] == b_untracked_cc
+        assert enr_untracked["is_transfer"] == 0
+        assert enr_untracked["transfer_account_id"] is None
+
+        # R6: Bill past end_date does NOT match new transactions
+        b_ended = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, category_id, account_id, match_merchant_regex, start_date, end_date, flow_type) VALUES ('Old Gym', 50.0, 10, ?, ?, 'old gym', '2026-01-01', '2026-06-30', 'expense')",
+            (c_bill, chk),
+        ).lastrowid)
+        enr_in_range = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": chk, "tx_date": "2026-06-10", "amount": -50.0, "merchant_raw": "OLD GYM LLC"},
+        )
+        enr_past_end = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": chk, "tx_date": "2026-07-10", "amount": -50.0, "merchant_raw": "OLD GYM LLC"},
+        )
+        assert enr_in_range["bill_id"] == b_ended
+        assert enr_past_end["bill_id"] is None
+
+        # R8: Weekly bill matches consecutive weeks via Tier 3 (account + exact amount)
+        b_wk = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, frequency, interval_count, anchor_date, category_id, account_id, flow_type) VALUES ('Weekly Lawn', 45.0, 1, 'weekly', 1, '2026-11-02', ?, ?, 'expense')",
+            (c_bill, chk),
+        ).lastrowid)
+        conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean, is_bill, bill_id) VALUES (?, '2026-11-02', -45.0, 'LOCAL SVC #1', 'Local Svc', 1, ?)",
+            (chk, b_wk),
+        )
+        enr_wk2 = evaluate_transaction_enrichment(
+            conn,
+            {"account_id": chk, "tx_date": "2026-11-09", "amount": -45.0, "merchant_raw": "LOCAL SVC #2"},
+        )
+        assert enr_wk2["bill_id"] == b_wk
+
+        # R9: $100 checking purchase + $100 credit-card refund within 5 days does NOT auto-link
+        conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, '2026-11-10', -100.0, 'TARGET STORE #123', 'Target')",
+            (chk,),
+        )
+        conn.execute(
+            "INSERT INTO transactions (account_id, tx_date, amount, merchant_raw, merchant_clean) VALUES (?, '2026-11-12', 100.0, 'AMAZON REFUND', 'Amazon')",
+            (cc,),
+        )
+        assert auto_link_transfers(conn)["linked_pairs"] == 0
+
+        # R2: sync_all_institutions persists exception onto institutions & sync_logs
+        inst_bad = int(conn.execute(
+            "INSERT INTO institutions (provider, external_item_id, name, encrypted_credentials, status) VALUES ('plaid', 'item_bad', 'Flaky Bank', ?, 'ok')",
+            (encrypt_secret("tok_bad", key_file),),
+        ).lastrowid)
+        conn.execute(
+            "INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence) VALUES (?, 'ext_bad', 'Flaky Checking', 'checking', 'daily')",
+            (inst_bad,),
+        )
+        conn.commit()
+
+        class _BoomProvider(SyncProvider):
+            provider_name = "plaid"
+
+            def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+                raise RuntimeError("Plaid 503 upstream timeout")
+
+        sres = sync_all_institutions(conn, provider=_BoomProvider(), daily_only=True)
+        assert len(sres) == 1 and sres[0]["status"] == "error"
+        inst_row = conn.execute("SELECT status, last_error FROM institutions WHERE id = ?", (inst_bad,)).fetchone()
+        assert inst_row["status"] == "error"
+        assert "503" in (inst_row["last_error"] or "")
+        log_row = conn.execute("SELECT status, message FROM sync_logs WHERE institution_id = ? ORDER BY id DESC LIMIT 1", (inst_bad,)).fetchone()
+        assert log_row is not None and log_row["status"] == "error"
+
+    # R4: Editing amount on a legacy yearly bill without anchor_date keeps anchor_date NULL
+    with get_db(db_file) as conn:
+        yr_id = int(conn.execute(
+            "INSERT INTO bills (name, expected_amount, due_day, frequency, interval_count, anchor_date, created_at) VALUES ('Annual Domain', 15.0, 10, 'yearly', 1, NULL, '2026-03-10 00:00:00')"
+        ).lastrowid)
+
+    with TestClient(main.app) as client:
+        r_upd = client.patch(f"/api/bills/{yr_id}", json={"expected_amount": 18.0})
+        assert r_upd.status_code == 200
+        with get_db(db_file) as conn:
+            row = conn.execute("SELECT expected_amount, anchor_date FROM bills WHERE id = ?", (yr_id,)).fetchone()
+            assert row["expected_amount"] == pytest.approx(18.0)
+            assert row["anchor_date"] is None

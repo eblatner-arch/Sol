@@ -3,7 +3,7 @@ import sqlite3
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
-from .budget_service import get_bill_occurrences_in_month
+from .budget_service import assign_tx_to_nearest_bill_occurrence, get_bill_occurrences_in_month
 from .smart_enrichment import (
     _match_known_merchant_entry,
     build_learned_merchant_map,
@@ -74,7 +74,7 @@ def rule_matches_tx(rule: Dict[str, Any], tx: Dict[str, Any]) -> bool:
         return False
 
     if rule.get("match_account_id") is not None:
-        if int(rule["match_account_id"]) != int(tx["account_id"]):
+        if tx.get("account_id") is None or int(rule["match_account_id"]) != int(tx["account_id"]):
             return False
 
     if not _amount_matches(
@@ -168,6 +168,15 @@ def _bill_amount_matches(bill: Dict[str, Any], tx_amt: float) -> bool:
     return True
 
 
+def _bill_slot_window_days(bill: Dict[str, Any]) -> int:
+    """Returns a recurrence-safe ±day window for already-paid slot checks so weekly bills don't block adjacent weeks."""
+    freq = (bill.get("frequency") or "monthly").strip().lower()
+    interval = max(1, int(bill.get("interval_count") or 1))
+    if freq == "weekly":
+        return 3 if interval == 1 else min(6, (interval * 7 - 1) // 2)
+    return 7
+
+
 def _bill_eligible(
     bill: Dict[str, Any],
     tx_amt: float,
@@ -175,6 +184,7 @@ def _bill_eligible(
     raw_lower: str,
     clean_lower: str,
     cp_lower: str,
+    tx_date: str = "",
 ) -> bool:
     bill_flow = (bill.get("flow_type") or "expense").strip().lower()
     if bill_flow == "income" and tx_amt <= 0:
@@ -183,6 +193,14 @@ def _bill_eligible(
         return False
     if bill.get("account_id") is not None and (account_id is None or int(bill["account_id"]) != int(account_id)):
         return False
+
+    if tx_date and len(tx_date) == 10:
+        start_d = (bill.get("start_date") or "").strip()[:10]
+        end_d = (bill.get("end_date") or "").strip()[:10]
+        if start_d and tx_date < start_d:
+            return False
+        if end_d and tx_date > end_d:
+            return False
 
     excl = (bill.get("exclude_merchant_contains") or "").strip()
     if excl:
@@ -238,7 +256,7 @@ def _match_bill_3_tier(
 
     eligible = [
         b for b in bills
-        if _bill_eligible(b, tx_amt, acct_id, raw_lower, clean_lower, cp_lower)
+        if _bill_eligible(b, tx_amt, acct_id, raw_lower, clean_lower, cp_lower, tx_date=tx_date)
     ]
     if not eligible:
         return None
@@ -266,7 +284,9 @@ def _match_bill_3_tier(
     # Tier 2: Fuzzy token / prefix truncation match (e.g. 'ACH HOLD SOMERSET REGAL B' -> 'Somerset Regal Bank')
     tx_fp = normalize_merchant_fingerprint(f"{raw_str} {clean_str} {cp_str}")
     tx_tokens = [t for t in tx_fp.split() if len(t) >= 3]
-    raw_tokens = [t for t in re.findall(r"[a-z0-9]+", f"{raw_lower} {clean_lower} {cp_lower}") if len(t) >= 3]
+    raw_tokens_all = re.findall(r"[a-z0-9]+", f"{raw_lower} {clean_lower} {cp_lower}")
+    raw_tokens = [t for t in raw_tokens_all if len(t) >= 3]
+    excl_id = int(tx["id"]) if tx.get("id") is not None else -1
     tier2: List[Dict[str, Any]] = []
     if tx_tokens or raw_tokens:
         for bill in eligible:
@@ -276,7 +296,8 @@ def _match_bill_3_tier(
             if not b_tokens:
                 continue
             exp = abs(float(bill.get("expected_amount") or 0.0))
-            tol = max(exp * 0.20, 15.0) if exp > 0 else 15.0
+            # Tighter tolerance for small bills so a $12 bill doesn't match $0-$27
+            tol = max(exp * 0.20, 5.0 if exp < 50.0 else 15.0) if exp > 0 else 15.0
             if exp > 0 and abs(abs_amt - exp) > tol:
                 continue
 
@@ -288,7 +309,7 @@ def _match_bill_3_tier(
                 if any(
                     (len(tt) >= 4 and len(bt) >= 4 and (bt.startswith(tt[:4]) or tt.startswith(bt[:4])))
                     or (len(tt) == 1 and len(bt) >= 3 and bt.startswith(tt))
-                    for tt in raw_tokens
+                    for tt in raw_tokens_all
                 ):
                     prefix_hits += 1
 
@@ -297,21 +318,49 @@ def _match_bill_3_tier(
                 or (len(b_tokens) == 1 and exact_hits == 1)
                 or (exact_hits >= 1 and prefix_hits >= 1)
             )
-            if matched_ok:
-                tier2.append(bill)
+            if not matched_ok:
+                continue
+            # For loose single-token bill names (e.g. 'Amazon', 'Verizon'), require due-date window (±7d)
+            # and an unpaid slot so arbitrary one-off purchases don't hijack the bill
+            if len(b_tokens) == 1 and len(tx_date) == 10:
+                slot_win = _bill_slot_window_days(bill)
+                nearest_occ = assign_tx_to_nearest_bill_occurrence(bill, tx_date, window_days=slot_win)
+                if nearest_occ is None:
+                    continue
+                try:
+                    occ_dt = date.fromisoformat(nearest_occ)
+                    w_lo = date.fromordinal(occ_dt.toordinal() - slot_win).isoformat()
+                    w_hi = date.fromordinal(occ_dt.toordinal() + slot_win).isoformat()
+                    already_paid = conn.execute(
+                        """
+                        SELECT 1 FROM transactions
+                        WHERE bill_id = ?
+                          AND id != ?
+                          AND tx_date >= ?
+                          AND tx_date <= ?
+                          AND is_hidden = 0
+                          AND COALESCE(is_split_parent, 0) = 0
+                        LIMIT 1
+                        """,
+                        (int(bill["id"]), excl_id, w_lo, w_hi),
+                    ).fetchone()
+                except (sqlite3.OperationalError, ValueError):
+                    already_paid = None
+                if already_paid:
+                    continue
+            tier2.append(bill)
     if tier2:
         tier2.sort(key=lambda b: _score_bill_candidate(b, tx_amt, tx_date))
         return tier2[0]
 
-    # Tier 3: Unambiguous account + exact expected amount (±$0.50) + unpaid due-date window (±5d)
+    # Tier 3: Unambiguous account + exact expected amount (±$0.50) + unpaid due-date window (recurrence-safe, cross-month)
     if acct_id is not None and len(tx_date) == 10:
         try:
-            tx_dt = date.fromisoformat(tx_date)
+            date.fromisoformat(tx_date)
+            valid_tx_date = True
         except ValueError:
-            tx_dt = None
-        if tx_dt is not None:
-            month_str = tx_date[:7]
-            excl_id = int(tx["id"]) if tx.get("id") is not None else -1
+            valid_tx_date = False
+        if valid_tx_date:
             tier3: List[Dict[str, Any]] = []
             for bill in eligible:
                 if bill.get("account_id") is None:
@@ -319,35 +368,106 @@ def _match_bill_3_tier(
                 exp = abs(float(bill.get("expected_amount") or 0.0))
                 if exp <= 0 or abs(abs_amt - exp) > 0.50:
                     continue
-                occs = get_bill_occurrences_in_month(bill, month_str)
-                if not occs:
-                    continue
-                within_window = any(
-                    abs((tx_dt - date.fromisoformat(occ)).days) <= 5
-                    for occ in occs
-                )
-                if not within_window:
+                slot_win = _bill_slot_window_days(bill)
+                nearest_occ = assign_tx_to_nearest_bill_occurrence(bill, tx_date, window_days=min(5, slot_win))
+                if not nearest_occ:
                     continue
                 try:
+                    occ_dt = date.fromisoformat(nearest_occ)
+                    w_lo = date.fromordinal(occ_dt.toordinal() - slot_win).isoformat()
+                    w_hi = date.fromordinal(occ_dt.toordinal() + slot_win).isoformat()
                     paid_cnt = conn.execute(
                         """
                         SELECT COUNT(*) AS cnt FROM transactions
                         WHERE bill_id = ?
                           AND id != ?
-                          AND strftime('%Y-%m', tx_date) = ?
+                          AND tx_date >= ?
+                          AND tx_date <= ?
                           AND is_hidden = 0
                           AND COALESCE(is_split_parent, 0) = 0
                         """,
-                        (int(bill["id"]), excl_id, month_str),
+                        (int(bill["id"]), excl_id, w_lo, w_hi),
                     ).fetchone()["cnt"]
-                except sqlite3.OperationalError:
+                except (sqlite3.OperationalError, ValueError):
                     paid_cnt = 0
-                if int(paid_cnt or 0) < len(occs):
+                if int(paid_cnt or 0) == 0:
                     tier3.append(bill)
             if len(tier3) == 1:
                 return tier3[0]
 
     return None
+
+
+_CC_GENERIC_TOKENS = frozenset({
+    "credit", "card", "cards", "account", "acct", "bank", "auto", "autopay",
+    "payment", "payments", "pmt", "epay", "pay", "the", "and", "for",
+    "personal", "business", "joint", "rewards", "signature", "preferred",
+    "reserve", "unlimited", "everyday", "cashback", "cash", "plus", "world",
+    "elite", "visa", "mastercard", "online", "checking", "savings", "loan",
+    "platinum", "gold", "blue", "select", "premier", "prime", "master",
+    "cardmember", "services", "service", "national", "financial",
+})
+
+_CC_BRAND_ALIASES = (
+    ("bank of america", ("bank of america", "boa", "bofa")),
+    ("boa", ("bank of america", "boa", "bofa")),
+    ("bofa", ("bank of america", "boa", "bofa")),
+    ("american express", ("american express", "amex")),
+    ("amex", ("american express", "amex")),
+    ("capital one", ("capital one", "cap one", "capone")),
+    ("capone", ("capital one", "cap one", "capone")),
+    ("citibank", ("citibank", "citi")),
+    ("citi", ("citibank", "citi")),
+    ("u.s. bank", ("us bank", "u.s. bank", "usbank")),
+    ("us bank", ("us bank", "u.s. bank", "usbank")),
+    ("usbank", ("us bank", "u.s. bank", "usbank")),
+    ("wells fargo", ("wells fargo",)),
+    ("barclays", ("barclays", "barclaycard")),
+    ("barclaycard", ("barclays", "barclaycard")),
+)
+
+
+def _find_matching_tracked_credit_accounts(
+    conn: sqlite3.Connection,
+    hay_cc: str,
+    open_accounts: Optional[List[Dict[str, Any]]] = None,
+) -> List[int]:
+    """Returns open tracked credit account IDs whose brand/name/mask matches a CC payment string."""
+    if open_accounts is not None and all("institution_name" in a for a in open_accounts):
+        cc_accts = [a for a in open_accounts if (a.get("account_type") or "").lower() == "credit"]
+    else:
+        cc_accts = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT a.id, a.name, a.mask, COALESCE(i.name, '') AS institution_name
+                FROM accounts a
+                LEFT JOIN institutions i ON i.id = a.institution_id
+                WHERE lower(a.account_type) = 'credit'
+                  AND COALESCE(a.is_closed, 0) = 0
+                """
+            ).fetchall()
+        ]
+    if not cc_accts:
+        return []
+
+    matched_ids: List[int] = []
+    for acct in cc_accts:
+        combined = f"{acct.get('name') or ''} {acct.get('institution_name') or ''}".lower()
+        candidates = set()
+        for tok in re.findall(r"[a-z0-9]+", combined):
+            if len(tok) >= 3 and tok not in _CC_GENERIC_TOKENS:
+                candidates.add(tok)
+        for key, aliases in _CC_BRAND_ALIASES:
+            if re.search(rf"\b{re.escape(key)}\b", combined):
+                candidates.update(aliases)
+        mask = re.sub(r"\D", "", str(acct.get("mask") or ""))[-4:]
+        if len(mask) == 4 and re.search(rf"(?<!\d){re.escape(mask)}(?!\d)", hay_cc):
+            matched_ids.append(int(acct["id"]))
+            continue
+        if any(re.search(rf"\b{re.escape(c)}\b", hay_cc) for c in candidates):
+            matched_ids.append(int(acct["id"]))
+    return matched_ids
 
 
 def evaluate_transaction_enrichment(
@@ -422,6 +542,10 @@ def evaluate_transaction_enrichment(
         "matched_rule_id": None,
     }
 
+    # Only treat ALREADY-PERSISTED reviewed rows as locked against bill re-enrichment
+    # (brand-new manual/CSV transactions with id=None still auto-match recurring items on creation)
+    is_tx_reviewed = bool(int(tx.get("is_reviewed") or 0)) and tx.get("id") is not None
+
     # Stage 1: Evaluate ordered user rules
     set_fields_locked = set()
     for rule in rules:
@@ -472,7 +596,7 @@ def evaluate_transaction_enrichment(
     matched_bill = None
     if result["bill_id"] is not None:
         matched_bill = next((b for b in bills if int(b["id"]) == int(result["bill_id"])), None)
-    elif "is_bill" not in set_fields_locked and abs(tx_amt) > 0:
+    elif not is_tx_reviewed and "is_bill" not in set_fields_locked and abs(tx_amt) > 0:
         matched_bill = _match_bill_3_tier(
             conn,
             tx=tx,
@@ -485,10 +609,11 @@ def evaluate_transaction_enrichment(
             result["bill_id"] = matched_bill["id"]
             result["is_bill"] = 1
 
-    if matched_bill is not None:
+    # Skip bill re-enrichment on already-reviewed rows unless a rule explicitly matched
+    if matched_bill is not None and (not is_tx_reviewed or result["matched_rule_id"] is not None):
         if result["category_id"] is None and matched_bill.get("category_id") is not None:
             result["category_id"] = matched_bill["category_id"]
-        if "merchant" not in set_fields_locked:
+        if not is_tx_reviewed and "merchant" not in set_fields_locked:
             b_clean = _bill_display_name(matched_bill.get("name") or "")
             if b_clean and (
                 not existing_clean
@@ -509,24 +634,85 @@ def evaluate_transaction_enrichment(
         if "reviewed" not in set_fields_locked and matched_bill.get("auto_mark_reviewed"):
             result["is_reviewed"] = 1
 
-        # Transfer Override Guard: non-transfer recurring bills clear Plaid TRANSFER_OUT misclassification
+        # Transfer Override Guard: non-transfer recurring bills clear Plaid TRANSFER_OUT misclassification,
+        # but NEVER undo an already-linked transfer pair (transfer_peer_tx_id) or a credit-card payment transfer!
         bill_cat_bucket = (
             category_buckets.get(int(matched_bill["category_id"]))
             if matched_bill.get("category_id") is not None
             else None
         )
+        acct_type_by_id: Dict[int, str] = {}
+        if open_accounts is not None:
+            acct_type_by_id = {int(a["id"]): (a.get("account_type") or "").lower() for a in open_accounts}
+        elif result.get("transfer_account_id") is not None or tx.get("account_id") is not None:
+            for ar in conn.execute("SELECT id, account_type FROM accounts").fetchall():
+                acct_type_by_id[int(ar["id"])] = (ar["account_type"] or "").lower()
+
+        # Run internal account-mask / CC-payment detection BEFORE the Transfer Override Guard
+        # so a brand-new credit card autopay matching a recurring 'Bills' item isn't stripped of is_transfer=1.
+        bill_mask_hit = None
+        if (
+            enable_smart_fallback
+            and not tx.get("transfer_unlinked")
+            and result.get("transfer_account_id") is None
+            and matched_bill.get("transfer_account_id") is None
+        ):
+            bill_mask_hit = detect_internal_transfer_account(
+                conn, tx, open_accounts=open_accounts, cat_lookup=cat_lookup
+            )
+
+        detected_target_acct = (
+            int(bill_mask_hit["transfer_account_id"])
+            if bill_mask_hit and bill_mask_hit.get("transfer_account_id") is not None
+            else result.get("transfer_account_id")
+        )
+        has_existing_peer = tx.get("transfer_peer_tx_id") is not None
+        targets_credit_acct = (
+            detected_target_acct is not None
+            and acct_type_by_id.get(int(detected_target_acct)) == "credit"
+        )
+        is_credit_acct_inflow = (
+            tx.get("account_id") is not None
+            and acct_type_by_id.get(int(tx["account_id"])) == "credit"
+            and tx_amt > 0
+        )
+        hay_cc = f"{raw_str} {result.get('merchant_clean') or ''} {cp_str}".lower()
+        cc_payment_keyword = bool(
+            tx_amt < 0
+            and tx.get("account_id") is not None
+            and acct_type_by_id.get(int(tx["account_id"])) in ("checking", "savings")
+            and re.search(
+                r"\b(credit\s*c(?:a)?rd|cc\s*(?:autopay|pay(?:ment)?|pmt)|card\s*(?:autopay|pay(?:ment)?|pmt)|crd\s*(?:autopay|epay|pay(?:ment)?|pmt))\b",
+                hay_cc,
+            )
+        )
+        matched_cc_ids = (
+            _find_matching_tracked_credit_accounts(conn, hay_cc, open_accounts=open_accounts)
+            if cc_payment_keyword and not targets_credit_acct
+            else []
+        )
+        looks_like_cc_payment = bool(matched_cc_ids)
         is_bill_transfer = (
             matched_bill.get("transfer_account_id") is not None
             or bill_cat_bucket == "transfer"
             or bool(matched_bill.get("include_transfer_in_budget"))
             or bool(matched_bill.get("include_transfer_in_reports"))
+            or has_existing_peer
+            or targets_credit_acct
+            or is_credit_acct_inflow
+            or looks_like_cc_payment
         )
         if is_bill_transfer:
             if "transfer" not in set_fields_locked and not tx.get("transfer_unlinked"):
                 result["is_transfer"] = 1
-            if "transfer_account" not in set_fields_locked and matched_bill.get("transfer_account_id") is not None and not tx.get("transfer_unlinked"):
-                result["transfer_account_id"] = int(matched_bill["transfer_account_id"])
-        else:
+            if "transfer_account" not in set_fields_locked and not tx.get("transfer_unlinked"):
+                if matched_bill.get("transfer_account_id") is not None:
+                    result["transfer_account_id"] = int(matched_bill["transfer_account_id"])
+                elif bill_mask_hit and bill_mask_hit.get("transfer_account_id") is not None:
+                    result["transfer_account_id"] = int(bill_mask_hit["transfer_account_id"])
+                elif len(matched_cc_ids) == 1:
+                    result["transfer_account_id"] = matched_cc_ids[0]
+        elif not is_tx_reviewed:
             if "transfer" not in set_fields_locked:
                 result["is_transfer"] = 0
             if "transfer_account" not in set_fields_locked:
@@ -629,7 +815,12 @@ def apply_rules_to_existing(
     open_accounts = [
         dict(r)
         for r in conn.execute(
-            "SELECT id, name, account_type, mask FROM accounts WHERE COALESCE(is_closed, 0) = 0"
+            """
+            SELECT a.id, a.name, a.account_type, a.mask, COALESCE(i.name, '') AS institution_name
+            FROM accounts a
+            LEFT JOIN institutions i ON i.id = a.institution_id
+            WHERE COALESCE(a.is_closed, 0) = 0
+            """
         ).fetchall()
     ]
     learned_map = build_learned_merchant_map(conn)
@@ -673,8 +864,9 @@ def apply_rules_to_existing(
             learned_merchant_map=learned_map,
             history_rows_cache=history_rows_cache,
         )
-        # Never overwrite manual edits on already-reviewed transactions unless an explicit Rule or Bill matched
-        if is_reviewed_existing and enriched["matched_rule_id"] is None and enriched["bill_id"] is None:
+        # Never overwrite manual edits on already-reviewed transactions unless an explicit Rule matched
+        # (a carried-over bill_id on an already-reviewed row must NOT trigger re-enrichment)
+        if is_reviewed_existing and enriched["matched_rule_id"] is None:
             continue
 
         changed = (
@@ -793,14 +985,25 @@ def consolidate_redundant_bill_rules(conn: sqlite3.Connection) -> Dict[str, Any]
         if r.get("match_account_id") is not None and bill.get("account_id") is None:
             updates["account_id"] = int(r["match_account_id"])
 
-        if (r.get("match_merchant_regex") or "").strip() and not (bill.get("match_merchant_regex") or "").strip():
-            mt = normalize_rule_match_type(r.get("match_type"))
-            raw_pat = r["match_merchant_regex"].strip()
+        if r.get("set_category_id") is not None and bill.get("category_id") is None:
+            updates["category_id"] = int(r["set_category_id"])
+        if r.get("set_transfer_account_id") is not None and bill.get("transfer_account_id") is None:
+            updates["transfer_account_id"] = int(r["set_transfer_account_id"])
+
+        r_pat = (r.get("match_merchant_regex") or "").strip()
+        b_pat = (bill.get("match_merchant_regex") or "").strip()
+        mt = normalize_rule_match_type(r.get("match_type"))
+        converted_pat = ""
+        if r_pat:
             if mt == "regex":
-                updates["match_merchant_regex"] = raw_pat
+                converted_pat = r_pat
+            elif mt == "exact":
+                converted_pat = f"^{re.escape(r_pat)}$"
             else:
-                terms = [re.escape(t.strip()) for t in raw_pat.split(",") if t.strip()]
-                updates["match_merchant_regex"] = "|".join(terms) if terms else re.escape(raw_pat)
+                terms = [re.escape(t.strip()) for t in r_pat.split(",") if t.strip()]
+                converted_pat = "|".join(terms) if terms else re.escape(r_pat)
+            if not b_pat:
+                updates["match_merchant_regex"] = converted_pat
 
         if updates:
             set_sql = ", ".join(f"{k} = ?" for k in updates.keys())
@@ -808,8 +1011,34 @@ def consolidate_redundant_bill_rules(conn: sqlite3.Connection) -> Dict[str, Any]
                 f"UPDATE bills SET {set_sql} WHERE id = ?",
                 [*updates.values(), bill_id],
             )
+            bill.update(updates)
 
-        has_rule_only_effect = bool((r.get("set_tags") or "").strip()) or (r.get("set_is_hidden") is not None)
+        # Preserve rule if it carries any distinct behavior not represented on the bill
+        r_dir = normalize_rule_direction(r.get("direction"))
+        b_flow = (bill.get("flow_type") or "expense").strip().lower()
+        has_distinct_pattern = bool(r_pat and b_pat and b_pat.lower() != converted_pat.lower())
+        has_distinct_merchant = bool(
+            (r.get("set_merchant") or "").strip()
+            and (r.get("set_merchant") or "").strip().lower() != _bill_display_name(bill.get("name") or "").strip().lower()
+        )
+        has_distinct_category = (
+            r.get("set_category_id") is not None
+            and (bill.get("category_id") is None or int(r["set_category_id"]) != int(bill["category_id"]))
+        )
+        has_distinct_transfer = (
+            r.get("set_transfer_account_id") is not None
+            and (bill.get("transfer_account_id") is None or int(r["set_transfer_account_id"]) != int(bill["transfer_account_id"]))
+        )
+        has_distinct_direction = (r_dir in ("expense", "income") and r_dir != b_flow)
+        has_rule_only_effect = (
+            bool((r.get("set_tags") or "").strip())
+            or (r.get("set_is_hidden") is not None)
+            or has_distinct_pattern
+            or has_distinct_merchant
+            or has_distinct_category
+            or has_distinct_transfer
+            or has_distinct_direction
+        )
         if not has_rule_only_effect:
             conn.execute("DELETE FROM rules WHERE id = ?", (int(r["id"]),))
             deleted_ids.append(int(r["id"]))

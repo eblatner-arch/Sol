@@ -39,11 +39,16 @@ def get_default_transfer_category_id(conn: sqlite3.Connection) -> Optional[int]:
     return int(row["id"]) if row else None
 
 
-def _apply_default_transfer_category(conn: sqlite3.Connection, tx_ids: List[int]) -> Optional[int]:
+def _apply_default_transfer_category(
+    conn: sqlite3.Connection,
+    tx_ids: List[int],
+    respect_reviewed: bool = True,
+) -> Optional[int]:
     """
     Defaults `category_id` on linked transfer transactions to the Transfer category whenever
     a transaction is uncategorized or currently assigned a non-transfer category (e.g. Other Income).
-    Preserves any category that is already in the transfer bucket (e.g. Credit Card Payment).
+    Preserves any category that is already in the transfer bucket (e.g. Credit Card Payment),
+    and when `respect_reviewed=True` never overwrites an existing category on a reviewed row.
     """
     if not tx_ids:
         return None
@@ -54,7 +59,7 @@ def _apply_default_transfer_category(conn: sqlite3.Connection, tx_ids: List[int]
     placeholders = ",".join("?" for _ in tx_ids)
     rows = conn.execute(
         f"""
-        SELECT t.id, t.category_id, c.budget_bucket
+        SELECT t.id, t.category_id, COALESCE(t.is_reviewed, 0) AS is_reviewed, c.budget_bucket
         FROM transactions t
         LEFT JOIN categories c ON c.id = t.category_id
         WHERE t.id IN ({placeholders})
@@ -63,6 +68,8 @@ def _apply_default_transfer_category(conn: sqlite3.Connection, tx_ids: List[int]
     ).fetchall()
 
     for r in rows:
+        if respect_reviewed and int(r["is_reviewed"] or 0) == 1 and r["category_id"] is not None:
+            continue
         is_already_transfer_cat = (
             r["category_id"] is not None
             and (r["budget_bucket"] or "").lower() == "transfer"
@@ -100,23 +107,40 @@ def normalize_linked_transfer_categories(conn: sqlite3.Connection) -> int:
     return len(ids)
 
 
-def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[str, int]:
+def auto_link_transfers(
+    conn: sqlite3.Connection,
+    max_day_gap: int = 5,
+    since_days: Optional[int] = None,
+) -> Dict[str, int]:
     """
     Automatically detects and links matching opposite-sign transfer pairs across distinct accounts
     (e.g., -$1,350.00 from Joint Checking and +$1,350.00 on Sapphire Credit Card within 5 days).
-    Defaults both linked transactions' category to Transfer, and respects `transfer_unlinked = 1`
-    so manually unlinked pairs are never re-linked automatically!
+    Defaults both linked transactions' category to Transfer (preserving reviewed categories),
+    and respects `transfer_unlinked = 1` so manually unlinked pairs are never re-linked automatically.
+    Pass `since_days` (e.g. 60) on routine syncs to bound the scan window.
     """
+    from datetime import date as _date, timedelta as _timedelta
+
+    date_clause = ""
+    params: List[Any] = []
+    if since_days is not None and since_days > 0:
+        cutoff_iso = (_date.today() - _timedelta(days=int(since_days))).isoformat()
+        date_clause = "AND t.tx_date >= ?"
+        params.append(cutoff_iso)
+
     candidates = [
         dict(r)
         for r in conn.execute(
-            """
-            SELECT t.id, t.account_id, a.account_type, t.tx_date, t.amount, t.merchant_raw, t.merchant_clean,
+            f"""
+            SELECT t.id, t.account_id, a.account_type, a.name AS account_name, a.mask AS account_mask,
+                   COALESCE(i.name, '') AS institution_name,
+                   t.tx_date, t.amount, t.merchant_raw, t.merchant_clean,
                    t.is_transfer, t.transfer_account_id, t.is_bill, t.bill_id,
                    b.transfer_account_id AS bill_transfer_account_id,
                    t.transfer_peer_tx_id, COALESCE(t.transfer_unlinked, 0) AS unlinked
             FROM transactions t
             JOIN accounts a ON a.id = t.account_id
+            LEFT JOIN institutions i ON i.id = a.institution_id
             LEFT JOIN bills b ON b.id = t.bill_id
             WHERE COALESCE(t.is_split_parent, 0) = 0
               AND t.is_hidden = 0
@@ -127,13 +151,19 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
                   OR (t.amount < 0 AND (COALESCE(t.is_transfer, 0) = 1 OR b.transfer_account_id IS NOT NULL))
               )
               AND t.amount != 0
+              {date_clause}
             ORDER BY t.tx_date DESC, t.id DESC
-            """
+            """,
+            params,
         ).fetchall()
     ]
 
     outflows = [t for t in candidates if float(t["amount"]) < 0]
-    inflows = [t for t in candidates if float(t["amount"]) > 0]
+    inflows_by_amt: Dict[float, List[Dict[str, Any]]] = {}
+    for t in candidates:
+        if float(t["amount"]) > 0:
+            key = round(abs(float(t["amount"])), 2)
+            inflows_by_amt.setdefault(key, []).append(t)
 
     used_ids = set()
     linked_pairs = 0
@@ -141,6 +171,7 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
     transfer_keywords = (
         "payment", "autopay", "pymt", "transfer", "xfer", "online banking transfer",
         "thank you", "ach pmt", "crd autopay", "zelle", "epayment", "venmo cashout",
+        "online banking", "ach transfer", "internal", "savings", "checking",
     )
 
     for out_tx in outflows:
@@ -152,14 +183,12 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
         best_match = None
         best_score = 999
 
-        for in_tx in inflows:
+        for in_tx in inflows_by_amt.get(target_abs, []):
             if in_tx["id"] in used_ids:
                 continue
             if int(in_tx["account_id"]) == int(out_tx["account_id"]):
                 continue
             if preferred_acct is not None and int(in_tx["account_id"]) != int(preferred_acct):
-                continue
-            if abs(round(float(in_tx["amount"]), 2) - target_abs) > 0.009:
                 continue
 
             gap = _days_between(out_tx["tx_date"], in_tx["tx_date"])
@@ -170,16 +199,27 @@ def auto_link_transfers(conn: sqlite3.Connection, max_day_gap: int = 5) -> Dict[
                 f"{out_tx['merchant_raw'] or ''} {out_tx['merchant_clean'] or ''} "
                 f"{in_tx['merchant_raw'] or ''} {in_tx['merchant_clean'] or ''}"
             ).lower()
+            # Require a transfer keyword, explicit transfer flag/target, peer bank mention,
+            # or depository -> investment/loan (do not blindly link checking -> credit without a hint,
+            # since a $100 debit purchase + $100 credit-card refund would false-link as a transfer).
             cross_acct_transfer_shape = (
                 out_tx["account_type"] in ("checking", "savings")
-                and in_tx["account_type"] in ("credit", "savings", "investment", "loan", "checking")
+                and in_tx["account_type"] in ("investment", "loan")
                 and target_abs >= 25.0
+            )
+            in_inst = (in_tx.get("institution_name") or "").strip().lower()
+            out_inst = (out_tx.get("institution_name") or "").strip().lower()
+            mentions_peer_bank = (
+                (len(in_inst) >= 4 and in_inst in combined_text)
+                or (len(out_inst) >= 4 and out_inst in combined_text)
             )
             has_hint = (
                 bool(out_tx["is_transfer"])
                 or bool(in_tx["is_transfer"])
+                or preferred_acct is not None
                 or any(kw in combined_text for kw in transfer_keywords)
                 or cross_acct_transfer_shape
+                or mentions_peer_bank
             )
             if not has_hint:
                 continue

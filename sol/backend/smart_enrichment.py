@@ -1004,9 +1004,6 @@ def smart_guess_category_id(
                 if matched is not None:
                     return matched
 
-    if amount >= 250:
-        return _find_best_category(cat_lookup, ("income",), ("other income", "income"))
-
     return None
 
 
@@ -1153,6 +1150,12 @@ def discover_recurring_suggestions(
         med_gap = _median([float(g) for g in gaps])
         max_gap = max(gaps)
 
+        # Staleness guard: skip cancelled subscriptions / ended recurring items
+        days_since_last = (ref_day - parsed_dates[-1]).days
+        max_stale_days = max(21, int(round(med_gap * 1.5 + 7))) if med_gap > 0 else 45
+        if days_since_last > max_stale_days:
+            continue
+
         amts = [round(abs(float(by_date[ds][-1]["amount"])), 2) for ds in distinct_dates]
         min_amt, max_amt = min(amts), max(amts)
         if min_amt <= 0:
@@ -1162,13 +1165,41 @@ def discover_recurring_suggestions(
 
         freq = None
         interval_count = 1
+        monthly_days_out: List[int] = []
         doms = [dt.day for dt in parsed_dates]
         dom_std = _circular_day_std(doms)
 
+        def _detect_semi_monthly_days(day_list: List[int]) -> Optional[List[int]]:
+            # Detect two tight day-of-month clusters (e.g. 1st/15th, 1st/16th, 15th/30th)
+            # so semi-monthly paychecks aren't misclassified as biweekly (14d).
+            if len(day_list) < 4:
+                return None
+            low_half = [d for d in day_list if d <= 14]
+            high_half = [d for d in day_list if d >= 15]
+            if len(low_half) >= 2 and len(high_half) >= 2:
+                c1 = int(round(_median([float(d) for d in low_half])))
+                c2 = int(round(_median([float(d) for d in high_half])))
+                if 11 <= (c2 - c1) <= 18:
+                    if all(abs(d - c1) <= 3 for d in low_half) and all(abs(d - c2) <= 3 for d in high_half):
+                        return sorted([c1, c2])
+            # Also handle 15th & 1st/31st wrap-around (e.g. 14-16 and 28-31/1-2)
+            mid_cluster = [d for d in day_list if 11 <= d <= 19]
+            edge_cluster = [d for d in day_list if d <= 4 or d >= 27]
+            if len(mid_cluster) >= 2 and len(edge_cluster) >= 2 and (len(mid_cluster) + len(edge_cluster) == len(day_list)):
+                c_mid = int(round(_median([float(d) for d in mid_cluster])))
+                if all(abs(d - c_mid) <= 3 for d in mid_cluster):
+                    edge_mode = Counter(edge_cluster).most_common(1)[0][0]
+                    return sorted([edge_mode, c_mid])
+            return None
+
         if 6.0 <= med_gap <= 8.0 and len(distinct_dates) >= 5 and max_gap <= 10:
             freq, interval_count = "weekly", 1
-        elif 13.0 <= med_gap <= 15.0 and len(distinct_dates) >= 4 and max_gap <= 18:
-            freq, interval_count = "weekly", 2
+        elif 12.0 <= med_gap <= 17.0 and len(distinct_dates) >= 4 and max_gap <= 20:
+            semi_days = _detect_semi_monthly_days(doms)
+            if semi_days:
+                freq, interval_count, monthly_days_out = "monthly", 1, semi_days
+            elif 13.0 <= med_gap <= 15.0 and max_gap <= 18:
+                freq, interval_count = "weekly", 2
         elif 26.0 <= med_gap <= 35.0 and len(distinct_dates) >= 3 and max_gap <= 45 and dom_std <= 3.5:
             # Guard micro-purchases (< $5) strictly so casual coffee/snacks don't trigger unless clockwork
             if _median(amts) < 5.0 and (dom_std > 2.0 or (max_amt - min_amt) > 0.50):
@@ -1194,7 +1225,7 @@ def discover_recurring_suggestions(
             for it in items
         )
         display_name = clean_names.most_common(1)[0][0]
-        due_day = Counter(doms).most_common(1)[0][0]
+        due_day = monthly_days_out[0] if monthly_days_out else Counter(doms).most_common(1)[0][0]
 
         first_raw_base = clean_raw_merchant_string(sample_raw, amount=float(latest["amount"]))
         match_token = first_raw_base if len(first_raw_base) >= 3 else display_name
@@ -1210,6 +1241,7 @@ def discover_recurring_suggestions(
                 "category_name": best_cat_name,
                 "expected_amount": round(amts[-1], 2),
                 "due_day": int(due_day),
+                "monthly_days": monthly_days_out,
                 "frequency": freq,
                 "interval_count": interval_count,
                 "anchor_date": distinct_dates[-1],

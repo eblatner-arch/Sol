@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS bills (
     frequency TEXT NOT NULL DEFAULT 'monthly', -- 'weekly' | 'monthly' | 'yearly' | 'custom_dates'
     interval_count INTEGER NOT NULL DEFAULT 1, -- e.g. every 1 week, every 2 weeks, every 3 months
     anchor_date TEXT,                    -- Optional 'YYYY-MM-DD' start/reference due date
+    start_date TEXT,                     -- Optional 'YYYY-MM-DD' inclusive start date
+    end_date TEXT,                       -- Optional 'YYYY-MM-DD' inclusive end date (loan payoff / cancelled sub)
     custom_dates TEXT DEFAULT '[]',      -- JSON list of 'YYYY-MM-DD' dates when frequency='custom_dates'
     monthly_days TEXT DEFAULT '[]',      -- JSON list of day-of-month ints 1..31 when frequency='monthly'
     category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
@@ -549,6 +551,8 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "bills", "frequency", "TEXT NOT NULL DEFAULT 'monthly'")
         _ensure_column(conn, "bills", "interval_count", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "bills", "anchor_date", "TEXT")
+        _ensure_column(conn, "bills", "start_date", "TEXT")
+        _ensure_column(conn, "bills", "end_date", "TEXT")
         _ensure_column(conn, "bills", "custom_dates", "TEXT DEFAULT '[]'")
         _ensure_column(conn, "bills", "exclude_from_budget", "INTEGER DEFAULT 0")
         _ensure_column(conn, "bills", "exclude_from_reports", "INTEGER DEFAULT 0")

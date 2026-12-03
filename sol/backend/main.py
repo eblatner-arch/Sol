@@ -9,7 +9,7 @@ import time
 
 logger = logging.getLogger("sol.api")
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
@@ -110,6 +110,7 @@ from .sync_service import (
     get_plaid_trial_slot_status,
     link_plaid_institution,
     nightly_sync_scheduler_loop,
+    record_institution_sync_exception,
     refresh_all_institution_logos,
     sync_single_institution,
     takeover_manual_account_with_plaid,
@@ -233,24 +234,36 @@ async def _startup_reconcile_stuck_pending() -> None:
             if not targets:
                 _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
                 return 0
-            all_ok = True
-            resolved_total = 0
-            for inst_id in targets:
-                res = sync_single_institution(
-                    conn,
-                    inst_id,
-                    provider=plaid,
-                    force_write=True,
-                    reset_cursor=True,
-                    reconcile_only_recent_days=14,
-                )
-                if res.get("status") == "ok":
-                    resolved_total += int(res.get("pending_resolved") or 0)
-                else:
-                    all_ok = False
-            if all_ok:
+        all_ok = True
+        resolved_total = 0
+        for inst_id in targets:
+            started = utc_now_iso()
+            try:
+                with get_db() as conn:
+                    res = sync_single_institution(
+                        conn,
+                        inst_id,
+                        provider=plaid,
+                        force_write=True,
+                        reset_cursor=True,
+                        reconcile_only_recent_days=14,
+                    )
+                    if res.get("status") == "ok":
+                        resolved_total += int(res.get("pending_resolved") or 0)
+                    else:
+                        all_ok = False
+            except Exception as exc:
+                all_ok = False
+                logger.exception("Startup reconcile failed for institution %s: %s", inst_id, exc)
+                try:
+                    with get_db() as err_conn:
+                        record_institution_sync_exception(err_conn, inst_id, str(exc), started_at=started)
+                except Exception:
+                    pass
+        if all_ok:
+            with get_db() as conn:
                 _upsert_app_setting(conn, "reconciled_stuck_pending_v1367", "1")
-            return resolved_total
+        return resolved_total
 
     try:
         resolved = await asyncio.to_thread(_run)
@@ -295,7 +308,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.10",
+    version="1.36.12",
     lifespan=lifespan,
 )
 
@@ -497,6 +510,8 @@ class BillCreatePayload(BaseModel):
     frequency: str = "monthly"  # 'weekly' | 'monthly' | 'yearly' | 'custom_dates'
     interval_count: int = Field(default=1, ge=1, le=60)
     anchor_date: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
     custom_dates: List[str] = Field(default_factory=list)
     custom_dates_repeat: str = "none"  # 'none' | 'yearly' | 'monthly'
     monthly_days: List[int] = Field(default_factory=list)
@@ -526,6 +541,10 @@ class BillUpdatePayload(BaseModel):
     frequency: Optional[str] = None
     interval_count: Optional[int] = Field(default=None, ge=1, le=60)
     anchor_date: Optional[str] = None
+    start_date: Optional[str] = None
+    clear_start_date: bool = False
+    end_date: Optional[str] = None
+    clear_end_date: bool = False
     custom_dates: Optional[List[str]] = None
     custom_dates_repeat: Optional[str] = None
     monthly_days: Optional[List[int]] = None
@@ -1276,11 +1295,12 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
     cut_30d = date.fromordinal(ref_today.toordinal() - 30).isoformat()
     today_iso = ref_today.isoformat()
 
-    # 4a. Recurring Price Hike / Spike (>15% and >= $3 above expected_amount)
+    # 4a. Recurring Price Hike / Spike (>15% and >= $3 above expected_amount, respecting variable max_amount)
     hike_rows = conn.execute(
         """
         SELECT t.id AS tx_id, t.tx_date, t.amount, t.merchant_clean, t.merchant_raw,
-               b.id AS bill_id, b.name AS bill_name, b.expected_amount, b.flow_type, b.frequency
+               b.id AS bill_id, b.name AS bill_name, b.expected_amount, b.min_amount, b.max_amount,
+               b.flow_type, b.frequency
         FROM transactions t
         JOIN bills b ON b.id = t.bill_id
         WHERE b.is_active = 1
@@ -1303,6 +1323,9 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
         seen_hike_bills.add(bid)
         expected = abs(float(hr["expected_amount"] or 0.0))
         actual = abs(float(hr["amount"] or 0.0))
+        b_max = hr["max_amount"]
+        if b_max is not None and actual <= abs(float(b_max)) + 0.005:
+            continue
         if expected <= 0 or actual <= expected * 1.15 or (actual - expected) < 3.0:
             continue
         alert_id = f"watchdog-hike-{bid}-{hr['tx_id']}"
@@ -1329,35 +1352,66 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
             }
         )
 
-    # 4b. Overdue Autopay / Missed Bill (expected >= 5 days ago in current month, unmatched, not skipped)
+    # 4b. Overdue Autopay / Missed Bill (expense bills only, checks prior-month tail + current month,
+    # skips bills whose linked Plaid institution is currently unhealthy/failing)
+    unhealthy_inst_ids: set[int] = set()
+    for inst in inst_rows:
+        idict = dict(inst)
+        idict["has_daily_account"] = bool(idict.get("has_daily_account", 1))
+        h = compute_plaid_item_health(idict, now=now_utc)
+        if h.get("state") in ("action_required", "failing"):
+            unhealthy_inst_ids.add(int(idict["id"]))
+    unhealthy_acct_ids: set[int] = set()
+    if unhealthy_inst_ids:
+        ph_u = ",".join("?" for _ in unhealthy_inst_ids)
+        for ar in conn.execute(
+            f"SELECT id FROM accounts WHERE institution_id IN ({ph_u})",
+            list(unhealthy_inst_ids),
+        ).fetchall():
+            unhealthy_acct_ids.add(int(ar["id"]))
+
     cur_month = ref_today.strftime("%Y-%m")
+    prev_month_dt = date(ref_today.year, ref_today.month, 1) - timedelta(days=1)
+    prev_month = prev_month_dt.strftime("%Y-%m")
     cut_5d = date.fromordinal(ref_today.toordinal() - 5)
+    tail_floor = date.fromordinal(ref_today.toordinal() - 18)
+
+    skips_set = {
+        (int(r["bill_id"]), str(r["month"]))
+        for r in conn.execute(
+            "SELECT bill_id, month FROM bill_skips WHERE month IN (?, ?)",
+            (prev_month, cur_month),
+        ).fetchall()
+    }
     bill_rows = conn.execute(
         """
         SELECT b.*
         FROM bills b
         WHERE b.is_active = 1
           AND COALESCE(b.is_autopay, 1) = 1
-          AND NOT EXISTS (
-              SELECT 1 FROM bill_skips bs WHERE bs.bill_id = b.id AND bs.month = ?
-          )
+          AND COALESCE(b.flow_type, 'expense') = 'expense'
         ORDER BY b.due_day ASC, b.id ASC
-        """,
-        (cur_month,),
+        """
     ).fetchall()
     for brow in bill_rows:
         bdict = dict(brow)
-        occurrences = get_bill_occurrences_in_month(bdict, cur_month)
-        parsed_occs = []
-        for occ_str in occurrences:
-            try:
-                parsed_occs.append(date.fromisoformat(str(occ_str)[:10]))
-            except ValueError:
-                pass
-        overdue_dates = [d for d in parsed_occs if d <= cut_5d]
-        if not overdue_dates:
+        bid = int(brow["id"])
+        if bdict.get("account_id") is not None and int(bdict["account_id"]) in unhealthy_acct_ids:
             continue
-        due_dt = overdue_dates[-1]
+        candidate_occs: List[date] = []
+        for m_str in (prev_month, cur_month):
+            if (bid, m_str) in skips_set:
+                continue
+            for occ_str in get_bill_occurrences_in_month(bdict, m_str):
+                try:
+                    occ_d = date.fromisoformat(str(occ_str)[:10])
+                except ValueError:
+                    continue
+                if tail_floor <= occ_d <= cut_5d:
+                    candidate_occs.append(occ_d)
+        if not candidate_occs:
+            continue
+        due_dt = max(candidate_occs)
         win_start = date.fromordinal(due_dt.toordinal() - 10).isoformat()
         matched = conn.execute(
             """
@@ -1369,11 +1423,11 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
               AND tx_date <= ?
             LIMIT 1
             """,
-            (int(brow["id"]), win_start, today_iso),
+            (bid, win_start, today_iso),
         ).fetchone()
         if matched:
             continue
-        alert_id = f"watchdog-overdue-{brow['id']}-{due_dt.isoformat()}"
+        alert_id = f"watchdog-overdue-{bid}-{due_dt.isoformat()}"
         if alert_id in dismissed_watchdogs:
             continue
         days_late = (ref_today - due_dt).days
@@ -1391,7 +1445,7 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                 "action_label": "Open Recurring",
                 "action_tab": "recurring",
                 "dismissible": True,
-                "bill_id": int(brow["id"]),
+                "bill_id": bid,
             }
         )
 
@@ -2043,11 +2097,14 @@ def api_disconnect_institution(institution_id: int):
 def api_run_sync(payload: SyncRunRequest):
     err_detail: Optional[str] = None
     reconcile_days = 30 if payload.reset_cursor else None
-    with get_db() as conn:
-        try:
-            if payload.institution_id is not None:
+    if payload.institution_id is not None:
+        inst_name = f"Bank #{payload.institution_id}"
+        with get_db() as conn:
+            try:
                 single_daily_only = bool(payload.daily_only) if payload.daily_only is not None else False
                 inst = conn.execute("SELECT * FROM institutions WHERE id = ?", (payload.institution_id,)).fetchone()
+                if inst and inst["name"]:
+                    inst_name = str(inst["name"])
                 if inst and str(inst["external_item_id"] or "").startswith("sim_"):
                     res = sync_single_institution(
                         conn,
@@ -2058,6 +2115,7 @@ def api_run_sync(payload: SyncRunRequest):
                         reset_cursor=payload.reset_cursor,
                         reconcile_only_recent_days=reconcile_days,
                     )
+                    res.setdefault("institution_name", inst_name)
                     return {"results": [res]}
                 res = sync_single_institution(
                     conn,
@@ -2067,45 +2125,78 @@ def api_run_sync(payload: SyncRunRequest):
                     reset_cursor=payload.reset_cursor,
                     reconcile_only_recent_days=reconcile_days,
                 )
+                res.setdefault("institution_name", inst_name)
                 if res.get("status") == "ok":
                     _upsert_app_setting(conn, "plaid_last_error", "")
+                elif res.get("status") not in ("skipped", "skipped_cadence"):
+                    _upsert_app_setting(
+                        conn,
+                        "plaid_last_error",
+                        f"{inst_name}: {res.get('error') or res.get('status')}",
+                    )
                 return {"results": [res]}
+            except Exception as exc:
+                err_detail = f"{inst_name}: {exc}"
+        _set_service_error("plaid_last_error", err_detail)
+        raise HTTPException(status_code=400, detail=err_detail)
 
-            # Sync All defaults to daily_only=True so monthly/manual (2FA) institutions are never touched
-            all_daily_only = True if payload.daily_only is None else bool(payload.daily_only)
-            rows = conn.execute("SELECT id, external_item_id FROM institutions WHERE provider != 'manual'").fetchall()
-            results = []
-            for r in rows:
-                if str(r["external_item_id"] or "").startswith("sim_"):
-                    results.append(
-                        sync_single_institution(
-                            conn,
-                            int(r["id"]),
-                            provider=_LocalSimulatedPlaidProvider("followup"),
-                            force_write=payload.force_write or payload.reset_cursor,
-                            daily_only=all_daily_only,
-                            reset_cursor=payload.reset_cursor,
-                            reconcile_only_recent_days=reconcile_days,
-                        )
+    # Sync All defaults to daily_only=True so monthly/manual (2FA) institutions are never touched.
+    # Isolate each institution in its own transaction + try/except so one bank failing never aborts or rolls back others.
+    all_daily_only = True if payload.daily_only is None else bool(payload.daily_only)
+    with get_db() as conn:
+        inst_rows = [
+            (int(r["id"]), str(r["external_item_id"] or ""), str(r["name"] or f"Bank #{r['id']}"))
+            for r in conn.execute("SELECT id, external_item_id, name FROM institutions WHERE provider != 'manual' ORDER BY id ASC").fetchall()
+        ]
+    results = []
+    for inst_id, ext_item_id, inst_name in inst_rows:
+        started = utc_now_iso()
+        try:
+            with get_db() as conn:
+                if ext_item_id.startswith("sim_"):
+                    res = sync_single_institution(
+                        conn,
+                        inst_id,
+                        provider=_LocalSimulatedPlaidProvider("followup"),
+                        force_write=payload.force_write or payload.reset_cursor,
+                        daily_only=all_daily_only,
+                        reset_cursor=payload.reset_cursor,
+                        reconcile_only_recent_days=reconcile_days,
                     )
                 else:
-                    results.append(
-                        sync_single_institution(
-                            conn,
-                            int(r["id"]),
-                            force_write=payload.force_write or payload.reset_cursor,
-                            daily_only=all_daily_only,
-                            reset_cursor=payload.reset_cursor,
-                            reconcile_only_recent_days=reconcile_days,
-                        )
+                    res = sync_single_institution(
+                        conn,
+                        inst_id,
+                        force_write=payload.force_write or payload.reset_cursor,
+                        daily_only=all_daily_only,
+                        reset_cursor=payload.reset_cursor,
+                        reconcile_only_recent_days=reconcile_days,
                     )
-            if results and all(r.get("status") in ("ok", "skipped", "skipped_cadence") for r in results):
-                _upsert_app_setting(conn, "plaid_last_error", "")
-            return {"results": results}
+                res.setdefault("institution_name", inst_name)
+                results.append(res)
         except Exception as exc:
-            err_detail = str(exc)
-    _set_service_error("plaid_last_error", err_detail)
-    raise HTTPException(status_code=400, detail=err_detail)
+            logger.exception("Sync All failed for institution %s (%s): %s", inst_id, inst_name, exc)
+            try:
+                with get_db() as err_conn:
+                    record_institution_sync_exception(err_conn, inst_id, str(exc), started_at=started)
+            except Exception:
+                pass
+            results.append({
+                "institution_id": inst_id,
+                "institution_name": inst_name,
+                "status": "error",
+                "error": str(exc),
+            })
+    failed_rows = [r for r in results if r.get("status") not in ("ok", "skipped", "skipped_cadence")]
+    if failed_rows:
+        summary = "; ".join(
+            f"{r.get('institution_name') or 'Bank'}: {r.get('error') or r.get('status')}"
+            for r in failed_rows[:3]
+        )
+        _set_service_error("plaid_last_error", summary)
+    elif results:
+        _set_service_error("plaid_last_error", "")
+    return {"results": results}
 
 
 # ---------------------------------------------------------------------------
@@ -3464,6 +3555,8 @@ def api_create_bill(payload: BillCreatePayload):
     if freq not in ("weekly", "monthly", "yearly", "custom_dates"):
         raise HTTPException(status_code=400, detail="Unsupported frequency")
     anchor = (payload.anchor_date or "").strip()[:10] or None
+    start_date_val = (payload.start_date or "").strip()[:10] or None
+    end_date_val = (payload.end_date or "").strip()[:10] or None
     custom_list = parse_custom_dates(payload.custom_dates)
     monthly_days_list = parse_monthly_days(payload.monthly_days)
     due_day = monthly_days_list[0] if monthly_days_list else payload.due_day
@@ -3472,6 +3565,14 @@ def api_create_bill(payload: BillCreatePayload):
             due_day = date.fromisoformat(anchor).day
         except ValueError:
             pass
+    interval_val = max(1, int(payload.interval_count))
+    # Default anchor_date when omitted on schedules that depend on a phase/month anchor
+    if not anchor and (freq in ("weekly", "yearly") or (freq == "monthly" and interval_val > 1)):
+        import calendar as _cal
+
+        td = date.today()
+        clamped_d = max(1, min(int(due_day or 1), _cal.monthrange(td.year, td.month)[1]))
+        anchor = date(td.year, td.month, clamped_d).isoformat()
 
     flow_type = (payload.flow_type or "expense").strip().lower()
     if flow_type not in ("expense", "income"):
@@ -3489,20 +3590,23 @@ def api_create_bill(payload: BillCreatePayload):
         cur = conn.execute(
             """
             INSERT INTO bills (
-                name, expected_amount, due_day, frequency, interval_count, anchor_date, custom_dates, custom_dates_repeat, monthly_days,
+                name, expected_amount, due_day, frequency, interval_count, anchor_date, start_date, end_date,
+                custom_dates, custom_dates_repeat, monthly_days,
                 category_id, account_id, transfer_account_id, match_merchant_regex,
                 min_amount, max_amount, exclude_merchant_contains, auto_mark_reviewed,
                 is_autopay, is_subscription, flow_type, exclude_from_budget, exclude_from_reports,
                 include_transfer_in_budget, include_transfer_in_reports, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
                 round(abs(float(payload.expected_amount)), 2),
                 due_day,
                 freq,
-                max(1, int(payload.interval_count)),
+                interval_val,
                 anchor,
+                start_date_val,
+                end_date_val,
                 json.dumps(custom_list),
                 custom_repeat,
                 json.dumps(monthly_days_list),
@@ -3563,7 +3667,8 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
         else:
             due_day = existing["due_day"]
         monthly_days_json = json.dumps(monthly_days_list)
-        freq = (payload.frequency or existing["frequency"] or "monthly").strip().lower()
+        prev_freq = (existing["frequency"] or "monthly").strip().lower()
+        freq = (payload.frequency or prev_freq).strip().lower()
         if freq not in ("weekly", "monthly", "yearly", "custom_dates"):
             raise HTTPException(status_code=400, detail="Unsupported frequency")
         interval_count = max(1, int(payload.interval_count if payload.interval_count is not None else (existing["interval_count"] or 1)))
@@ -3571,6 +3676,31 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             ((payload.anchor_date.strip()[:10]) or None)
             if payload.anchor_date is not None
             else existing["anchor_date"]
+        )
+        # Only default anchor_date when switching TO a frequency/interval that requires one;
+        # editing amount/name on a legacy yearly bill without anchor_date must not move it to today's month.
+        freq_changed = payload.frequency is not None and freq != prev_freq
+        interval_became_multi = (
+            freq == "monthly"
+            and payload.interval_count is not None
+            and interval_count > 1
+            and int(existing["interval_count"] or 1) <= 1
+        )
+        if not anchor_date and (freq_changed or interval_became_multi) and (freq in ("weekly", "yearly") or (freq == "monthly" and interval_count > 1)):
+            import calendar as _cal
+
+            td = date.today()
+            clamped_d = max(1, min(int(due_day or 1), _cal.monthrange(td.year, td.month)[1]))
+            anchor_date = date(td.year, td.month, clamped_d).isoformat()
+        start_date_val = None if payload.clear_start_date else (
+            ((payload.start_date.strip()[:10]) or None)
+            if payload.start_date is not None
+            else (existing["start_date"] if "start_date" in existing.keys() else None)
+        )
+        end_date_val = None if payload.clear_end_date else (
+            ((payload.end_date.strip()[:10]) or None)
+            if payload.end_date is not None
+            else (existing["end_date"] if "end_date" in existing.keys() else None)
         )
         custom_dates_json = (
             json.dumps(parse_custom_dates(payload.custom_dates))
@@ -3655,7 +3785,7 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
             """
             UPDATE bills
             SET name = ?, expected_amount = ?, due_day = ?, monthly_days = ?, frequency = ?, interval_count = ?,
-                anchor_date = ?, custom_dates = ?, custom_dates_repeat = ?, category_id = ?, account_id = ?,
+                anchor_date = ?, start_date = ?, end_date = ?, custom_dates = ?, custom_dates_repeat = ?, category_id = ?, account_id = ?,
                 transfer_account_id = ?, match_merchant_regex = ?, min_amount = ?, max_amount = ?,
                 exclude_merchant_contains = ?, auto_mark_reviewed = ?, is_autopay = ?, is_subscription = ?,
                 flow_type = ?, exclude_from_budget = ?, exclude_from_reports = ?,
@@ -3671,6 +3801,8 @@ def api_update_bill(bill_id: int, payload: BillUpdatePayload):
                 freq,
                 interval_count,
                 anchor_date,
+                start_date_val,
+                end_date_val,
                 custom_dates_json,
                 custom_dates_repeat,
                 category_id,

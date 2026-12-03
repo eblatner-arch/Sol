@@ -2,6 +2,7 @@ import asyncio
 import logging
 import sqlite3
 import sys
+import threading
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -31,6 +32,18 @@ if not _sol_root_logger.handlers:
 _sol_root_logger.setLevel(logging.INFO)
 
 logger = logging.getLogger("sol.sync")
+
+_INSTITUTION_LOCKS: Dict[int, threading.Lock] = {}
+_INSTITUTION_LOCKS_GUARD = threading.Lock()
+
+
+def _get_institution_lock(institution_id: int) -> threading.Lock:
+    with _INSTITUTION_LOCKS_GUARD:
+        lock = _INSTITUTION_LOCKS.get(int(institution_id))
+        if lock is None:
+            lock = threading.Lock()
+            _INSTITUTION_LOCKS[int(institution_id)] = lock
+        return lock
 
 
 def utc_now_iso() -> str:
@@ -439,7 +452,14 @@ def _find_smart_pending_match(
     if exact_sim:
         return exact_sim[0]
 
-    if len(exact_any) == 1:
+    # Only allow merchant-agnostic exact-cent matching for CSV/manual pending rows (e.g. renamed Monarch/Simplifi imports)
+    # so Plaid-to-Plaid pending matches never collide across unrelated merchants of the same dollar amount.
+    from .dedup_service import source_kind as _pending_source_kind
+
+    exact_any_csv_manual = [
+        pc for pc in exact_any if _pending_source_kind(pc["external_tx_id"]) in ("csv", "manual")
+    ]
+    if len(exact_any_csv_manual) == 1:
         # Ensure we don't steal a transaction that clearly belongs to an unclaimed posted row of the exact same amount
         posted_same_amt = conn.execute(
             """
@@ -459,7 +479,7 @@ def _find_smart_pending_match(
             for pr in posted_same_amt
         )
         if not has_posted_conflict:
-            return exact_any[0]
+            return exact_any_csv_manual[0]
 
     if len(tip_sim) == 1:
         return tip_sim[0]
@@ -532,9 +552,17 @@ def _upsert_synced_transaction(
         was_pending = int(pending_row["is_pending"] or 0) == 1
         old_ext_id = (pending_row["external_tx_id"] or "").strip()
         is_reviewed = bool(int(pending_row["is_reviewed"] or 0))
+        from .smart_enrichment import clean_raw_merchant_string as _clean_raw_m
+
+        pend_clean = (pending_row["merchant_clean"] or "").strip()
+        pend_raw = (pending_row["merchant_raw"] or "").strip()
+        auto_cleaned_pend = _clean_raw_m(pend_raw, amount=float(pending_row["amount"] or 0.0)) if pend_raw else ""
         has_custom_merchant = bool(
-            (pending_row["merchant_clean"] or "").strip()
-            and pending_row["merchant_clean"] != pending_row["merchant_raw"]
+            pend_clean
+            and (
+                source_kind(old_ext_id) in ("csv", "manual")
+                or (pend_clean != pend_raw and pend_clean.lower() != auto_cleaned_pend.lower())
+            )
         )
 
         upd_fields: Dict[str, Any] = {
@@ -672,7 +700,7 @@ def _upsert_synced_transaction(
             add_alias(conn, old_ext_id, pid)
         if was_pending and not ntx.is_pending:
             _record_resolved(ntx.tx_date, upd_fields["merchant_clean"], ntx.amount)
-        return "added"
+        return "modified"
 
     if existing:
         eid = int(existing["id"])
@@ -1405,7 +1433,65 @@ def takeover_manual_account_with_plaid(
     }
 
 
+def record_institution_sync_exception(
+    conn: sqlite3.Connection,
+    institution_id: int,
+    error_message: str,
+    started_at: Optional[str] = None,
+) -> None:
+    """Persists an unexpected sync exception onto `institutions` and `sync_logs` and commits."""
+    msg = (str(error_message or "Sync failed").strip() or "Sync failed")[:280]
+    now_iso = utc_now_iso()
+    conn.execute(
+        """
+        UPDATE institutions
+        SET status = 'error',
+            last_error = ?,
+            last_error_message = ?
+        WHERE id = ?
+        """,
+        (msg, msg, int(institution_id)),
+    )
+    conn.execute(
+        """
+        INSERT INTO sync_logs (institution_id, started_at, finished_at, status, message)
+        VALUES (?, ?, ?, 'error', ?)
+        """,
+        (int(institution_id), started_at or now_iso, now_iso, msg),
+    )
+    conn.commit()
+
+
 def sync_single_institution(
+    conn: sqlite3.Connection,
+    institution_id: int,
+    provider: Optional[SyncProvider] = None,
+    today: Optional[date] = None,
+    force_write: bool = False,
+    daily_only: bool = False,
+    reset_cursor: bool = False,
+    reconcile_only_recent_days: Optional[int] = None,
+    unblocked_ext_ids: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    with _get_institution_lock(int(institution_id)):
+        res = _sync_single_institution_locked(
+            conn,
+            institution_id,
+            provider=provider,
+            today=today,
+            force_write=force_write,
+            daily_only=daily_only,
+            reset_cursor=reset_cursor,
+            reconcile_only_recent_days=reconcile_only_recent_days,
+            unblocked_ext_ids=unblocked_ext_ids,
+        )
+        # Commit while still holding the per-institution lock so any concurrent sync
+        # waiting on this lock sees the committed cursor and rows immediately.
+        conn.commit()
+        return res
+
+
+def _sync_single_institution_locked(
     conn: sqlite3.Connection,
     institution_id: int,
     provider: Optional[SyncProvider] = None,
@@ -1764,11 +1850,13 @@ def sync_single_institution(
                     acct_map[ntx.external_account_id] = acct_dict
             if not acct_dict:
                 continue
+            # Plaid's /transactions/sync cursor is per-Item, so even in `daily_only` mode
+            # we must process transactions for all open `transactions`-mode accounts on this Item
+            # (cadence gates institution selection & balance writes, never dropping cursor events).
             if (
                 acct_dict.get("is_closed")
                 or acct_dict.get("tracking_mode") == "balance_only"
                 or acct_dict.get("sync_cadence") == "manual"
-                or (daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily")
             ):
                 continue
 
@@ -1852,8 +1940,6 @@ def sync_single_institution(
             ).fetchone()
             if not row or row["acct_is_closed"]:
                 continue
-            if daily_only and (row["acct_cadence"] or "").lower() != "daily":
-                continue
             # If this row was originally imported via CSV, keep the user's row and restore its CSV ID
             csv_alias = conn.execute(
                 "SELECT alias FROM transaction_aliases WHERE transaction_id = ? AND (alias LIKE 'csv_%' OR alias LIKE 'csvid_%') LIMIT 1",
@@ -1881,7 +1967,6 @@ def sync_single_institution(
                 if not a.get("is_closed")
                 and a.get("tracking_mode") != "balance_only"
                 and (a.get("sync_cadence") or "").lower() != "manual"
-                and (not daily_only or (a.get("sync_cadence") or "").lower() == "daily")
             ]
             if synced_acct_ids:
                 placeholders = ",".join("?" for _ in synced_acct_ids)
@@ -1920,7 +2005,7 @@ def sync_single_institution(
 
         from .transfer_service import auto_link_transfers
 
-        auto_link_transfers(conn)
+        auto_link_transfers(conn, since_days=None if reset_cursor else 60)
 
         finished = utc_now_iso()
 
@@ -2162,16 +2247,26 @@ def sync_all_institutions(
     ).fetchall()
     results = []
     for r in rows:
-        results.append(
-            sync_single_institution(
+        inst_id = int(r["id"])
+        started = utc_now_iso()
+        try:
+            res = sync_single_institution(
                 conn,
-                int(r["id"]),
+                inst_id,
                 provider=provider,
                 today=today,
                 force_write=force_write,
                 daily_only=daily_only,
             )
-        )
+            results.append(res)
+        except Exception as exc:
+            conn.rollback()
+            logger.exception("Sync failed for institution %s: %s", inst_id, exc)
+            try:
+                record_institution_sync_exception(conn, inst_id, str(exc), started_at=started)
+            except Exception:
+                pass
+            results.append({"institution_id": inst_id, "status": "error", "error": str(exc)})
     return results
 
 
@@ -2249,6 +2344,7 @@ def sync_due_daily_institutions(
         if last_attempted is not None:
             last_attempted[inst_id] = now
 
+        started = utc_now_iso()
         try:
             res = sync_single_institution(
                 conn,
@@ -2259,7 +2355,12 @@ def sync_due_daily_institutions(
             )
             results.append(res)
         except Exception as exc:
+            conn.rollback()
             logger.exception("Hourly daily sync failed for institution %s: %s", inst_id, exc)
+            try:
+                record_institution_sync_exception(conn, inst_id, str(exc), started_at=started)
+            except Exception:
+                pass
             results.append({"institution_id": inst_id, "status": "error", "error": str(exc)})
     return results
 
@@ -2286,16 +2387,76 @@ async def nightly_sync_scheduler_loop(
 
     def _run_plaid_sync(daily_only: bool) -> List[Dict[str, Any]]:
         with get_db() as conn:
-            return sync_all_institutions(conn, force_write=False, daily_only=daily_only)
+            inst_ids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM institutions WHERE provider != 'manual' ORDER BY id ASC"
+                ).fetchall()
+            ]
+        results: List[Dict[str, Any]] = []
+        for inst_id in inst_ids:
+            started = utc_now_iso()
+            try:
+                with get_db() as conn:
+                    results.append(
+                        sync_single_institution(conn, inst_id, force_write=False, daily_only=daily_only)
+                    )
+            except Exception as exc:
+                logger.exception("Scheduled Plaid sync failed for institution %s: %s", inst_id, exc)
+                try:
+                    with get_db() as err_conn:
+                        record_institution_sync_exception(err_conn, inst_id, str(exc), started_at=started)
+                except Exception:
+                    pass
+                results.append({"institution_id": inst_id, "status": "error", "error": str(exc)})
+        return results
 
     def _run_due_daily_sync(interval_minutes: int, now_utc: datetime) -> List[Dict[str, Any]]:
+        if interval_minutes <= 0:
+            return []
+        threshold = timedelta(minutes=interval_minutes)
         with get_db() as conn:
-            return sync_due_daily_institutions(
-                conn,
-                interval_minutes=interval_minutes,
-                now_utc=now_utc,
-                last_attempted=last_attempted,
-            )
+            rows = conn.execute(
+                """
+                SELECT i.id, i.last_synced_at
+                FROM institutions i
+                WHERE i.provider = 'plaid'
+                  AND EXISTS (
+                      SELECT 1 FROM accounts a
+                      WHERE a.institution_id = i.id
+                        AND COALESCE(a.is_closed, 0) = 0
+                        AND lower(COALESCE(a.sync_cadence, 'daily')) = 'daily'
+                  )
+                ORDER BY i.id ASC
+                """
+            ).fetchall()
+            due_ids: List[int] = []
+            for r in rows:
+                inst_id = int(r["id"])
+                last_dt = _parse_utc_iso(r["last_synced_at"])
+                attempted_dt = last_attempted.get(inst_id)
+                ref_dt = max(last_dt, attempted_dt) if (last_dt and attempted_dt) else (last_dt or attempted_dt)
+                if ref_dt is None or (now_utc - ref_dt) >= threshold:
+                    due_ids.append(inst_id)
+
+        results: List[Dict[str, Any]] = []
+        for inst_id in due_ids:
+            last_attempted[inst_id] = now_utc
+            started = utc_now_iso()
+            try:
+                with get_db() as conn:
+                    results.append(
+                        sync_single_institution(conn, inst_id, force_write=False, daily_only=True)
+                    )
+            except Exception as exc:
+                logger.exception("Hourly daily sync failed for institution %s: %s", inst_id, exc)
+                try:
+                    with get_db() as err_conn:
+                        record_institution_sync_exception(err_conn, inst_id, str(exc), started_at=started)
+                except Exception:
+                    pass
+                results.append({"institution_id": inst_id, "status": "error", "error": str(exc)})
+        return results
 
     while not stop_event.is_set():
         try:

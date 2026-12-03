@@ -28,7 +28,9 @@ function emptyDraft() {
     interval_count: '1',
     due_day: String(new Date().getDate()),
     monthly_days: [new Date().getDate()],
-    anchor_date: today,
+    anchor_date: '',
+    start_date: '',
+    end_date: '',
     custom_dates: [],
     custom_dates_repeat: 'none', // 'none' | 'yearly' | 'monthly'
     pending_custom_date: today,
@@ -182,7 +184,9 @@ export default function RecurringView({
         Array.isArray(item.monthly_days) && item.monthly_days.length > 0
           ? [...item.monthly_days]
           : [Number(item.due_day || 1)],
-      anchor_date: item.anchor_date || today,
+      anchor_date: item.anchor_date || '',
+      start_date: item.start_date || '',
+      end_date: item.end_date || '',
       custom_dates: Array.isArray(item.custom_dates) ? [...item.custom_dates] : [],
       custom_dates_repeat: item.custom_dates_repeat || 'none',
       pending_custom_date: today,
@@ -250,7 +254,7 @@ export default function RecurringView({
         ? sortedMonthlyDays[0] || Math.min(31, Math.max(1, Number(draft.due_day || 1)))
         : draft.anchor_date
           ? Number(draft.anchor_date.slice(8, 10)) || 1
-          : 1;
+          : Math.min(31, Math.max(1, Number(draft.due_day || 1)));
 
     const payload = {
       name: draft.name.trim(),
@@ -259,7 +263,11 @@ export default function RecurringView({
       interval_count: Math.max(1, Number(draft.interval_count || 1)),
       due_day: derivedDueDay,
       monthly_days: draft.frequency === 'monthly' ? sortedMonthlyDays : [],
-      anchor_date: draft.frequency === 'custom_dates' ? null : draft.anchor_date || null,
+      anchor_date: draft.frequency === 'custom_dates' ? null : (draft.anchor_date || null),
+      start_date: draft.start_date || null,
+      clear_start_date: !draft.start_date,
+      end_date: draft.end_date || null,
+      clear_end_date: !draft.end_date,
       custom_dates: draft.frequency === 'custom_dates' ? draft.custom_dates : [],
       custom_dates_repeat: draft.frequency === 'custom_dates' ? (draft.custom_dates_repeat || 'none') : 'none',
       is_subscription: draft.flow_type === 'income' ? 0 : Number(draft.is_subscription),
@@ -359,6 +367,10 @@ export default function RecurringView({
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {suggestions.slice(0, 6).map((s) => {
+              const detectedMonthlyDays =
+                Array.isArray(s.monthly_days) && s.monthly_days.length > 0
+                  ? s.monthly_days.map((d) => Number(d)).filter((d) => d >= 1 && d <= 31)
+                  : [];
               const cadLabel =
                 s.frequency === 'weekly'
                   ? s.interval_count === 2
@@ -366,7 +378,9 @@ export default function RecurringView({
                     : 'Weekly'
                   : s.interval_count === 3
                     ? 'Quarterly'
-                    : `Day ${s.due_day}`;
+                    : detectedMonthlyDays.length > 1
+                      ? `Days ${detectedMonthlyDays.join(', ')}`
+                      : `Day ${s.due_day}`;
               return (
                 <div
                   key={s.suggestion_key}
@@ -407,9 +421,13 @@ export default function RecurringView({
                           expected_amount: String(s.expected_amount || ''),
                           frequency: s.frequency || 'monthly',
                           interval_count: String(s.interval_count || 1),
-                          due_day: String(s.due_day || 1),
-                          monthly_days: [Number(s.due_day || 1)],
-                          anchor_date: s.anchor_date || new Date().toISOString().slice(0, 10),
+                          due_day: String(detectedMonthlyDays[0] || s.due_day || 1),
+                          monthly_days: detectedMonthlyDays.length > 0 ? detectedMonthlyDays : [Number(s.due_day || 1)],
+                          anchor_date:
+                            s.anchor_date ||
+                            (s.frequency === 'weekly' || s.frequency === 'yearly' || Number(s.interval_count || 1) > 1
+                              ? new Date().toISOString().slice(0, 10)
+                              : ''),
                           is_subscription: s.is_subscription ? 1 : 0,
                           flow_type: s.flow_type === 'income' ? 'income' : 'expense',
                           category_id: s.category_id ? String(s.category_id) : '',
@@ -991,7 +1009,16 @@ export default function RecurringView({
                     key={val}
                     type="button"
                     className={`filter-pill ${draft.frequency === val ? 'active' : ''}`}
-                    onClick={() => setDraft({ ...draft, frequency: val })}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        frequency: val,
+                        anchor_date:
+                          !draft.id && !draft.anchor_date && (val === 'weekly' || val === 'yearly')
+                            ? new Date().toISOString().slice(0, 10)
+                            : draft.anchor_date,
+                      })
+                    }
                   >
                     {lbl}
                   </button>
@@ -1092,7 +1119,7 @@ export default function RecurringView({
                       className="input mono"
                       value={draft.anchor_date}
                       onChange={(e) => setDraft({ ...draft, anchor_date: e.target.value })}
-                      required
+                      required={!draft.id}
                     />
                   </div>
                 )}
@@ -1240,9 +1267,11 @@ export default function RecurringView({
               </div>
             </div>
 
-            {/* Collapsible Matching Guardrails (Amount Range, Exclusions & Auto-Review) */}
+            {/* Collapsible Schedule Bounds & Matching Guardrails */}
             {(() => {
               const hasGuardrails = Boolean(
+                draft.start_date ||
+                draft.end_date ||
                 draft.min_amount !== '' ||
                 draft.max_amount !== '' ||
                 draft.exclude_merchant_contains ||
@@ -1268,11 +1297,31 @@ export default function RecurringView({
                       fontWeight: 600,
                     }}
                   >
-                    <span>Matching Guardrails {hasGuardrails ? '• Active' : '(Amount Range & Exclusions)'}</span>
+                    <span>Schedule Bounds &amp; Guardrails {hasGuardrails ? '• Active' : '(Start/End Dates, Amount Range)'}</span>
                     <span>{expanded ? '▾' : '▸'}</span>
                   </button>
                   {expanded && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
+                        <div className="field">
+                          <label>Start Date (Optional)</label>
+                          <input
+                            type="date"
+                            className="input mono"
+                            value={draft.start_date || ''}
+                            onChange={(e) => setDraft({ ...draft, start_date: e.target.value })}
+                          />
+                        </div>
+                        <div className="field">
+                          <label>End Date (Optional)</label>
+                          <input
+                            type="date"
+                            className="input mono"
+                            value={draft.end_date || ''}
+                            onChange={(e) => setDraft({ ...draft, end_date: e.target.value })}
+                          />
+                        </div>
+                      </div>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
                         <div className="field">
                           <label>Min Amount ($)</label>
