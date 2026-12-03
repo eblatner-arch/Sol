@@ -53,6 +53,7 @@ export default function TransactionInspector({
     category_id: tx.category_id || '',
     transfer_account_id: tx.transfer_account_id ? String(tx.transfer_account_id) : '',
     bill_mode: tx.bill_id ? `bill:${tx.bill_id}` : tx.is_bill ? 'adhoc' : 'none',
+    is_pending: Boolean(tx.is_pending),
     is_reviewed: Boolean(tx.is_reviewed ?? 1),
     is_transfer: Boolean(tx.is_transfer),
     exclude_from_budget: Boolean(tx.exclude_from_budget),
@@ -143,6 +144,7 @@ export default function TransactionInspector({
       merchant_clean: draft.merchant_clean.trim() || origClean,
       rename_all_matching: draft.rename_all_matching,
       create_rename_rule: draft.create_rename_rule,
+      is_pending: draft.is_pending ? 1 : 0,
       is_reviewed: draft.is_reviewed ? 1 : 0,
       is_transfer: draft.is_transfer || Boolean(draft.transfer_account_id) ? 1 : 0,
       exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
@@ -358,6 +360,7 @@ export default function TransactionInspector({
           <span className={`num ${tx.amount > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 22, fontWeight: 800 }}>
             {formatMoney(tx.amount, { signed: tx.amount > 0 })}
           </span>
+          {draft.is_pending && <span className="badge badge-neutral">Pending</span>}
           {tx.transfer_peer_tx_id && <span className="badge badge-flex">⇄ Transfer</span>}
           {tx.counterparty_name && <span className="badge badge-neutral">via {tx.counterparty_name}</span>}
           {channelLabel && <span className="badge badge-neutral">{channelLabel}</span>}
@@ -657,6 +660,14 @@ export default function TransactionInspector({
                     onChange={(e) => setDraft({ ...draft, is_hidden: e.target.checked })}
                   />
                   Hide Completely
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.is_pending}
+                    onChange={(e) => setDraft({ ...draft, is_pending: e.target.checked })}
+                  />
+                  Pending (Unposted)
                 </label>
               </div>
               {isTransferTx && (

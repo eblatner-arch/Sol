@@ -1065,7 +1065,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     ),
     _tool(
         "update_transaction",
-        "Update any field on an existing transaction (merchant, category, Transfer - <Account>, date, amount, account, bill link, reviewed, transfer, hide/opt-in flags, tags, notes, and optional bulk merchant rename).",
+        "Update any field on an existing transaction (merchant, category, Transfer - <Account>, date, amount, account, bill link, pending/posted status, reviewed, transfer, hide/opt-in flags, tags, notes, and optional bulk merchant rename).",
         {
             "tx_id": {"type": "integer", "description": "Transaction ID to update."},
             "account_id": {"type": "integer"},
@@ -1080,6 +1080,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "is_bill": {"type": "integer", "description": "0 or 1."},
             "bill_id": {"type": "integer"},
             "clear_bill": {"type": "boolean"},
+            "is_pending": {"type": "integer", "description": "0 = posted, 1 = pending."},
             "is_reviewed": {"type": "integer", "description": "0 or 1."},
             "is_transfer": {"type": "integer", "description": "0 or 1."},
             "is_hidden": {"type": "integer", "description": "0 or 1."},

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.36.10
+
+- **Manual `Pending / Posted` Toggle (UI, API & MCP):** Added `is_pending` to `PATCH /api/transactions/{tx_id}`, the Sol MCP `update_transaction` tool, and a **Pending (Unposted)** checkbox in **Transaction Inspector** so stuck CSV-imported or manual pending rows can be marked Posted in one tap.
+- **Reconcile Prunes Disappeared Plaid Pending Holds:** During **Reconcile** (`reset_cursor=True`), Sol now detects Plaid-sourced `is_pending = 1` rows on synced accounts that are no longer present in Plaid's full replay (such as dropped authorization holds) and deletes them (or restores CSV aliases as posted when originally CSV-imported), reporting `dropped pending removed` in the toast and sync log.
+- **Notification Bell Matches Degraded Bank Syncs:** Wired `compute_plaid_item_health()` into `_collect_system_alerts()` so Plaid items in the amber **Failing** state (`last_failed_update > last_successful_update` or >48h stale) appear in the topbar Notification Bell alongside the Home/Settings banner instead of showing *All systems healthy*.
+- **Monthly-Cadence Stale Exemption:** Exempted monthly/manual-only Plaid institutions (such as TD Auto Finance and Somerset Regal Bank) from the 48-hour stale warning in `compute_plaid_item_health()` while still alerting immediately on actual failed background updates or hard errors.
+
 ## 1.36.9
 
 - **Classic Item Reconnect Modal Fix:** Update Mode `/link/token/create` now passes `update: { account_selection_enabled: true }` (with automatic fallback if an institution rejects it) so clicking **Reconnect** on a healthy Classic (non-OAuth) item like AAA Visa opens the interactive Plaid Link modal instead of Plaid auto-succeeding and closing in a brief flash. Also destroys the Link handler cleanly on exit/success and clarifies the toast if Plaid auto-verifies a healthy connection without requiring re-login.

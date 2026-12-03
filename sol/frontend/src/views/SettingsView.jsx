@@ -84,7 +84,7 @@ function computePlaidItemHealth(inst, nowMs = Date.now()) {
   if (!Number.isNaN(lastFailMs) && (Number.isNaN(lastSuccessMs) || lastFailMs > lastSuccessMs)) {
     return { state: 'failing', label: 'Failing', reason: 'Last background bank update failed' };
   }
-  if (!Number.isNaN(lastSuccessMs) && nowMs - lastSuccessMs > STALE_MS) {
+  if (inst?.has_daily_account !== false && !Number.isNaN(lastSuccessMs) && nowMs - lastSuccessMs > STALE_MS) {
     return { state: 'failing', label: 'Failing', reason: 'No bank update in over 48 hours' };
   }
   return { state: 'healthy', label: 'Healthy', reason: null };
@@ -426,7 +426,11 @@ export default function SettingsView({
       const syncedCount = results.filter((r) => r.status === 'ok').length;
       const skippedCount = results.filter((r) => r.status === 'skipped_cadence').length;
       const pendingResolved = results.reduce((sum, r) => sum + Number(r.pending_resolved || 0), 0);
-      const pendingSuffix = pendingResolved > 0 ? ` · ${pendingResolved} pending resolved` : '';
+      const stalePruned = results.reduce((sum, r) => sum + Number(r.stale_pending_pruned || 0), 0);
+      const pendingParts = [];
+      if (pendingResolved > 0) pendingParts.push(`${pendingResolved} pending resolved`);
+      if (stalePruned > 0) pendingParts.push(`${stalePruned} vanished hold${stalePruned === 1 ? '' : 's'} removed`);
+      const pendingSuffix = pendingParts.length > 0 ? ` · ${pendingParts.join(', ')}` : '';
       if (isSyncAll) {
         if (syncedCount === 0 && skippedCount > 0) {
           notify(`Skipped ${skippedCount} non-daily bank${skippedCount === 1 ? '' : 's'} (no daily accounts to sync)`);

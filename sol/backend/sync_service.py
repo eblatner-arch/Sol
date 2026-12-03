@@ -1731,6 +1731,8 @@ def sync_single_institution(
         tx_skipped_cutoff = 0
         tx_skipped_deleted = 0
         tx_removed = 0
+        stale_pending_pruned = 0
+        seen_plaid_pending_ids: set[str] = set()
         resolved_pending_items: List[str] = []
 
         replay_min_insert_date: Optional[str] = (
@@ -1769,6 +1771,9 @@ def sync_single_institution(
                 or (daily_only and (acct_dict.get("sync_cadence") or "").lower() != "daily")
             ):
                 continue
+
+            if ntx.is_pending and (ntx.external_tx_id or "").strip():
+                seen_plaid_pending_ids.add(str(ntx.external_tx_id).strip())
 
             acct_id_int = int(acct_dict["id"])
 
@@ -1860,6 +1865,58 @@ def sync_single_institution(
             else:
                 cur = conn.execute("DELETE FROM transactions WHERE id = ?", (row["id"],))
                 tx_removed += cur.rowcount
+
+        # On full cursor replay (Reconcile), prune Plaid-sourced `is_pending = 1` rows that vanished
+        # from Plaid's active pending set (e.g. dropped authorization holds Plaid never emitted in `removed`).
+        if (
+            reset_cursor
+            and (inst.get("product_scope") or "transactions") == "transactions"
+            and (len(res.added) + len(res.modified)) > 0
+        ):
+            from .dedup_service import source_kind as _source_kind
+
+            synced_acct_ids = [
+                int(a["id"])
+                for a in acct_map.values()
+                if not a.get("is_closed")
+                and a.get("tracking_mode") != "balance_only"
+                and (a.get("sync_cadence") or "").lower() != "manual"
+                and (not daily_only or (a.get("sync_cadence") or "").lower() == "daily")
+            ]
+            if synced_acct_ids:
+                placeholders = ",".join("?" for _ in synced_acct_ids)
+                remaining_pending = conn.execute(
+                    f"""
+                    SELECT id, external_tx_id
+                    FROM transactions
+                    WHERE account_id IN ({placeholders})
+                      AND is_pending = 1
+                      AND COALESCE(is_split_parent, 0) = 0
+                    """,
+                    synced_acct_ids,
+                ).fetchall()
+                for prow in remaining_pending:
+                    ext_id = (prow["external_tx_id"] or "").strip()
+                    if not ext_id or _source_kind(ext_id) != "provider":
+                        continue
+                    if ext_id in seen_plaid_pending_ids:
+                        continue
+                    csv_alias = conn.execute(
+                        "SELECT alias FROM transaction_aliases WHERE transaction_id = ? AND (alias LIKE 'csv_%' OR alias LIKE 'csvid_%') LIMIT 1",
+                        (prow["id"],),
+                    ).fetchone()
+                    if csv_alias:
+                        conn.execute("DELETE FROM transaction_aliases WHERE alias = ?", (csv_alias["alias"],))
+                        conn.execute(
+                            "UPDATE transactions SET external_tx_id = ?, is_pending = 0 WHERE id = ?",
+                            (csv_alias["alias"], prow["id"]),
+                        )
+                        stale_pending_pruned += 1
+                    else:
+                        cur_del = conn.execute("DELETE FROM transactions WHERE id = ?", (prow["id"],))
+                        if cur_del.rowcount:
+                            tx_removed += cur_del.rowcount
+                            stale_pending_pruned += cur_del.rowcount
 
         from .transfer_service import auto_link_transfers
 
@@ -1981,6 +2038,8 @@ def sync_single_institution(
             msg_parts.append(f"accts sync={accounts_from_sync}/get={accounts_from_get}")
         if pending_resolved:
             msg_parts.append(f"resolved {pending_resolved} pending")
+        if stale_pending_pruned:
+            msg_parts.append(f"pruned {stale_pending_pruned} vanished pending")
         if accounts_taken_over:
             msg_parts.append(f"linked {accounts_taken_over} manual account(s)")
         if tx_matched_existing:
@@ -2035,7 +2094,7 @@ def sync_single_institution(
         for c in balance_changes
     ]
     logger.info(
-        "Sync complete for %s (id=%s%s): tx added=%d modified=%d removed=%d pending_resolved=%d still_pending=%d | "
+        "Sync complete for %s (id=%s%s): tx added=%d modified=%d removed=%d pending_resolved=%d stale_pending_pruned=%d still_pending=%d | "
         "accounts from_sync=%d from_get=%d written=%d | "
         "plaid_last_update_at=%s | balance_changes=[%s]",
         inst.get("name"),
@@ -2045,6 +2104,7 @@ def sync_single_institution(
         tx_modified,
         tx_removed,
         pending_resolved,
+        stale_pending_pruned,
         len(still_pending_rows),
         accounts_from_sync,
         accounts_from_get,
@@ -2074,6 +2134,7 @@ def sync_single_institution(
         "tx_skipped_deleted": tx_skipped_deleted,
         "tx_removed": tx_removed,
         "pending_resolved": pending_resolved,
+        "stale_pending_pruned": stale_pending_pruned,
         "balances_written": balances_written,
         "accounts_from_sync": accounts_from_sync,
         "accounts_from_get": accounts_from_get,

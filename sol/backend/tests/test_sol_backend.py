@@ -6575,5 +6575,283 @@ def test_plaid_3tier_health_and_classic_update_mode_link_token(
         assert paid not in seen_paths
 
 
+def test_v13610_pending_toggle_reconcile_prune_and_alerts(temp_db: str):
+    """
+    Covers v1.36.10:
+      1. Manual is_pending toggle via PATCH /api/transactions/{id} and MCP update_transaction.
+      2. Reconcile (reset_cursor=True) prunes vanished Plaid pending holds, restores CSV alias
+         if originally CSV-imported, and preserves active Plaid pending + CSV-only pending rows.
+      3. Notification Bell (_collect_system_alerts) surfaces urgent failing Plaid items.
+      4. Monthly-cadence institutions are exempt from >48h stale rule but still flag failed updates.
+    """
+    from datetime import datetime, timezone
+
+    from fastapi.testclient import TestClient
+
+    from sol.backend.crypto import encrypt_secret
+    from sol.backend.db import get_db
+    from sol.backend.main import (
+        _collect_system_alerts,
+        _dispatch_mcp_tool,
+        _get_sync_health,
+        app,
+        compute_plaid_item_health,
+    )
+    from sol.backend.providers.base import NormalizedAccount, NormalizedTransaction, ProviderSyncResult, SyncProvider
+    from sol.backend.sync_service import sync_single_institution
+
+    db_file = temp_db
+    key_file = str(Path(temp_db).parent / ".secret_key")
+
+    # 1. Manual is_pending toggle via REST API & MCP
+    with get_db(db_file) as conn:
+        acct_id = int(
+            conn.execute(
+                "INSERT INTO accounts (name, account_type, tracking_mode, sync_cadence) VALUES ('BOA Checking', 'checking', 'transactions', 'daily')"
+            ).lastrowid
+        )
+        tx_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending)
+                VALUES (?, 'plaid_pend_toggle_1', '2026-12-01', -49.39, 'HUEY S MILLINGTON', 'Huey S Millington', 1)
+                """,
+                (acct_id,),
+            ).lastrowid
+        )
+
+    with TestClient(app) as client:
+        r_clear = client.patch(f"/api/transactions/{tx_id}", json={"is_pending": 0})
+        assert r_clear.status_code == 200
+        with get_db(db_file) as conn:
+            assert int(conn.execute("SELECT is_pending FROM transactions WHERE id = ?", (tx_id,)).fetchone()["is_pending"]) == 0
+
+    _dispatch_mcp_tool("update_transaction", {"tx_id": tx_id, "is_pending": 1})
+    with get_db(db_file) as conn:
+        assert int(conn.execute("SELECT is_pending FROM transactions WHERE id = ?", (tx_id,)).fetchone()["is_pending"]) == 1
+    _dispatch_mcp_tool("update_transaction", {"tx_id": tx_id, "is_pending": 0})
+    with get_db(db_file) as conn:
+        assert int(conn.execute("SELECT is_pending FROM transactions WHERE id = ?", (tx_id,)).fetchone()["is_pending"]) == 0
+
+    # 2. Reconcile (reset_cursor=True) prunes vanished Plaid pending holds
+    class _ReconcileProvider(SyncProvider):
+        provider_name = "plaid"
+
+        def sync_institution(self, decrypted_credential, sync_cursor=None, product_scope="transactions"):
+            return ProviderSyncResult(
+                accounts=[
+                    NormalizedAccount(
+                        external_account_id="ext_boa_chk",
+                        name="BOA Checking",
+                        official_name="Bank of America Checking",
+                        mask="3145",
+                        account_type="checking",
+                        current_balance=5000.0,
+                        available_balance=4950.0,
+                    )
+                ],
+                added=[
+                    NormalizedTransaction(
+                        external_tx_id="plaid_still_active_pend",
+                        external_account_id="ext_boa_chk",
+                        tx_date="2026-12-02",
+                        amount=-12.50,
+                        merchant_raw="COFFEE SHOP",
+                        merchant_clean="Coffee Shop",
+                        is_pending=True,
+                    ),
+                    NormalizedTransaction(
+                        external_tx_id="plaid_posted_1",
+                        external_account_id="ext_boa_chk",
+                        tx_date="2026-12-01",
+                        amount=-40.00,
+                        merchant_raw="GROCERY",
+                        merchant_clean="Grocery",
+                        is_pending=False,
+                    ),
+                ],
+                next_cursor="cur_reconciled",
+                status="ok",
+            )
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-boa-test", key_file)
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (provider, external_item_id, name, product_scope, logo_base64, encrypted_credentials, status)
+                VALUES ('plaid', 'item_boa_rec', 'Bank of America', 'transactions', 'stub', ?, 'ok')
+                """,
+                (enc,),
+            ).lastrowid
+        )
+        plaid_acct_id = int(
+            conn.execute(
+                """
+                INSERT INTO accounts (institution_id, external_account_id, name, mask, account_type, tracking_mode, sync_cadence)
+                VALUES (?, 'ext_boa_chk', 'BOA Checking', '3145', 'checking', 'transactions', 'daily')
+                """,
+                (inst_id,),
+            ).lastrowid
+        )
+        # Vanished Plaid-only hold (should be deleted)
+        vanished_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending)
+                VALUES (?, 'plaid_vanished_hold', '2026-11-30', -25.00, 'GAS HOLD', 'Gas Hold', 1)
+                """,
+                (plaid_acct_id,),
+            ).lastrowid
+        )
+        # Vanished Plaid hold that was originally CSV-imported (should restore csv_ alias & set is_pending=0)
+        csv_orig_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending)
+                VALUES (?, 'plaid_vanished_csv_hold', '2026-11-29', -33.00, 'DINER', 'Diner', 1)
+                """,
+                (plaid_acct_id,),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO transaction_aliases (alias, transaction_id) VALUES ('csv_orig_diner_1', ?)",
+            (csv_orig_id,),
+        )
+        # Active Plaid pending (should remain pending)
+        active_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending)
+                VALUES (?, 'plaid_still_active_pend', '2026-12-02', -12.50, 'COFFEE SHOP', 'Coffee Shop', 1)
+                """,
+                (plaid_acct_id,),
+            ).lastrowid
+        )
+        # Pure CSV pending (should NOT be touched by Plaid reconcile pruning)
+        csv_only_id = int(
+            conn.execute(
+                """
+                INSERT INTO transactions (account_id, external_tx_id, tx_date, amount, merchant_raw, merchant_clean, is_pending)
+                VALUES (?, 'csv_only_pend_1', '2026-11-28', -19.99, 'MANUAL CSV', 'Manual CSV', 1)
+                """,
+                (plaid_acct_id,),
+            ).lastrowid
+        )
+
+        res = sync_single_institution(
+            conn,
+            inst_id,
+            provider=_ReconcileProvider(),
+            today=date(2026, 12, 2),
+            force_write=True,
+            reset_cursor=True,
+        )
+        assert res["status"] == "ok"
+        assert res["stale_pending_pruned"] == 2
+        assert conn.execute("SELECT id FROM transactions WHERE id = ?", (vanished_id,)).fetchone() is None
+        csv_restored = conn.execute("SELECT external_tx_id, is_pending FROM transactions WHERE id = ?", (csv_orig_id,)).fetchone()
+        assert csv_restored["external_tx_id"] == "csv_orig_diner_1"
+        assert int(csv_restored["is_pending"]) == 0
+        assert int(conn.execute("SELECT is_pending FROM transactions WHERE id = ?", (active_id,)).fetchone()["is_pending"]) == 1
+        assert int(conn.execute("SELECT is_pending FROM transactions WHERE id = ?", (csv_only_id,)).fetchone()["is_pending"]) == 1
+
+    # 3 & 4. Monthly-cadence >48h stale exemption + Notification Bell failing alert
+    now_dt = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+    # Monthly institution with last update 10 days ago and no failure -> Healthy
+    h_monthly_stale = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": "2026-11-20T00:00:00Z",
+            "plaid_last_failed_at": None,
+            "has_daily_account": False,
+        },
+        now=now_dt,
+    )
+    assert h_monthly_stale["state"] == "healthy"
+
+    # Daily institution with last update 10 days ago -> Failing
+    h_daily_stale = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": "2026-11-20T00:00:00Z",
+            "plaid_last_failed_at": None,
+            "has_daily_account": True,
+        },
+        now=now_dt,
+    )
+    assert h_daily_stale["state"] == "failing"
+    assert h_daily_stale["banner_urgent"] is True
+
+    # Monthly institution with last_failed > last_success -> still Failing
+    h_monthly_fail = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": "2026-11-20T00:00:00Z",
+            "plaid_last_failed_at": "2026-12-02T00:00:00Z",
+            "has_daily_account": False,
+        },
+        now=now_dt,
+    )
+    assert h_monthly_fail["state"] == "failing"
+    assert h_monthly_fail["banner_urgent"] is True
+
+    with get_db(db_file) as conn:
+        td_inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (
+                    provider, external_item_id, name, product_scope, status,
+                    plaid_last_update_at, plaid_last_failed_at
+                ) VALUES (
+                    'plaid', 'item_td_monthly', 'TD Auto Finance', 'transactions', 'ok',
+                    '2026-11-20T00:00:00Z', '2026-12-02T00:00:00Z'
+                )
+                """
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence, sync_day)
+            VALUES (?, 'ext_td_loan', 'TD Auto Loan', 'loan', 'balance_only', 'monthly', 2)
+            """,
+            (td_inst_id,),
+        )
+        # Monthly-only institution without failure (stale >48h only) -> should be Healthy and NOT alert
+        somerset_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (
+                    provider, external_item_id, name, product_scope, status,
+                    plaid_last_update_at, plaid_last_failed_at
+                ) VALUES (
+                    'plaid', 'item_monthly_ok', 'Monthly Only Bank', 'transactions', 'ok',
+                    '2026-11-20T00:00:00Z', NULL
+                )
+                """
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO accounts (institution_id, external_account_id, name, account_type, tracking_mode, sync_cadence, sync_day)
+            VALUES (?, 'ext_monthly_ok', 'Monthly Savings', 'savings', 'balance_only', 'monthly', 1)
+            """,
+            (somerset_id,),
+        )
+
+        sync_health = _get_sync_health(conn)
+        by_id = {i["id"]: i for i in sync_health["institutions"]}
+        assert by_id[td_inst_id]["has_daily_account"] is False
+        assert by_id[td_inst_id]["health"]["state"] == "failing"
+        assert by_id[somerset_id]["has_daily_account"] is False
+        assert by_id[somerset_id]["health"]["state"] == "healthy"
+
+        alerts_res = _collect_system_alerts(conn)
+        alert_ids = {a["id"] for a in alerts_res["alerts"]}
+        assert f"plaid-degraded-{td_inst_id}" in alert_ids
+        assert f"plaid-degraded-{somerset_id}" not in alert_ids
+
+
+
 
 

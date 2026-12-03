@@ -295,7 +295,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.9",
+    version="1.36.10",
     lifespan=lifespan,
 )
 
@@ -594,6 +594,7 @@ class TransactionUpdatePayload(BaseModel):
     is_bill: Optional[int] = None
     bill_id: Optional[int] = None
     clear_bill: bool = False
+    is_pending: Optional[int] = None
     is_reviewed: Optional[int] = None
     is_transfer: Optional[int] = None
     transfer_account_id: Optional[int] = None
@@ -864,7 +865,8 @@ def compute_plaid_item_health(
             "reason": "Last background bank update failed",
             "banner_urgent": failing_for_24h,
         }
-    if last_success is not None and (now_dt - last_success).total_seconds() > stale_seconds:
+    has_daily_account = item.get("has_daily_account", True)
+    if bool(has_daily_account) and last_success is not None and (now_dt - last_success).total_seconds() > stale_seconds:
         return {
             "state": "failing",
             "label": "Failing",
@@ -886,16 +888,22 @@ def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
     insts = []
     for r in conn.execute(
         """
-        SELECT id, provider, name, external_item_id, plaid_institution_id, product_scope,
-               logo_base64, primary_color,
-               status, last_error, last_error_code, last_error_message, last_synced_at,
-               plaid_last_update_at, plaid_last_failed_at, consent_expiration_time,
-               created_at
-        FROM institutions
-        ORDER BY id ASC
+        SELECT i.id, i.provider, i.name, i.external_item_id, i.plaid_institution_id, i.product_scope,
+               i.logo_base64, i.primary_color,
+               i.status, i.last_error, i.last_error_code, i.last_error_message, i.last_synced_at,
+               i.plaid_last_update_at, i.plaid_last_failed_at, i.consent_expiration_time,
+               i.created_at,
+               CASE
+                   WHEN NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
+                     OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0 AND a.sync_cadence = 'daily')
+                   THEN 1 ELSE 0
+               END AS has_daily_account
+        FROM institutions i
+        ORDER BY i.id ASC
         """
     ).fetchall():
         d = dict(r)
+        d["has_daily_account"] = bool(d.get("has_daily_account", 1))
         if d.get("provider") == "plaid":
             d["health"] = compute_plaid_item_health(d, now=now_dt)
         else:
@@ -1021,13 +1029,19 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
     ref_today = today or date.today()
     alerts: List[Dict[str, Any]] = []
 
-    # 1. Plaid institution alerts (reauth / 2FA needed or sync errors) + global Plaid API errors
+    # 1. Plaid institution alerts (reauth / 2FA needed, sync errors, or degraded/failing items) + global Plaid API errors
+    now_utc = datetime.now(timezone.utc)
     inst_rows = conn.execute(
         """
-        SELECT i.id, i.name, i.status, i.last_error, i.last_synced_at
+        SELECT i.id, i.name, i.status, i.last_error, i.last_error_code, i.last_error_message,
+               i.last_synced_at, i.plaid_last_update_at, i.plaid_last_failed_at, i.consent_expiration_time,
+               CASE
+                   WHEN NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
+                     OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0 AND a.sync_cadence = 'daily')
+                   THEN 1 ELSE 0
+               END AS has_daily_account
         FROM institutions i
         WHERE i.provider = 'plaid'
-          AND i.status != 'ok'
           AND (
               NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id)
               OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
@@ -1036,31 +1050,53 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
         """
     ).fetchall()
     for inst in inst_rows:
-        st = (inst["status"] or "error").lower()
-        is_reauth = st == "needs_reauth"
-        alerts.append(
-            {
-                "id": f"plaid-inst-{inst['id']}",
-                "source": "plaid",
-                "source_label": "Plaid",
-                "severity": "error",
-                "title": (
-                    f"{inst['name']} needs re-authentication (2FA)"
-                    if is_reauth
-                    else f"{inst['name']} sync error"
-                ),
-                "detail": inst["last_error"] or (
-                    "Reconnect via Plaid Update Mode (uses 0 Trial slots)."
-                    if is_reauth
-                    else f"Status: {inst['status']}"
-                ),
-                "action_label": "Fix in Accounts & Sync",
-                "action_tab": "settings",
-                "action_subtab": "plaid",
-                "dismissible": False,
-                "institution_id": int(inst["id"]),
-            }
-        )
+        inst_dict = dict(inst)
+        inst_dict["has_daily_account"] = bool(inst_dict.get("has_daily_account", 1))
+        st = (inst_dict.get("status") or "ok").lower()
+        err_code = (inst_dict.get("last_error_code") or "").strip()
+        if st != "ok" or err_code:
+            is_reauth = st == "needs_reauth" or err_code == "ITEM_LOGIN_REQUIRED"
+            alerts.append(
+                {
+                    "id": f"plaid-inst-{inst_dict['id']}",
+                    "source": "plaid",
+                    "source_label": "Plaid",
+                    "severity": "error",
+                    "title": (
+                        f"{inst_dict['name']} needs re-authentication (2FA)"
+                        if is_reauth
+                        else f"{inst_dict['name']} sync error"
+                    ),
+                    "detail": inst_dict.get("last_error") or inst_dict.get("last_error_message") or (
+                        "Reconnect via Plaid Update Mode (uses 0 Trial slots)."
+                        if is_reauth
+                        else (f"Error: {err_code}" if err_code else f"Status: {inst_dict['status']}")
+                    ),
+                    "action_label": "Fix in Accounts & Sync",
+                    "action_tab": "settings",
+                    "action_subtab": "plaid",
+                    "dismissible": False,
+                    "institution_id": int(inst_dict["id"]),
+                }
+            )
+        else:
+            health = compute_plaid_item_health(inst_dict, now=now_utc)
+            if health.get("state") == "failing" and health.get("banner_urgent"):
+                alerts.append(
+                    {
+                        "id": f"plaid-degraded-{inst_dict['id']}",
+                        "source": "plaid",
+                        "source_label": "Plaid",
+                        "severity": "warning",
+                        "title": f"{inst_dict['name']} sync degraded",
+                        "detail": health.get("reason") or "Last background bank update failed",
+                        "action_label": "Check Connections",
+                        "action_tab": "settings",
+                        "action_subtab": "plaid",
+                        "dismissible": False,
+                        "institution_id": int(inst_dict["id"]),
+                    }
+                )
     plaid_global_err = _get_app_setting(conn, "plaid_last_error").strip()
     if plaid_global_err:
         alerts.append(
@@ -3975,6 +4011,7 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
             if bill_row and bill_row["category_id"] is not None:
                 category_id = bill_row["category_id"]
 
+        is_pending = (1 if int(payload.is_pending) else 0) if payload.is_pending is not None else int(existing["is_pending"] or 0)
         is_reviewed = int(payload.is_reviewed) if payload.is_reviewed is not None else int(existing["is_reviewed"] or 0)
         is_transfer = int(payload.is_transfer) if payload.is_transfer is not None else int(existing["is_transfer"] or 0)
         is_hidden = int(payload.is_hidden) if payload.is_hidden is not None else int(existing["is_hidden"] or 0)
@@ -4016,6 +4053,7 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
                 category_id = ?,
                 is_bill = ?,
                 bill_id = ?,
+                is_pending = ?,
                 is_reviewed = ?,
                 is_transfer = ?,
                 is_hidden = ?,
@@ -4035,6 +4073,7 @@ def api_update_transaction(tx_id: int, payload: TransactionUpdatePayload):
                 category_id,
                 is_bill,
                 bill_id,
+                is_pending,
                 is_reviewed,
                 is_transfer,
                 is_hidden,
