@@ -51,7 +51,7 @@ export default function TransactionsView({
   const [reviewStatus, setReviewStatus] = useState(initialFilter.review_status || '');
   const [includeHidden, setIncludeHidden] = useState(false);
 
-  const [txData, setTxData] = useState(() => (
+  const [initialCachedTx] = useState(() =>
     api.getCachedTransactions({
       month: '',
       start_date: initialFilter.start_date || '',
@@ -63,8 +63,12 @@ export default function TransactionsView({
       review_status: initialFilter.review_status || '',
       include_hidden: false,
       limit: 500,
-    }) || { total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] }
-  ));
+    })
+  );
+  const [txData, setTxData] = useState(
+    () => initialCachedTx || { total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] }
+  );
+  const [hasLoaded, setHasLoaded] = useState(() => Boolean(initialCachedTx));
   const [loading, setLoading] = useState(false);
   const [pendingExpanded, setPendingExpanded] = useState(null);
 
@@ -168,10 +172,16 @@ export default function TransactionsView({
         limit: 500,
       })
       .then((res) => {
-        if (active) setTxData(res);
+        if (active) {
+          setTxData(res);
+          setHasLoaded(true);
+        }
       })
       .catch((err) => {
         if (active) notify(err.message);
+      })
+      .finally(() => {
+        if (active) setHasLoaded(true);
       });
     return () => {
       active = false;
@@ -973,7 +983,11 @@ export default function TransactionsView({
 
       {/* Clean Date-Grouped Feed with Collapsible Pending Section */}
       <section className="panel">
-        {pendingTxs.length === 0 && sortedDates.length === 0 ? (
+        {pendingTxs.length === 0 && sortedDates.length === 0 && !hasLoaded ? (
+          <div className="panel-body" style={{ textAlign: 'center', padding: 40, color: 'var(--ink-muted)', fontSize: 13 }}>
+            Loading transactions…
+          </div>
+        ) : pendingTxs.length === 0 && sortedDates.length === 0 ? (
           <div className="panel-body" style={{ textAlign: 'center', padding: 40, color: 'var(--ink-muted)' }}>
             <div style={{ fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 4 }}>No matching transactions</div>
             {activeFilterCount > 0 && (

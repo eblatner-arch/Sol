@@ -180,10 +180,10 @@ export default function App() {
   const coreReqRef = useRef(0);
   const navHistoryRef = useRef([]);
 
-  const scheduleBackgroundPrefetch = useCallback((targetMonth) => {
+  const scheduleBackgroundPrefetch = useCallback((targetMonth, accountsList = []) => {
     if (typeof window === 'undefined') return;
     const run = () => {
-      api.prefetchBackground(targetMonth);
+      api.prefetchBackground(targetMonth, accountsList);
     };
     if (typeof window.requestIdleCallback === 'function') {
       window.requestIdleCallback(run, { timeout: 600 });
@@ -205,7 +205,7 @@ export default function App() {
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
         setAlertsOverride(null);
-        scheduleBackgroundPrefetch(targetMonth);
+        scheduleBackgroundPrefetch(targetMonth, dashRes?.accounts || []);
       })
       .catch((err) => {
         if (reqId === coreReqRef.current) notify(err.message);
@@ -224,7 +224,7 @@ export default function App() {
         setDashboard(dashRes);
         setCategoriesTree(catRes);
         setBillsList(billsRes.bills || []);
-        scheduleBackgroundPrefetch(month);
+        scheduleBackgroundPrefetch(month, dashRes?.accounts || []);
       })
       .catch((err) => {
         if (reqId === coreReqRef.current) notify(err.message);

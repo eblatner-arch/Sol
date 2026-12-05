@@ -143,6 +143,7 @@ export const api = {
   skipBillMonth: (id, payload) =>
     request(`/bills/${id}/skip`, { method: 'POST', body: JSON.stringify(payload) }),
   getBillSuggestions: () => request('/bills/suggestions'),
+  getCachedBillSuggestions: () => getCachedPath('/bills/suggestions'),
   dismissBillSuggestion: (suggestionKey) =>
     request('/bills/suggestions/dismiss', {
       method: 'POST',
@@ -150,7 +151,34 @@ export const api = {
     }),
 
   getTransactions: (params = {}) => request(buildQueryPath('/transactions', params)),
-  getCachedTransactions: (params = {}) => getCachedPath(buildQueryPath('/transactions', params)),
+  getCachedTransactions: (params = {}) => {
+    const exact = getCachedPath(buildQueryPath('/transactions', params));
+    if (exact) return exact;
+    if (!params.include_hidden && !params.start_date && !params.end_date && !params.search) {
+      const allCached = getCachedPath(buildQueryPath('/transactions', { include_hidden: false, limit: 500 }));
+      if (allCached?.transactions) {
+        const filtered = allCached.transactions.filter((tx) => {
+          if (params.account_id && String(tx.account_id) !== String(params.account_id)) return false;
+          if (params.category_id && String(tx.category_id) !== String(params.category_id)) return false;
+          if (params.review_status === 'needs_review' && tx.is_reviewed) return false;
+          if (params.review_status === 'reviewed' && !tx.is_reviewed) return false;
+          if (params.bucket === 'uncategorized' && (tx.category_id || tx.is_transfer || tx.is_bill || tx.bill_id)) return false;
+          if (params.bucket === 'bills' && !(tx.is_bill || tx.bill_id)) return false;
+          if (params.bucket === 'transfer' && !(tx.is_transfer || tx.category_bucket === 'transfer')) return false;
+          if (params.bucket === 'income' && !(tx.category_bucket === 'income' && !tx.is_bill && !tx.bill_id)) return false;
+          return true;
+        });
+        return {
+          total_count: filtered.length,
+          needs_review_count: filtered.filter((t) => !t.is_reviewed).length,
+          net_sum: Number(filtered.reduce((s, t) => s + Number(t.amount || 0), 0).toFixed(2)),
+          transactions: filtered,
+          _derived: true,
+        };
+      }
+    }
+    return undefined;
+  },
   createTransaction: (payload) =>
     request('/transactions', { method: 'POST', body: JSON.stringify(payload) }),
   updateTransaction: (id, payload) =>
@@ -274,6 +302,7 @@ export const api = {
     request('/csv/balances', { method: 'POST', body: formData }),
 
   getGoogleDriveStatus: () => request('/gdrive/status'),
+  getCachedGoogleDriveStatus: () => getCachedPath('/gdrive/status'),
   saveGoogleDriveSettings: (payload) =>
     request('/gdrive/settings', { method: 'PUT', body: JSON.stringify(payload) }),
   connectGoogleDrive: () =>
@@ -289,6 +318,7 @@ export const api = {
     request('/backup/restore', { method: 'POST', body: formData }),
 
   getZillowSettings: () => request('/zillow/settings'),
+  getCachedZillowSettings: () => getCachedPath('/zillow/settings'),
   saveZillowSettings: (payload) =>
     request('/zillow/settings', { method: 'PUT', body: JSON.stringify(payload) }),
   createZillowProperty: (payload) =>
@@ -297,6 +327,7 @@ export const api = {
     request(`/accounts/${accountId}/zillow-refresh`, { method: 'POST' }),
 
   getMcpStatus: () => request('/mcp/status'),
+  getCachedMcpStatus: () => getCachedPath('/mcp/status'),
   saveMcpSettings: (payload) =>
     request('/mcp/settings', { method: 'PUT', body: JSON.stringify(payload) }),
   rotateMcpCredentials: (payload = {}) =>
@@ -304,8 +335,9 @@ export const api = {
   revokeMcpTokens: (payload = {}) =>
     request('/mcp/revoke', { method: 'POST', body: JSON.stringify(payload) }),
 
-  prefetchBackground: (month) => {
-    const tasks = [
+  prefetchBackground: async (month, accounts = []) => {
+    const startEpoch = _cacheEpoch;
+    const phase1Tasks = [
       () => api.getTransactions({ include_hidden: false, limit: 500 }),
       () => api.findDuplicates({}),
       () => api.getReports({ start_month: month, end_month: month, spending_filter: 'all' }),
@@ -314,8 +346,34 @@ export const api = {
       () => api.getMerchants(),
       () => api.getBalanceHistory({ group: 'investments' }),
       () => api.getBalanceHistory({ group: 'zillow' }),
+      () => api.getBillSuggestions(),
+      () => api.getGoogleDriveStatus(),
+      () => api.getZillowSettings(),
+      () => api.getMcpStatus(),
     ];
-    return Promise.allSettled(tasks.map((fn) => fn().catch(() => null)));
+    await Promise.allSettled(phase1Tasks.map((fn) => fn().catch(() => null)));
+    if (_cacheEpoch !== startEpoch || !Array.isArray(accounts) || accounts.length === 0) return;
+
+    const openVisible = accounts.filter((a) => !a.is_closed && !a.is_hidden);
+    const phase2Tasks = [];
+    for (const a of openVisible) {
+      if (Number(a.tx_count || 0) > 0) {
+        phase2Tasks.push(() => api.getTransactions({ account_id: a.id, include_hidden: false, limit: 500 }));
+      }
+      if (
+        Number(a.tx_count || 0) === 0 ||
+        a.account_type === 'investment' ||
+        a.account_type === 'asset' ||
+        Boolean((a.zillow_zpid || '').trim())
+      ) {
+        phase2Tasks.push(() => api.getBalanceHistory({ account_id: a.id }));
+      }
+    }
+    for (let i = 0; i < phase2Tasks.length; i += 3) {
+      if (_cacheEpoch !== startEpoch) break;
+      const batch = phase2Tasks.slice(i, i + 3);
+      await Promise.allSettled(batch.map((fn) => fn().catch(() => null)));
+    }
   },
 };
 

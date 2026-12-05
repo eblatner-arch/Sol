@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.22
+
+- **Instant Account & Tab Switching (0ms Cache Fallback + Per-Account Prefetch):** Upgraded `getCachedTransactions` to derive an instant filtered slice from the cached unfiltered transactions feed on cache misses, expanded background prefetching to warm per-account transaction feeds, per-account balance histories, and Recurring/Settings endpoints in throttled batches, added cached initialization on `AccountHistoryView`, and eliminated the cold-load "No matching transactions" flash in `TransactionsView`.
+
 ## 1.36.21
 
 - **Hide `via <Bank>` Counterparty Labels on Transfers:** Removed `financial_institution` from Plaid intermediary counterparty extraction and hid `via <Counterparty>` labels on transfer transactions in the Transactions list and Transaction Inspector, while preserving real payment intermediaries (e.g., DoorDash, PayPal, Square) on regular purchases.

@@ -63,7 +63,12 @@ export default function AccountHistoryView({
     return { type: 'group', group: 'investments' };
   });
 
-  const [history, setHistory] = useState(null);
+  const [history, setHistory] = useState(
+    () =>
+      api.getCachedBalanceHistory(
+        selection.type === 'account' ? { account_id: selection.accountId } : { group: selection.group }
+      ) || null
+  );
   const [scrubPoint, setScrubPoint] = useState(null);
   const [showLogForm, setShowLogForm] = useState(false);
   const [logForm, setLogForm] = useState(() => ({
