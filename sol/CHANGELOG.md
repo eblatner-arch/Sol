@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.23
+
+- **Incremental Scroll Rendering on Transactions:** Renders the first 50 posted transactions immediately on open and automatically appends 50 more as you scroll (400px preload margin via `IntersectionObserver`, plus a tap-to-load fallback), eliminating the brief tap freeze on large accounts.
+
 ## 1.36.22
 
 - **Instant Account & Tab Switching (0ms Cache Fallback + Per-Account Prefetch):** Upgraded `getCachedTransactions` to derive an instant filtered slice from the cached unfiltered transactions feed on cache misses, expanded background prefetching to warm per-account transaction feeds, per-account balance histories, and Recurring/Settings endpoints in throttled batches, added cached initialization on `AccountHistoryView`, and eliminated the cold-load "No matching transactions" flash in `TransactionsView`.

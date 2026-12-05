@@ -1,5 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, formatMoney } from '../api';
+
+const INITIAL_VISIBLE_POSTED = 50;
+const VISIBLE_POSTED_STEP = 50;
 import AccountPicker from '../components/AccountPicker';
 import CategoryPicker, { CategoryPickerSheet } from '../components/CategoryPicker';
 import { useConfirm } from '../components/ConfirmDialog';
@@ -71,6 +74,10 @@ export default function TransactionsView({
   const [hasLoaded, setHasLoaded] = useState(() => Boolean(initialCachedTx));
   const [loading, setLoading] = useState(false);
   const [pendingExpanded, setPendingExpanded] = useState(null);
+  const filterKey = `${startDate}|${endDate}|${search}|${accountId}|${categoryId}|${bucket}|${reviewStatus}|${includeHidden}`;
+  const [visibleState, setVisibleState] = useState({ key: filterKey, count: INITIAL_VISIBLE_POSTED });
+  const visibleCount = visibleState.key === filterKey ? visibleState.count : INITIAL_VISIBLE_POSTED;
+  const loadMoreRef = useRef(null);
 
   // Sheets & Modals
   const [showFilterSheet, setShowFilterSheet] = useState(false);
@@ -509,8 +516,31 @@ export default function TransactionsView({
   const isPendingOpen = pendingExpanded !== null ? pendingExpanded : pendingTxs.length > 0;
   const pendingNet = pendingTxs.reduce((s, t) => s + Number(t.amount || 0), 0);
 
+  const visiblePostedTxs = postedTxs.slice(0, visibleCount);
+  const hasMorePosted = postedTxs.length > visibleCount;
+  const remainingPosted = Math.max(0, postedTxs.length - visibleCount);
+
+  useEffect(() => {
+    if (!hasMorePosted) return undefined;
+    const node = loadMoreRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleState((prev) => ({
+            key: filterKey,
+            count: (prev.key === filterKey ? prev.count : INITIAL_VISIBLE_POSTED) + VISIBLE_POSTED_STEP,
+          }));
+        }
+      },
+      { rootMargin: '400px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMorePosted, filterKey, visibleCount]);
+
   const byDate = {};
-  postedTxs.forEach((tx) => {
+  visiblePostedTxs.forEach((tx) => {
     if (!byDate[tx.tx_date]) byDate[tx.tx_date] = [];
     byDate[tx.tx_date].push(tx);
   });
@@ -1063,6 +1093,25 @@ export default function TransactionsView({
                 </div>
               );
             })}
+            {hasMorePosted && (
+              <div
+                ref={loadMoreRef}
+                style={{ padding: '14px 16px', textAlign: 'center', borderTop: '1px solid var(--border-hairline)' }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() =>
+                    setVisibleState((prev) => ({
+                      key: filterKey,
+                      count: (prev.key === filterKey ? prev.count : INITIAL_VISIBLE_POSTED) + VISIBLE_POSTED_STEP,
+                    }))
+                  }
+                >
+                  Show more ({remainingPosted} remaining)
+                </button>
+              </div>
+            )}
           </>
         )}
       </section>
