@@ -55,7 +55,7 @@ FORBIDDEN_PLAID_ENDPOINTS = frozenset(
         "/identity/get",
         "/liabilities/get",
         "/transactions/recurring/get",
-        "/item/remove",  # Blocked on Trial: removing an Item does NOT restore the 10-Item lifetime slot!
+        "/item/remove",  # Explicit opt-in only via allow_item_remove=True in remove_item()
     }
 )
 
@@ -262,12 +262,12 @@ class PlaidProvider(SyncProvider):
         return bool(self.settings.plaid_client_id and self.settings.plaid_secret)
 
     def _assert_endpoint_allowed(self, endpoint: str, *, allow_item_remove: bool = False) -> None:
-        if allow_item_remove and endpoint == "/item/remove" and self.settings.plaid_trial_item_cap == 0:
+        if allow_item_remove and endpoint == "/item/remove":
             return
         if endpoint in FORBIDDEN_PLAID_ENDPOINTS or endpoint not in ALLOWED_PLAID_ENDPOINTS:
             raise PlaidBillingGuardrailError(
                 f"Blocked Plaid endpoint '{endpoint}'. Strictly restricted to {sorted(ALLOWED_PLAID_ENDPOINTS)} "
-                "to prevent per-call balance/refresh fees and 10-Item Trial slot loss."
+                "to prevent per-call balance/refresh fees."
             )
 
     def _assert_products_allowed(self, products: List[str]) -> None:
@@ -411,13 +411,7 @@ class PlaidProvider(SyncProvider):
     def remove_item(self, access_token: str) -> Dict[str, Any]:
         """
         Permanently removes a Plaid Item to stop recurring monthly Production billing.
-        Only permitted when `plaid_trial_item_cap == 0` (Unlimited Production / Pay-As-You-Go).
         """
-        if self.settings.plaid_trial_item_cap > 0:
-            raise PlaidBillingGuardrailError(
-                "Blocked '/item/remove' while the 10-Item Trial cap is active. "
-                "Switch Plaid Plan to Production (Unlimited) in Settings to disconnect Items."
-            )
         return self._post("/item/remove", {"access_token": access_token}, allow_item_remove=True)
 
     def fetch_institution_metadata(

@@ -159,29 +159,8 @@ def link_plaid_institution(
 ) -> Dict[str, Any]:
     """
     Exchanges public_token and persists encrypted access_token safely.
-    Blocks accidental duplicate links to protect the 10-Item Lifetime Trial cap!
+    Allows linking multiple Plaid logins at the same institution (e.g. separate household logins).
     """
-    if not force_duplicate:
-        dup = check_duplicate_plaid_institution(
-            conn,
-            plaid_institution_id=plaid_institution_id,
-            institution_name=institution_name,
-            product_scope=product_scope,
-        )
-        if dup:
-            raise ValueError(
-                f"'{institution_name}' ({product_scope}) is already linked (Institution #{dup['id']}). "
-                "Use Update Mode to re-authenticate instead of creating a duplicate Item — "
-                "duplicate Items permanently consume a Plaid Trial slot!"
-            )
-
-    slot_info = get_plaid_trial_slot_status(conn)
-    if not slot_info["unlimited"] and slot_info["used_items"] >= slot_info["trial_cap"] and not force_duplicate:
-        raise ValueError(
-            f"Plaid Trial Item cap reached ({slot_info['used_items']}/{slot_info['trial_cap']} Items). "
-            "Switch Plaid Plan to Production (Unlimited) in Settings if your Plaid account is on Pay-As-You-Go."
-        )
-
     plaid = provider or PlaidProvider()
     exchanged = plaid.exchange_public_token(public_token)
     encrypted_token = encrypt_secret(exchanged["access_token"])

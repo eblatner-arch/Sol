@@ -331,7 +331,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.23",
+    version="1.36.24",
     lifespan=lifespan,
 )
 
@@ -1134,7 +1134,7 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                         else f"{inst_dict['name']} sync error"
                     ),
                     "detail": inst_dict.get("last_error") or inst_dict.get("last_error_message") or (
-                        "Reconnect via Plaid Update Mode (uses 0 Trial slots)."
+                        "Reconnect via Plaid Update Mode."
                         if is_reauth
                         else f"Error: {err_code}"
                     ),
@@ -1849,9 +1849,8 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
     update_token: Optional[str] = None
     product_scope = payload.product_scope
 
-    cap_err: Optional[str] = None
-    with get_db() as conn:
-        if payload.institution_id_for_update is not None:
+    if payload.institution_id_for_update is not None:
+        with get_db() as conn:
             inst = conn.execute(
                 "SELECT * FROM institutions WHERE id = ? AND provider = 'plaid'",
                 (payload.institution_id_for_update,),
@@ -1880,25 +1879,6 @@ def api_create_plaid_link_token(payload: PlaidLinkTokenRequest):
                     },
                 )
             product_scope = inst["product_scope"] or "transactions"
-        else:
-            slots = get_plaid_trial_slot_status(conn)
-            if not slots["unlimited"] and slots["used_items"] >= slots["trial_cap"]:
-                cap_err = (
-                    f"Plaid Trial {slots['trial_cap']}-Item cap reached ({slots['used_items']}/{slots['trial_cap']}). "
-                    "Switch Plaid Plan to Production (Unlimited) in Settings if you've upgraded."
-                )
-                _upsert_app_setting(conn, "plaid_last_error", cap_err)
-
-    if cap_err:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "detail": cap_err,
-                "error_type": "TRIAL_CAP",
-                "error_code": "PLAID_TRIAL_CAP_REACHED",
-                "error_message": cap_err,
-            },
-        )
 
     try:
         res = plaid.create_link_token(
@@ -2092,7 +2072,7 @@ def api_simulate_plaid(payload: PlaidSimulateRequest):
                 """
                 UPDATE institutions
                 SET status = 'needs_reauth',
-                    last_error = 'ITEM_LOGIN_REQUIRED: Bank OAuth consent expired — use Update Mode to re-authenticate without using a Trial slot.'
+                    last_error = 'ITEM_LOGIN_REQUIRED: Bank OAuth consent expired — use Update Mode to re-authenticate.'
                 WHERE id = ?
                 """,
                 (target_id,),

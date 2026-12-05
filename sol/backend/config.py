@@ -53,7 +53,7 @@ class Settings:
     sync_hour: int = 3
     sync_minute: int = 17
     daily_sync_interval_minutes: int = 60
-    plaid_trial_item_cap: int = 10
+    plaid_trial_item_cap: int = 0
     plaid_redirect_uri: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
@@ -158,11 +158,11 @@ def get_settings(db_path_override: Optional[str] = None) -> Settings:
     if raw_trial_cap is None or str(raw_trial_cap).strip() == "":
         raw_trial_cap = db_cfg.get("plaid_trial_item_cap")
     if raw_trial_cap is None or str(raw_trial_cap).strip() == "":
-        raw_trial_cap = ha_opts.get("plaid_trial_item_cap", 10)
+        raw_trial_cap = ha_opts.get("plaid_trial_item_cap", 0)
     try:
         trial_cap = max(0, int(raw_trial_cap))
     except (TypeError, ValueError):
-        trial_cap = 10
+        trial_cap = 0
 
     google_client_id = (
         os.environ.get("GOOGLE_CLIENT_ID")

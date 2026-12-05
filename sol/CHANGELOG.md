@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.24
+
+- **Multiple Plaid Logins per Bank & Trial Cap Removal:** Removed the duplicate-institution and Plaid Trial Item cap blocks so separate household logins at the same bank (e.g., two Chase logins) can be linked and synced independently, removed all Plaid Trial UI references and plan selectors in Settings, and always enabled Disconnect (`/item/remove`) while keeping all paid per-call Plaid endpoint billing guardrails intact.
+
 ## 1.36.23
 
 - **Incremental Scroll Rendering on Transactions:** Renders the first 50 posted transactions immediately on open and automatically appends 50 more as you scroll (400px preload margin via `IntersectionObserver`, plus a tap-to-load fallback), eliminating the brief tap freeze on large accounts.

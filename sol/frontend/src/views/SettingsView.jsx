@@ -142,7 +142,6 @@ export default function SettingsView({
       plaid_secret: '',
       plaid_env: cached?.plaid_env || 'production',
       plaid_redirect_uri: cached?.plaid_redirect_uri || '',
-      plaid_trial_item_cap: cached?.plaid_trial_item_cap ?? 0,
       sync_hour: cached?.sync_hour ?? 3,
       sync_minute: cached?.sync_minute ?? 17,
       daily_sync_interval_minutes: cached?.daily_sync_interval_minutes ?? 60,
@@ -206,7 +205,6 @@ export default function SettingsView({
           ...prev,
           plaid_env: instRes.plaid_env || 'production',
           plaid_redirect_uri: instRes.plaid_redirect_uri || '',
-          plaid_trial_item_cap: instRes.plaid_trial_item_cap ?? 10,
           sync_hour: instRes.sync_hour ?? 3,
           sync_minute: instRes.sync_minute ?? 17,
           daily_sync_interval_minutes: instRes.daily_sync_interval_minutes ?? 60,
@@ -227,7 +225,6 @@ export default function SettingsView({
           ...prev,
           plaid_env: instRes.plaid_env || 'production',
           plaid_redirect_uri: instRes.plaid_redirect_uri || '',
-          plaid_trial_item_cap: instRes.plaid_trial_item_cap ?? 10,
           sync_hour: instRes.sync_hour ?? 3,
           sync_minute: instRes.sync_minute ?? 17,
           daily_sync_interval_minutes: instRes.daily_sync_interval_minutes ?? 60,
@@ -249,7 +246,7 @@ export default function SettingsView({
         plaid_secret: plaidForm.plaid_secret || undefined,
         plaid_env: plaidForm.plaid_env,
         plaid_redirect_uri: plaidForm.plaid_redirect_uri,
-        plaid_trial_item_cap: Number(plaidForm.plaid_trial_item_cap || 0),
+        plaid_trial_item_cap: 0,
         sync_hour: Number(plaidForm.sync_hour),
         sync_minute: Number(plaidForm.sync_minute),
         daily_sync_interval_minutes: Number(plaidForm.daily_sync_interval_minutes),
@@ -311,6 +308,7 @@ export default function SettingsView({
                 institution_name: instName,
                 plaid_institution_id: plaidInstId,
                 product_scope: productScope,
+                force_duplicate: true,
               });
               const takenOver = res?.initial_sync?.accounts_taken_over || 0;
               notify(
@@ -377,7 +375,7 @@ export default function SettingsView({
       } else if (res.action === 'trigger_reauth') {
         notify('Simulated expired bank login — check the alert bell in the top bar');
       } else if (res.action === 'resolved_reauth') {
-        notify('Resolved via Update Mode (0 trial slots used) & synced');
+        notify('Resolved via Update Mode & synced');
       }
       await loadSettingsData();
       if (onDataChanged) onDataChanged();
@@ -556,7 +554,7 @@ export default function SettingsView({
       manualId: String(chosenTarget.id),
       plaidId: String(chosenPlaid.id),
       sync_start_date: chosenTarget.sync_start_date || '',
-      disconnect_old_institution: Boolean(isCrossPlaid && slots.unlimited),
+      disconnect_old_institution: Boolean(isCrossPlaid),
     });
   }
 
@@ -858,7 +856,6 @@ export default function SettingsView({
   }
 
   const groups = categoriesTree?.groups || [];
-  const slots = instInfo?.plaid_trial_slots || { used_items: 0, trial_cap: 10, remaining_slots: 10 };
   const plaidInstitutions = (instInfo?.institutions || []).filter((i) => i.provider === 'plaid');
   const hasSimInst = plaidInstitutions.some((i) => String(i.external_item_id || '').startsWith('sim_'));
   const plaidAccounts = accounts.filter(
@@ -879,8 +876,7 @@ export default function SettingsView({
       selectedAttachPlaid &&
       selectedAttachManual.institution_provider === 'plaid' &&
       selectedAttachManual.institution_id &&
-      selectedAttachManual.institution_id !== selectedAttachPlaid.institution_id &&
-      (slots.unlimited || String(selectedAttachManual.external_account_id || '').startsWith('sim_'))
+      selectedAttachManual.institution_id !== selectedAttachPlaid.institution_id
   );
 
   return (
@@ -1000,19 +996,8 @@ export default function SettingsView({
                       value={plaidForm.plaid_env}
                       onChange={(e) => setPlaidForm({ ...plaidForm, plaid_env: e.target.value })}
                     >
-                      <option value="production">Production (Pay-As-You-Go / Trial)</option>
+                      <option value="production">Production</option>
                       <option value="sandbox">Sandbox (Testing)</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>Plaid Plan</label>
-                    <select
-                      className="select"
-                      value={Number(plaidForm.plaid_trial_item_cap) === 0 ? '0' : '10'}
-                      onChange={(e) => setPlaidForm({ ...plaidForm, plaid_trial_item_cap: Number(e.target.value) })}
-                    >
-                      <option value="0">Production (Unlimited Items · Disconnect Enabled)</option>
-                      <option value="10">Trial Plan (10-Item Lifetime Cap)</option>
                     </select>
                   </div>
                   <div className="field">
@@ -1076,11 +1061,7 @@ export default function SettingsView({
               <div style={{ padding: 14, borderRadius: 14, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                 <div>
                   <div style={{ fontWeight: 700 }}>
-                    {slots.unlimited ? (
-                      <>Plaid Connections: <span className="num">{slots.used_items}</span> linked · Production (Unlimited)</>
-                    ) : (
-                      <>Plaid Connections: <span className="num">{slots.used_items} / {slots.trial_cap}</span> trial slots used ({slots.remaining_slots} remaining)</>
-                    )}
+                    Plaid Connections: <span className="num">{plaidInstitutions.length}</span> linked
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
                     Environment: <strong className="mono">{instInfo?.plaid_env || 'production'}</strong> · API Keys: <strong>{instInfo?.plaid_configured ? 'Saved ✓' : 'Not set'}</strong>{instInfo?.plaid_redirect_uri ? ' · OAuth Redirect: Saved ✓' : ''} · Nightly sync: <strong className="mono">{String(instInfo?.sync_hour ?? 3).padStart(2, '0')}:{String(instInfo?.sync_minute ?? 17).padStart(2, '0')}</strong> · Daily sync: <strong>{formatDailyIntervalLabel(instInfo?.daily_sync_interval_minutes ?? 60)}</strong>
@@ -1219,16 +1200,14 @@ export default function SettingsView({
                               Reconcile
                             </button>
                           )}
-                          {(slots.unlimited || isSim) && (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              title="Call Plaid /item/remove to stop monthly billing and keep accounts as manual"
-                              onClick={() => handleDisconnectInstitution(inst)}
-                            >
-                              Disconnect
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            title="Call Plaid /item/remove to stop monthly billing and keep accounts as manual"
+                            onClick={() => handleDisconnectInstitution(inst)}
+                          >
+                            Disconnect
+                          </button>
                         </div>
                       </div>
                     );
@@ -2455,7 +2434,7 @@ export default function SettingsView({
                     ...attachModal,
                     manualId: nextId,
                     sync_start_date: nextTarget?.sync_start_date || '',
-                    disconnect_old_institution: Boolean(nextIsCrossPlaid && slots.unlimited),
+                    disconnect_old_institution: Boolean(nextIsCrossPlaid),
                   });
                 }}
               >
@@ -2487,7 +2466,7 @@ export default function SettingsView({
                   setAttachModal({
                     ...attachModal,
                     plaidId: nextPlaidId,
-                    disconnect_old_institution: Boolean(nextIsCrossPlaid && slots.unlimited),
+                    disconnect_old_institution: Boolean(nextIsCrossPlaid),
                   });
                 }}
               >

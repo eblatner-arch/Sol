@@ -284,6 +284,7 @@ export default function App() {
               institution_name: instName,
               plaid_institution_id: plaidInstId,
               product_scope: saved.productScope || 'transactions',
+              force_duplicate: true,
             });
             const takenOver = res?.initial_sync?.accounts_taken_over || 0;
             notify(
