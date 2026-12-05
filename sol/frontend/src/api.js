@@ -157,6 +157,8 @@ export const api = {
     request(`/transactions/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteTransaction: (id) =>
     request(`/transactions/${id}`, { method: 'DELETE' }),
+  getTransactionSplits: (txId) =>
+    request(`/transactions/${txId}/splits`),
   splitTransaction: (id, payload) =>
     request(`/transactions/${id}/split`, { method: 'POST', body: JSON.stringify(payload) }),
   unsplitTransaction: (id) =>

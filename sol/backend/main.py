@@ -4447,6 +4447,30 @@ def api_split_transaction(tx_id: int, payload: TransactionSplitPayload):
     return {"split_parent_id": tx_id, "child_ids": created_ids}
 
 
+@app.get("/api/transactions/{tx_id}/splits")
+def api_get_transaction_splits(tx_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        parent_id = int(row["split_parent_id"]) if row["split_parent_id"] is not None else int(row["id"])
+        parent_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (parent_id,)).fetchone()
+        child_rows = conn.execute(
+            f"""
+            {TX_JOINED_SELECT}
+            WHERE t.split_parent_id = ?
+            ORDER BY t.id ASC
+            """,
+            (parent_id,),
+        ).fetchall()
+        logo_map = _build_merchant_logo_map(conn)
+    return {
+        "parent_id": parent_id,
+        "parent": dict(parent_row) if parent_row else None,
+        "splits": [_attach_tx_brand(dict(r), logo_map=logo_map) for r in child_rows],
+    }
+
+
 @app.post("/api/transactions/{tx_id}/unsplit")
 def api_unsplit_transaction(tx_id: int):
     with get_db() as conn:

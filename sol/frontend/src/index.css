@@ -1081,6 +1081,35 @@ input[type='month'].input {
   color: var(--ink-muted);
 }
 
+.panel > div:first-child > .date-group-header {
+  border-top: none;
+}
+
+.date-group-header-btn {
+  width: 100%;
+  border-left: none;
+  border-right: none;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.date-group-header-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.date-group-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.18s var(--ease-out);
+}
+
+.date-group-chevron.is-open {
+  transform: rotate(90deg);
+}
+
 .tx-feed-row {
   padding: 13px 18px;
   display: flex;
@@ -1452,6 +1481,8 @@ input[type='month'].input {
   align-items: center;
   justify-content: center;
   padding: 20px;
+  overscroll-behavior: contain;
+  touch-action: none;
   animation: sheetFadeIn 0.18s var(--ease-out);
 }
 
@@ -1503,6 +1534,8 @@ input[type='month'].input {
 .sheet-body {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
   flex: 1;
   min-height: 0;
 }
@@ -1667,6 +1700,8 @@ input[type='month'].input {
   z-index: var(--z-drawer);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
+  overscroll-behavior: contain;
+  touch-action: none;
 }
 
 @media (min-width: 781px) {

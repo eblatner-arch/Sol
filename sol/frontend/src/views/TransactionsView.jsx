@@ -66,6 +66,7 @@ export default function TransactionsView({
     }) || { total_count: 0, needs_review_count: 0, net_sum: 0, transactions: [] }
   ));
   const [loading, setLoading] = useState(false);
+  const [pendingExpanded, setPendingExpanded] = useState(null);
 
   // Sheets & Modals
   const [showFilterSheet, setShowFilterSheet] = useState(false);
@@ -279,7 +280,14 @@ export default function TransactionsView({
 
   async function handleToggleReviewed(tx) {
     try {
-      await api.updateTransaction(tx.id, { is_reviewed: tx.is_reviewed ? 0 : 1 });
+      if (tx.is_split_group && tx.split_child_ids?.length) {
+        await api.bulkUpdateTransactions({
+          tx_ids: tx.split_child_ids,
+          action: tx.is_reviewed ? 'unreview' : 'review',
+        });
+      } else {
+        await api.updateTransaction(tx.id, { is_reviewed: tx.is_reviewed ? 0 : 1 });
+      }
       notify(tx.is_reviewed ? 'Marked Needs Review' : 'Reviewed');
       await loadTransactions();
       if (onDataChanged) onDataChanged();
@@ -291,7 +299,14 @@ export default function TransactionsView({
   async function handleQuickHideBudget(tx) {
     try {
       const next = tx.exclude_from_budget ? 0 : 1;
-      await api.updateTransaction(tx.id, { exclude_from_budget: next });
+      if (tx.is_split_group && tx.split_child_ids?.length) {
+        await api.bulkUpdateTransactions({
+          tx_ids: tx.split_child_ids,
+          action: next ? 'hide_budget' : 'unhide_budget',
+        });
+      } else {
+        await api.updateTransaction(tx.id, { exclude_from_budget: next });
+      }
       notify(next ? 'Hidden from Spending Plan' : 'Restored to Spending Plan');
       await loadTransactions();
       if (onDataChanged) onDataChanged();
@@ -393,8 +408,24 @@ export default function TransactionsView({
     }
   }
 
-  function toggleSelectId(id) {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  function toggleSelectId(id, txObj) {
+    const targetIds =
+      txObj?.is_split_group && txObj?.split_child_ids?.length
+        ? txObj.split_child_ids
+        : [id];
+    setSelectedIds((prev) => {
+      const prevSet = new Set(prev);
+      const allSelected = targetIds.every((cid) => prevSet.has(cid));
+      if (allSelected) {
+        const removeSet = new Set(targetIds);
+        return prev.filter((x) => !removeSet.has(x));
+      }
+      const next = [...prev];
+      targetIds.forEach((cid) => {
+        if (!prevSet.has(cid)) next.push(cid);
+      });
+      return next;
+    });
   }
 
   function clearAllFilters() {
@@ -409,7 +440,6 @@ export default function TransactionsView({
     setSelectedIds([]);
   }
 
-  const groups = categoriesTree?.groups || [];
   const activeFilterCount =
     (accountId ? 1 : 0) +
     (categoryId ? 1 : 0) +
@@ -422,12 +452,65 @@ export default function TransactionsView({
     ? (categoriesTree?.categories || []).find((c) => String(c.id) === String(categoryId))?.name
     : '';
 
+  // Collapse split child rows sharing the same split_parent_id into one combined display row
+  const displayTxs = [];
+  const splitGroupsByParent = new Map();
+  (txData.transactions || []).forEach((tx) => {
+    if (tx.split_parent_id != null) {
+      const pid = tx.split_parent_id;
+      let entry = splitGroupsByParent.get(pid);
+      if (!entry) {
+        entry = { children: [], index: displayTxs.length };
+        splitGroupsByParent.set(pid, entry);
+        displayTxs.push(null);
+      }
+      entry.children.push(tx);
+    } else {
+      displayTxs.push(tx);
+    }
+  });
+  splitGroupsByParent.forEach((entry, pid) => {
+    const children = entry.children;
+    const first = children[0];
+    displayTxs[entry.index] = {
+      ...first,
+      id: pid,
+      split_parent_id: pid,
+      is_split_group: true,
+      split_children: children,
+      split_child_ids: children.map((c) => c.id),
+      amount: Number(children.reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)),
+      is_reviewed: children.every((c) => Boolean(c.is_reviewed)) ? 1 : 0,
+      is_pending: children.some((c) => Boolean(c.is_pending)) ? 1 : 0,
+      is_hidden: children.every((c) => Boolean(c.is_hidden)) ? 1 : 0,
+      exclude_from_budget: children.every((c) => Boolean(c.exclude_from_budget)) ? 1 : 0,
+      exclude_from_reports: children.every((c) => Boolean(c.exclude_from_reports)) ? 1 : 0,
+    };
+  });
+
+  const pendingTxs = displayTxs
+    .filter((tx) => Boolean(tx.is_pending))
+    .sort(
+      (a, b) =>
+        (b.tx_date || '').localeCompare(a.tx_date || '') ||
+        Number(b.id || 0) - Number(a.id || 0)
+    );
+  const postedTxs = displayTxs.filter((tx) => !tx.is_pending);
+  const isPendingOpen = pendingExpanded !== null ? pendingExpanded : pendingTxs.length > 0;
+  const pendingNet = pendingTxs.reduce((s, t) => s + Number(t.amount || 0), 0);
+
   const byDate = {};
-  txData.transactions.forEach((tx) => {
+  postedTxs.forEach((tx) => {
     if (!byDate[tx.tx_date]) byDate[tx.tx_date] = [];
     byDate[tx.tx_date].push(tx);
   });
   const sortedDates = Object.keys(byDate).sort((a, b) => b.localeCompare(a));
+
+  const selectedIdSet = new Set(selectedIds);
+  const isRowSelected = (tx) =>
+    tx.is_split_group && tx.split_child_ids?.length
+      ? tx.split_child_ids.every((cid) => selectedIdSet.has(cid))
+      : selectedIdSet.has(tx.id);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -888,9 +971,9 @@ export default function TransactionsView({
         );
       })()}
 
-      {/* Clean Date-Grouped Feed */}
+      {/* Clean Date-Grouped Feed with Collapsible Pending Section */}
       <section className="panel">
-        {sortedDates.length === 0 ? (
+        {pendingTxs.length === 0 && sortedDates.length === 0 ? (
           <div className="panel-body" style={{ textAlign: 'center', padding: 40, color: 'var(--ink-muted)' }}>
             <div style={{ fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 4 }}>No matching transactions</div>
             {activeFilterCount > 0 && (
@@ -900,34 +983,73 @@ export default function TransactionsView({
             )}
           </div>
         ) : (
-          sortedDates.map((dt) => {
-            const list = byDate[dt];
-            const dayNet = list.reduce((s, t) => s + Number(t.amount || 0), 0);
-            return (
-              <div key={dt}>
-                <div className="date-group-header">
-                  <span>{formatDayHeader(dt)}</span>
-                  <span className="num">{formatMoney(dayNet, { signed: dayNet > 0 })}</span>
-                </div>
-                {(() => {
-                  const selectedIdSet = new Set(selectedIds);
-                  return list.map((tx) => (
+          <>
+            <div>
+              <button
+                type="button"
+                className="date-group-header date-group-header-btn"
+                aria-expanded={isPendingOpen}
+                onClick={() => setPendingExpanded(!isPendingOpen)}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span className={isPendingOpen ? 'date-group-chevron is-open' : 'date-group-chevron'}>
+                    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M9 18l6-6-6-6" />
+                    </svg>
+                  </span>
+                  <span>Pending ({pendingTxs.length})</span>
+                </span>
+                <span className="num">{formatMoney(pendingNet, { signed: pendingNet > 0 })}</span>
+              </button>
+              {isPendingOpen && (
+                pendingTxs.length === 0 ? (
+                  <div style={{ padding: '12px 18px', fontSize: 12.5, color: 'var(--ink-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
+                    No pending transactions
+                  </div>
+                ) : (
+                  pendingTxs.map((tx) => (
                     <SwipeableTxRow
-                      key={tx.id}
+                      key={tx.is_split_group ? `split-${tx.split_parent_id}` : tx.id}
                       tx={tx}
+                      showShortDate
                       selectable={selectMode}
-                      selected={selectedIdSet.has(tx.id)}
+                      selected={isRowSelected(tx)}
                       onToggleSelect={toggleSelectId}
                       onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
-                      onQuickCategorize={(t) => setQuickCatTx(t)}
+                      onQuickCategorize={(t) => (t.is_split_group ? setInspectorState({ tx: t, mode: 'split' }) : setQuickCatTx(t))}
                       onToggleReviewed={handleToggleReviewed}
                       onQuickHideBudget={handleQuickHideBudget}
                     />
-                  ));
-                })()}
-              </div>
-            );
-          })
+                  ))
+                )
+              )}
+            </div>
+            {sortedDates.map((dt) => {
+              const list = byDate[dt];
+              const dayNet = list.reduce((s, t) => s + Number(t.amount || 0), 0);
+              return (
+                <div key={dt}>
+                  <div className="date-group-header">
+                    <span>{formatDayHeader(dt)}</span>
+                    <span className="num">{formatMoney(dayNet, { signed: dayNet > 0 })}</span>
+                  </div>
+                  {list.map((tx) => (
+                    <SwipeableTxRow
+                      key={tx.is_split_group ? `split-${tx.split_parent_id}` : tx.id}
+                      tx={tx}
+                      selectable={selectMode}
+                      selected={isRowSelected(tx)}
+                      onToggleSelect={toggleSelectId}
+                      onOpenInspector={(t, mode) => setInspectorState({ tx: t, mode })}
+                      onQuickCategorize={(t) => (t.is_split_group ? setInspectorState({ tx: t, mode: 'split' }) : setQuickCatTx(t))}
+                      onToggleReviewed={handleToggleReviewed}
+                      onQuickHideBudget={handleQuickHideBudget}
+                    />
+                  ))}
+                </div>
+              );
+            })}
+          </>
         )}
       </section>
 

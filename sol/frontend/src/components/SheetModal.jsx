@@ -1,8 +1,39 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+let openSheetLockCount = 0;
+let lockedScrollY = 0;
+
+export function lockBodyScroll() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (openSheetLockCount === 0) {
+    lockedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    document.body.style.position = 'fixed';
+    document.body.style.top = `-${lockedScrollY}px`;
+    document.body.style.left = '0';
+    document.body.style.right = '0';
+    document.body.style.width = '100%';
+    document.body.style.overflow = 'hidden';
+  }
+  openSheetLockCount += 1;
+}
+
+export function unlockBodyScroll() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  openSheetLockCount = Math.max(0, openSheetLockCount - 1);
+  if (openSheetLockCount === 0) {
+    document.body.style.position = '';
+    document.body.style.top = '';
+    document.body.style.left = '';
+    document.body.style.right = '';
+    document.body.style.width = '';
+    document.body.style.overflow = '';
+    window.scrollTo(0, lockedScrollY);
+  }
+}
 
 /**
  * Native-feeling modal / bottom sheet with touch gestures & full dialog accessibility:
@@ -59,10 +90,45 @@ export default function SheetModal({
     };
   }, []);
 
+  useLayoutEffect(() => {
+    lockBodyScroll();
+    return () => {
+      unlockBodyScroll();
+    };
+  }, []);
+
   useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
+    const backdropEl = backdropRef.current;
+    if (!backdropEl) return undefined;
+
+    function onNativeTouchMove(e) {
+      const g = gestureRef.current;
+      const inBody = Boolean(e.target?.closest?.('.sheet-body'));
+      if (!inBody) {
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+      if (g.mode === 'down' || g.mode === 'right') {
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+      const bodyEl = bodyRef.current;
+      if (bodyEl && bodyEl.scrollTop <= 0 && g.active && e.touches.length === 1) {
+        const dy = e.touches[0].clientY - g.startY;
+        if (dy > 0 && e.cancelable) {
+          e.preventDefault();
+        }
+      }
+    }
+
+    backdropEl.addEventListener('touchmove', onNativeTouchMove, { passive: false });
+    return () => {
+      backdropEl.removeEventListener('touchmove', onNativeTouchMove);
+    };
+  }, []);
+
+  useEffect(() => {
     const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    document.body.style.overflow = 'hidden';
 
     // Move focus inside dialog on initial mount only
     const cardEl = cardRef.current;
@@ -106,7 +172,6 @@ export default function SheetModal({
     }
     window.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
       if (prevFocused && document.contains(prevFocused)) {
         prevFocused.focus();

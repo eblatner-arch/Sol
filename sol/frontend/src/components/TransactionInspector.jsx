@@ -28,6 +28,19 @@ export default function TransactionInspector({
   const [transferCandidates, setTransferCandidates] = useState([]);
   const [imgFailed, setImgFailed] = useState(false);
 
+  const splitParentId = tx.is_split_group ? tx.split_parent_id : (tx.split_parent_id || null);
+  const isSplitTx = Boolean(splitParentId);
+  const [splitRows, setSplitRows] = useState(() => (Array.isArray(tx.split_children) ? tx.split_children : []));
+  const [splitParent, setSplitParent] = useState(null);
+
+  const parentTotal = isSplitTx
+    ? splitParent?.amount != null
+      ? Number(splitParent.amount)
+      : splitRows.length > 0
+        ? Number(splitRows.reduce((s, r) => s + Number(r.amount || 0), 0).toFixed(2))
+        : Number(tx.amount || 0)
+    : Number(tx.amount || 0);
+
   useEffect(() => {
     setImgFailed(false);
   }, [tx.merchant_logo_url]);
@@ -65,13 +78,25 @@ export default function TransactionInspector({
     notes: tx.notes || '',
   });
 
-  // Split state
-  const half1 = Number((tx.amount / 2).toFixed(2));
-  const half2 = Number((tx.amount - half1).toFixed(2));
-  const [splits, setSplits] = useState([
-    { id: 'sp-1', amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: 'Part 1', is_bill: 0 },
-    { id: 'sp-2', amount: String(half2), category_id: '', merchant_clean: origClean, notes: 'Part 2', is_bill: 0 },
-  ]);
+  // Split state (pre-populated from existing split rows when editing a split tx)
+  const [splits, setSplits] = useState(() => {
+    if (isSplitTx && Array.isArray(tx.split_children) && tx.split_children.length > 0) {
+      return tx.split_children.map((r, idx) => ({
+        id: `sp-${r.id || idx + 1}`,
+        amount: String(r.amount),
+        category_id: r.category_id ? String(r.category_id) : '',
+        merchant_clean: r.merchant_clean || origClean,
+        notes: r.notes || '',
+        is_bill: r.is_bill ? 1 : 0,
+      }));
+    }
+    const half1 = Number((tx.amount / 2).toFixed(2));
+    const half2 = Number((tx.amount - half1).toFixed(2));
+    return [
+      { id: 'sp-1', amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: 'Part 1', is_bill: 0 },
+      { id: 'sp-2', amount: String(half2), category_id: '', merchant_clean: origClean, notes: 'Part 2', is_bill: 0 },
+    ];
+  });
 
   // Rule draft state
   const baseToken = (tx.merchant_raw || origClean).split(/\s+#|\s+\d{3,}/)[0].trim();
@@ -126,7 +151,34 @@ export default function TransactionInspector({
     };
   }, [tx.id]);
 
-  const groups = categoriesTree?.groups || [];
+  useEffect(() => {
+    if (!isSplitTx || !splitParentId) return undefined;
+    let active = true;
+    api
+      .getTransactionSplits(splitParentId)
+      .then((res) => {
+        if (!active) return;
+        const rows = res?.splits || [];
+        setSplitParent(res?.parent || null);
+        setSplitRows(rows);
+        if (rows.length > 0) {
+          setSplits(
+            rows.map((r, idx) => ({
+              id: `sp-${r.id || idx + 1}`,
+              amount: String(r.amount),
+              category_id: r.category_id ? String(r.category_id) : '',
+              merchant_clean: r.merchant_clean || origClean,
+              notes: r.notes || '',
+              is_bill: r.is_bill ? 1 : 0,
+            }))
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isSplitTx, splitParentId, origClean]);
   const allCatsFlat = categoriesTree?.categories || [];
   const selectedCatObj = allCatsFlat.find((c) => String(c.id) === String(draft.category_id));
   const isTransferTx =
@@ -137,6 +189,39 @@ export default function TransactionInspector({
 
   async function handleSaveDetails(e) {
     e.preventDefault();
+    if (tx.is_split_group && splitParentId) {
+      const childIds = splitRows.length > 0 ? splitRows.map((r) => r.id) : (tx.split_child_ids || []);
+      const sharedChildPatch = {
+        account_id: Number(draft.account_id),
+        tx_date: draft.tx_date,
+        merchant_clean: draft.merchant_clean.trim() || origClean,
+        is_pending: draft.is_pending ? 1 : 0,
+        is_reviewed: draft.is_reviewed ? 1 : 0,
+        exclude_from_budget: draft.exclude_from_budget ? 1 : 0,
+        exclude_from_reports: draft.exclude_from_reports ? 1 : 0,
+        is_hidden: draft.is_hidden ? 1 : 0,
+        tags: draft.tags,
+      };
+      try {
+        await api.updateTransaction(splitParentId, {
+          account_id: Number(draft.account_id),
+          tx_date: draft.tx_date,
+          merchant_clean: draft.merchant_clean.trim() || origClean,
+          rename_all_matching: draft.rename_all_matching,
+          create_rename_rule: draft.create_rename_rule,
+          is_pending: draft.is_pending ? 1 : 0,
+          is_reviewed: draft.is_reviewed ? 1 : 0,
+        });
+        await Promise.all(childIds.map((cid) => api.updateTransaction(cid, sharedChildPatch)));
+        notify('Updated split transaction');
+        if (onSaved) await onSaved();
+        onClose();
+      } catch (err) {
+        notify(err.message);
+      }
+      return;
+    }
+
     const patch = {
       account_id: Number(draft.account_id),
       tx_date: draft.tx_date,
@@ -238,7 +323,8 @@ export default function TransactionInspector({
   async function handleCommitSplit(e) {
     e.preventDefault();
     try {
-      await api.splitTransaction(tx.id, {
+      const targetId = isSplitTx ? splitParentId : tx.id;
+      await api.splitTransaction(targetId, {
         splits: splits.map((s) => ({
           amount: Number(s.amount),
           category_id: s.category_id ? Number(s.category_id) : null,
@@ -247,7 +333,7 @@ export default function TransactionInspector({
           notes: s.notes || '',
         })),
       });
-      notify(`Split into ${splits.length} categorized rows`);
+      notify(isSplitTx ? `Updated ${splits.length} split parts` : `Split into ${splits.length} categorized rows`);
       if (onSaved) await onSaved();
       onClose();
     } catch (err) {
@@ -257,7 +343,7 @@ export default function TransactionInspector({
 
   async function handleUnsplit() {
     try {
-      await api.unsplitTransaction(tx.id);
+      await api.unsplitTransaction(splitParentId || tx.id);
       notify('Restored original unsplit transaction');
       if (onSaved) await onSaved();
       onClose();
@@ -297,14 +383,22 @@ export default function TransactionInspector({
 
   async function handleDelete() {
     const ok = await confirm({
-      title: 'Delete Transaction?',
-      message: `Delete "${origClean}" (${formatMoney(tx.amount)})? If synced from Plaid, it won't be re-imported.`,
+      title: isSplitTx ? 'Delete Split Transaction?' : 'Delete Transaction?',
+      message: `Delete "${origClean}" (${formatMoney(parentTotal)})? If synced from Plaid, it won't be re-imported.`,
       confirmLabel: 'Delete',
       danger: true,
     });
     if (!ok) return;
     try {
-      await api.deleteTransaction(tx.id);
+      if (isSplitTx && splitParentId) {
+        const childIds = splitRows.length > 0 ? splitRows.map((r) => r.id) : (tx.split_child_ids || []);
+        if (childIds.length > 0) {
+          await api.bulkUpdateTransactions({ tx_ids: childIds, action: 'delete' });
+        }
+        await api.deleteTransaction(splitParentId);
+      } else {
+        await api.deleteTransaction(tx.id);
+      }
       notify('Transaction deleted');
       if (onSaved) await onSaved();
       onClose();
@@ -314,7 +408,7 @@ export default function TransactionInspector({
   }
 
   const splitSum = splits.reduce((acc, s) => acc + (parseFloat(s.amount) || 0), 0);
-  const splitDiff = Number((tx.amount - splitSum).toFixed(2));
+  const splitDiff = Number((parentTotal - splitSum).toFixed(2));
 
   return (
     <SheetModal
@@ -357,9 +451,10 @@ export default function TransactionInspector({
               {avatar.badge}
             </span>
           )}
-          <span className={`num ${tx.amount > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 22, fontWeight: 800 }}>
-            {formatMoney(tx.amount, { signed: tx.amount > 0 })}
+          <span className={`num ${parentTotal > 0 ? 'amt-positive' : ''}`} style={{ fontSize: 22, fontWeight: 800 }}>
+            {formatMoney(parentTotal, { signed: parentTotal > 0 })}
           </span>
+          {isSplitTx && <span className="badge badge-flex">✂️ Split ({splitRows.length || splits.length})</span>}
           {draft.is_pending && <span className="badge badge-neutral">Pending</span>}
           {tx.transfer_peer_tx_id && <span className="badge badge-flex">⇄ Transfer</span>}
           {tx.counterparty_name && <span className="badge badge-neutral">via {tx.counterparty_name}</span>}
@@ -403,6 +498,57 @@ export default function TransactionInspector({
         {/* TAB 1: DETAILS, MERCHANT RENAMING, TRANSFER MATCHING, GRANULAR HIDE */}
         {mode === 'details' && (
           <form onSubmit={handleSaveDetails} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            {/* Split Breakdown Card */}
+            {isSplitTx && (
+              <div style={{ padding: '12px 14px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ fontWeight: 700, fontSize: 13 }}>
+                    ✂️ Split Breakdown ({splitRows.length || splits.length} parts)
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setMode('split')}>
+                      Edit Splits
+                    </button>
+                    <button type="button" className="btn btn-subtle btn-sm" onClick={handleUnsplit}>
+                      Unsplit
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {(splitRows.length > 0 ? splitRows : splits).map((part, idx) => {
+                    const catObj = part.category_name
+                      ? { name: part.category_name }
+                      : allCatsFlat.find((c) => String(c.id) === String(part.category_id));
+                    return (
+                      <div
+                        key={part.id || idx}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 10,
+                          fontSize: 12.5,
+                          padding: '5px 0',
+                          borderTop: idx === 0 ? '1px solid var(--border-hairline)' : 'none',
+                          borderBottom: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <span style={{ fontWeight: 600 }}>{catObj?.name || 'Uncategorized'}</span>
+                          {part.notes && (
+                            <span style={{ color: 'var(--ink-muted)' }}> · {part.notes}</span>
+                          )}
+                        </div>
+                        <span className="num" style={{ fontWeight: 700, flexShrink: 0 }}>
+                          {formatMoney(part.amount, { signed: Number(part.amount) > 0 })}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Linked Transfer Banner or Candidates */}
             {tx.transfer_peer_tx_id ? (
               <div style={{ padding: '12px 14px', borderRadius: 12, background: 'var(--accent-flex-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -450,36 +596,38 @@ export default function TransactionInspector({
                 />
               </div>
 
-              <div className="field">
-                <label>Category</label>
-                <CategoryPicker
-                  categoriesTree={categoriesTree}
-                  accounts={accounts}
-                  excludeAccountId={draft.account_id}
-                  categoryId={draft.category_id}
-                  transferAccountId={draft.transfer_account_id}
-                  placeholder="— Uncategorized —"
-                  txContext={{
-                    id: tx.id,
-                    merchant_raw: tx.merchant_raw,
-                    merchant_clean: draft.merchant_clean || tx.merchant_clean,
-                    amount: draft.amount,
-                    account_id: draft.account_id,
-                    tx_date: draft.tx_date,
-                  }}
-                  onChange={({ category_id, transfer_account_id, is_transfer }) =>
-                    setDraft({
-                      ...draft,
-                      category_id,
-                      transfer_account_id,
-                      is_transfer,
-                      ...(is_transfer
-                        ? { include_transfer_in_budget: false, include_transfer_in_reports: false }
-                        : {}),
-                    })
-                  }
-                />
-              </div>
+              {!tx.is_split_group && (
+                <div className="field">
+                  <label>Category</label>
+                  <CategoryPicker
+                    categoriesTree={categoriesTree}
+                    accounts={accounts}
+                    excludeAccountId={draft.account_id}
+                    categoryId={draft.category_id}
+                    transferAccountId={draft.transfer_account_id}
+                    placeholder="— Uncategorized —"
+                    txContext={{
+                      id: tx.id,
+                      merchant_raw: tx.merchant_raw,
+                      merchant_clean: draft.merchant_clean || tx.merchant_clean,
+                      amount: draft.amount,
+                      account_id: draft.account_id,
+                      tx_date: draft.tx_date,
+                    }}
+                    onChange={({ category_id, transfer_account_id, is_transfer }) =>
+                      setDraft({
+                        ...draft,
+                        category_id,
+                        transfer_account_id,
+                        is_transfer,
+                        ...(is_transfer
+                          ? { include_transfer_in_budget: false, include_transfer_in_reports: false }
+                          : {}),
+                      })
+                    }
+                  />
+                </div>
+              )}
             </div>
 
             {/* Monarch-Style Bulk Merchant Rename Checkboxes when Merchant Name Edited */}
@@ -515,12 +663,13 @@ export default function TransactionInspector({
                 />
               </div>
               <div className="field">
-                <label>Signed Amount ($)</label>
+                <label>{tx.is_split_group ? 'Total Amount ($)' : 'Signed Amount ($)'}</label>
                 <input
                   type="number"
                   step="0.01"
                   className="input num"
-                  value={draft.amount}
+                  value={tx.is_split_group ? parentTotal : draft.amount}
+                  disabled={Boolean(tx.is_split_group)}
                   onChange={(e) => setDraft({ ...draft, amount: e.target.value })}
                 />
               </div>
@@ -720,95 +869,91 @@ export default function TransactionInspector({
         {/* TAB 2: SPLIT TRANSACTION */}
         {mode === 'split' && (
           <form onSubmit={handleCommitSplit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {tx.split_parent_id ? (
-              <div style={{ padding: 14, borderRadius: 12, background: 'var(--bg-canvas)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: 13 }}>This row is already part of a split transaction.</span>
-                <button type="button" className="btn btn-primary btn-sm" onClick={handleUnsplit}>
-                  Unsplit &amp; Restore Original
-                </button>
-              </div>
-            ) : (
-              <>
-                <p style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-                  Divide <strong>{formatMoney(tx.amount)}</strong> across multiple categories (e.g., Groceries + Household Essentials). Original bank ID remains locked so Plaid/CSV never re-imports duplicates.
-                </p>
+            <p style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+              Divide <strong className="num">{formatMoney(parentTotal)}</strong> across multiple categories (e.g., Groceries + Household Essentials). Original bank ID remains locked so Plaid/CSV never re-imports duplicates.
+            </p>
 
-                {splits.map((sp, idx) => (
-                  <div key={sp.id} style={{ padding: 12, borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: '110px 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="input num"
-                      value={sp.amount}
-                      onChange={(e) => {
-                        const next = [...splits];
-                        next[idx] = { ...next[idx], amount: e.target.value };
-                        setSplits(next);
-                      }}
-                      required
-                    />
-                    <CategoryPicker
-                      categoriesTree={categoriesTree}
-                      accounts={accounts}
-                      categoryId={sp.category_id ? String(sp.category_id) : ''}
-                      placeholder="Category…"
-                      allowTransferAccounts={false}
-                      showSuggestions={false}
-                      onChange={({ category_id }) => {
-                        const next = [...splits];
-                        next[idx] = { ...next[idx], category_id };
-                        setSplits(next);
-                      }}
-                    />
-                    <input
-                      className="input"
-                      placeholder="Memo / item"
-                      value={sp.notes}
-                      onChange={(e) => {
-                        const next = [...splits];
-                        next[idx] = { ...next[idx], notes: e.target.value };
-                        setSplits(next);
-                      }}
-                    />
-                    {splits.length > 2 && (
-                      <button
-                        type="button"
-                        className="btn btn-subtle btn-sm"
-                        aria-label="Remove split line"
-                        onClick={() => setSplits(splits.filter((item) => item.id !== sp.id))}
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                ))}
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+            {splits.map((sp, idx) => (
+              <div key={sp.id} style={{ padding: 12, borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: '110px 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="number"
+                  step="0.01"
+                  className="input num"
+                  value={sp.amount}
+                  onChange={(e) => {
+                    const next = [...splits];
+                    next[idx] = { ...next[idx], amount: e.target.value };
+                    setSplits(next);
+                  }}
+                  required
+                />
+                <CategoryPicker
+                  categoriesTree={categoriesTree}
+                  accounts={accounts}
+                  categoryId={sp.category_id ? String(sp.category_id) : ''}
+                  placeholder="Category…"
+                  allowTransferAccounts={false}
+                  showSuggestions={false}
+                  onChange={({ category_id }) => {
+                    const next = [...splits];
+                    next[idx] = { ...next[idx], category_id };
+                    setSplits(next);
+                  }}
+                />
+                <input
+                  className="input"
+                  placeholder="Memo / item"
+                  value={sp.notes}
+                  onChange={(e) => {
+                    const next = [...splits];
+                    next[idx] = { ...next[idx], notes: e.target.value };
+                    setSplits(next);
+                  }}
+                />
+                {splits.length > 2 && (
                   <button
                     type="button"
                     className="btn btn-subtle btn-sm"
-                    onClick={() =>
-                      setSplits([
-                        ...splits,
-                        { id: `sp-${Date.now()}-${splits.length + 1}`, amount: String(splitDiff), category_id: '', merchant_clean: origClean, notes: '', is_bill: 0 },
-                      ])
-                    }
+                    aria-label="Remove split line"
+                    onClick={() => setSplits(splits.filter((item) => item.id !== sp.id))}
                   >
-                    + Add Split Line
+                    ✕
                   </button>
-                  <span className={`num ${Math.abs(splitDiff) <= 0.02 ? 'amt-positive' : 'amt-over'}`} style={{ fontWeight: 700 }}>
-                    {Math.abs(splitDiff) <= 0.02 ? '✓ Balanced ($0.00 left)' : `Remaining: ${formatMoney(splitDiff)}`}
-                  </span>
-                </div>
+                )}
+              </div>
+            ))}
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                  <button type="button" className="btn btn-subtle" onClick={onClose}>Cancel</button>
-                  <button type="submit" className="btn btn-primary" disabled={Math.abs(splitDiff) > 0.02}>
-                    Confirm Split
-                  </button>
-                </div>
-              </>
-            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={() =>
+                  setSplits([
+                    ...splits,
+                    { id: `sp-${Date.now()}-${splits.length + 1}`, amount: String(splitDiff), category_id: '', merchant_clean: origClean, notes: '', is_bill: 0 },
+                  ])
+                }
+              >
+                + Add Split Line
+              </button>
+              <span className={`num ${Math.abs(splitDiff) <= 0.02 ? 'amt-positive' : 'amt-over'}`} style={{ fontWeight: 700 }}>
+                {Math.abs(splitDiff) <= 0.02 ? '✓ Balanced ($0.00 left)' : `Remaining: ${formatMoney(splitDiff)}`}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: isSplitTx ? 'space-between' : 'flex-end', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {isSplitTx && (
+                <button type="button" className="btn btn-danger btn-sm" onClick={handleUnsplit}>
+                  Unsplit &amp; Restore Original
+                </button>
+              )}
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-subtle" onClick={onClose}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={Math.abs(splitDiff) > 0.02}>
+                  {isSplitTx ? 'Save Splits' : 'Confirm Split'}
+                </button>
+              </div>
+            </div>
           </form>
         )}
 

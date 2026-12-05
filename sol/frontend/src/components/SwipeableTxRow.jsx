@@ -9,8 +9,17 @@ const MAX_RIGHT = 104;
 const REVIEW_THRESHOLD = 68;
 const OPEN_THRESHOLD = -56;
 
+function formatShortTxDate(isoDate) {
+  if (!isoDate) return '';
+  return new Date(`${isoDate}T12:00:00`).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
 export default function SwipeableTxRow({
   tx,
+  showShortDate = false,
   selectable = false,
   selected = false,
   onToggleSelect,
@@ -41,6 +50,14 @@ export default function SwipeableTxRow({
   const isReviewed = Boolean(tx.is_reviewed);
   const isBill = Boolean(tx.is_bill || tx.bill_id);
   const isLinkedTransfer = Boolean(tx.transfer_peer_tx_id);
+  const isSplitGroup = Boolean(tx.is_split_group || (Array.isArray(tx.split_children) && tx.split_children.length > 1));
+  const splitCount = Array.isArray(tx.split_children) ? tx.split_children.length : 0;
+  const splitCatNames = isSplitGroup
+    ? Array.from(new Set(tx.split_children.map((c) => c.category_name).filter(Boolean)))
+    : [];
+  const hasAnyCategory = isSplitGroup
+    ? tx.split_children.some((c) => Boolean(c.category_id))
+    : Boolean(tx.category_id);
 
   function setOffset(next) {
     offsetRef.current = next;
@@ -285,7 +302,7 @@ export default function SwipeableTxRow({
               type="checkbox"
               checked={selected}
               onClick={(e) => e.stopPropagation()}
-              onChange={() => onToggleSelect && onToggleSelect(tx.id)}
+              onChange={() => onToggleSelect && onToggleSelect(tx.id, tx)}
               style={{ width: 16, height: 16, cursor: 'pointer', flexShrink: 0 }}
               aria-label={`Select ${tx.merchant_clean || tx.merchant_raw}`}
             />
@@ -382,11 +399,15 @@ export default function SwipeableTxRow({
                 <span className="badge badge-neutral">⇄ Transfer</span>
               ) : null}
 
-              {tx.split_parent_id && <span className="badge badge-neutral">✂️ Split</span>}
+              {isSplitGroup ? (
+                <span className="badge badge-flex">✂️ Split ({splitCount})</span>
+              ) : tx.split_parent_id ? (
+                <span className="badge badge-neutral">✂️ Split</span>
+              ) : null}
               {tx.exclude_from_budget === 1 && <span className="badge badge-neutral">No Budget</span>}
               {tx.exclude_from_reports === 1 && <span className="badge badge-neutral">No Reports</span>}
               {tx.is_pending === 1 && <span className="badge badge-neutral">Pending</span>}
-              {!tx.category_id && !tx.is_transfer && (
+              {!hasAnyCategory && !tx.is_transfer && (
                 <span className="badge badge-danger">Uncategorized</span>
               )}
 
@@ -396,13 +417,21 @@ export default function SwipeableTxRow({
             </div>
 
             <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
-              {(tx.transfer_account_name || tx.peer_account_name)
-                ? `Transfer - ${tx.transfer_account_name || tx.peer_account_name}`
-                : tx.category_name
-                  ? `${tx.category_group_name} › ${tx.category_name}`
-                  : tx.is_transfer
-                    ? 'Transfer'
-                    : 'Tap to categorize'}{' '}
+              {showShortDate && tx.tx_date && (
+                <>
+                  <span className="num" style={{ color: 'var(--ink-muted)' }}>{formatShortTxDate(tx.tx_date)}</span>
+                  {' · '}
+                </>
+              )}
+              {isSplitGroup
+                ? (splitCatNames.length > 0 ? splitCatNames.join(', ') : `Split (${splitCount} parts)`)
+                : (tx.transfer_account_name || tx.peer_account_name)
+                  ? `Transfer - ${tx.transfer_account_name || tx.peer_account_name}`
+                  : tx.category_name
+                    ? `${tx.category_group_name} › ${tx.category_name}`
+                    : tx.is_transfer
+                      ? 'Transfer'
+                      : 'Tap to categorize'}{' '}
               ·{' '}
               <span style={{ color: 'var(--ink-muted)' }}>
                 {tx.account_name}{tx.account_mask ? ` ··${tx.account_mask}` : ''}
@@ -410,7 +439,7 @@ export default function SwipeableTxRow({
               {tx.counterparty_name && (
                 <span style={{ color: 'var(--ink-muted)' }}> · via {tx.counterparty_name}</span>
               )}
-              {tx.notes ? ` · "${tx.notes}"` : ''}
+              {!isSplitGroup && tx.notes ? ` · "${tx.notes}"` : ''}
             </div>
           </div>
         </div>

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, clearApiCache, formatMoney, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
 import ErrorBoundary from './components/ErrorBoundary';
 import { openPlaidLinkModal } from './plaidLink';
-import SheetModal from './components/SheetModal';
+import SheetModal, { lockBodyScroll, unlockBodyScroll } from './components/SheetModal';
 import { useLeftDrawerSwipe } from './hooks/useLeftDrawerSwipe';
 import AccountHistoryView from './views/AccountHistoryView';
 import BudgetView from './views/BudgetView';
@@ -459,19 +459,30 @@ export default function App() {
     setDrawerOpen(false);
   }, [activeTab, navCounter]);
 
+  useLayoutEffect(() => {
+    if (!drawerOpen) return undefined;
+    lockBodyScroll();
+    return () => {
+      unlockBodyScroll();
+    };
+  }, [drawerOpen]);
+
   useEffect(() => {
     if (!drawerOpen) return undefined;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     function onKey(e) {
       if (e.key === 'Escape') setDrawerOpen(false);
     }
     window.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prev;
       window.removeEventListener('keydown', onKey);
     };
   }, [drawerOpen]);
+
+  useLayoutEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
+  }, [activeTab, navCounter]);
 
   const handleNavigate = useCallback((tabId, filter = {}) => {
     setDrawerOpen(false);
@@ -494,7 +505,6 @@ export default function App() {
     } catch {
       // ignore
     }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [activeTab, txFilter]);
 
   const handleGoBack = useCallback(() => {
@@ -508,7 +518,6 @@ export default function App() {
     setActiveTab(last.tab);
     setTxFilter(last.filter || {});
     setNavCounter((c) => c + 1);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   const handleOpenDrawer = useCallback(() => setDrawerOpen(true), []);
