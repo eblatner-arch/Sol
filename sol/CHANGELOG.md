@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.21
+
+- **Hide `via <Bank>` Counterparty Labels on Transfers:** Removed `financial_institution` from Plaid intermediary counterparty extraction and hid `via <Counterparty>` labels on transfer transactions in the Transactions list and Transaction Inspector, while preserving real payment intermediaries (e.g., DoorDash, PayPal, Square) on regular purchases.
+
 ## 1.36.20
 
 - **Blank Default Memo on Split Transactions:** Removed the default `Part 1` / `Part 2` (and backend `Split 1/2` fallback) memo text when splitting a transaction so each split row's memo field starts blank unless you enter one.

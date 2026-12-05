@@ -158,7 +158,7 @@ def normalize_plaid_tx_amount(plaid_amount: float) -> float:
 
 
 _INTERMEDIARY_COUNTERPARTY_TYPES = frozenset(
-    {"marketplace", "payment_app", "payment_terminal", "financial_institution"}
+    {"marketplace", "payment_app", "payment_terminal"}
 )
 
 

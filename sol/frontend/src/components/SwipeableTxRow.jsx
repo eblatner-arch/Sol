@@ -436,7 +436,7 @@ export default function SwipeableTxRow({
               <span style={{ color: 'var(--ink-muted)' }}>
                 {tx.account_name}{tx.account_mask ? ` ··${tx.account_mask}` : ''}
               </span>
-              {tx.counterparty_name && (
+              {tx.counterparty_name && !tx.is_transfer && !tx.transfer_peer_tx_id && !tx.transfer_account_id && (
                 <span style={{ color: 'var(--ink-muted)' }}> · via {tx.counterparty_name}</span>
               )}
               {!isSplitGroup && tx.notes ? ` · "${tx.notes}"` : ''}

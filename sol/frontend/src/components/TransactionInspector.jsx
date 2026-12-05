@@ -457,7 +457,7 @@ export default function TransactionInspector({
           {isSplitTx && <span className="badge badge-flex">✂️ Split ({splitRows.length || splits.length})</span>}
           {draft.is_pending && <span className="badge badge-neutral">Pending</span>}
           {tx.transfer_peer_tx_id && <span className="badge badge-flex">⇄ Transfer</span>}
-          {tx.counterparty_name && <span className="badge badge-neutral">via {tx.counterparty_name}</span>}
+          {tx.counterparty_name && !isTransferTx && !tx.transfer_peer_tx_id && <span className="badge badge-neutral">via {tx.counterparty_name}</span>}
           {channelLabel && <span className="badge badge-neutral">{channelLabel}</span>}
         </span>
       }
