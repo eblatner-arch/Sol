@@ -425,6 +425,8 @@ export default function App() {
     document.title = `${activeMeta.label} · Sol`;
   }, [activeMeta]);
 
+  const pendingRestoreScrollRef = useRef(0);
+
   // Sync browser history so native back gestures navigate within Sol
   useEffect(() => {
     try {
@@ -435,12 +437,15 @@ export default function App() {
     function onPopState(e) {
       if (e.state && e.state.solTab) {
         setDrawerOpen(false);
+        const prev = navHistoryRef.current;
+        const last = prev[prev.length - 1];
+        pendingRestoreScrollRef.current = last && last.tab === e.state.solTab ? (last.scrollY || 0) : 0;
+        const nextHist = prev.slice(0, -1);
+        navHistoryRef.current = nextHist;
+        setNavHistory(nextHist);
         setActiveTab(e.state.solTab);
         setTxFilter(e.state.solFilter || {});
         setNavCounter((c) => c + 1);
-        const nextHist = navHistoryRef.current.slice(0, -1);
-        navHistoryRef.current = nextHist;
-        setNavHistory(nextHist);
       }
     }
     window.addEventListener('popstate', onPopState);
@@ -479,15 +484,32 @@ export default function App() {
   }, [drawerOpen]);
 
   useLayoutEffect(() => {
-    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-    document.documentElement.scrollTop = 0;
-    document.body.scrollTop = 0;
+    const targetY = pendingRestoreScrollRef.current || 0;
+    pendingRestoreScrollRef.current = 0;
+    window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
+    document.documentElement.scrollTop = targetY;
+    document.body.scrollTop = targetY;
+    if (targetY > 0) {
+      const raf = window.requestAnimationFrame(() => {
+        if (Math.abs(window.scrollY - targetY) > 2) {
+          window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
+        }
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return undefined;
   }, [activeTab, navCounter]);
 
   const handleNavigate = useCallback((tabId, filter = {}) => {
     setDrawerOpen(false);
+    const currentScrollY =
+      window.scrollY ?? document.documentElement.scrollTop ?? document.body.scrollTop ?? 0;
+    pendingRestoreScrollRef.current = 0;
     if (!(tabId === activeTab && Object.keys(filter).length === 0)) {
-      const nextHist = [...navHistoryRef.current.slice(-14), { tab: activeTab, filter: txFilter }];
+      const nextHist = [
+        ...navHistoryRef.current.slice(-14),
+        { tab: activeTab, filter: txFilter, scrollY: currentScrollY },
+      ];
       navHistoryRef.current = nextHist;
       setNavHistory(nextHist);
     }
@@ -512,6 +534,7 @@ export default function App() {
     const prev = navHistoryRef.current;
     if (prev.length === 0) return;
     const last = prev[prev.length - 1];
+    pendingRestoreScrollRef.current = last.scrollY || 0;
     const nextHist = prev.slice(0, -1);
     navHistoryRef.current = nextHist;
     setNavHistory(nextHist);

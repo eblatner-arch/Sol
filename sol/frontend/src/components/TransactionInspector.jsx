@@ -93,8 +93,8 @@ export default function TransactionInspector({
     const half1 = Number((tx.amount / 2).toFixed(2));
     const half2 = Number((tx.amount - half1).toFixed(2));
     return [
-      { id: 'sp-1', amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: 'Part 1', is_bill: 0 },
-      { id: 'sp-2', amount: String(half2), category_id: '', merchant_clean: origClean, notes: 'Part 2', is_bill: 0 },
+      { id: 'sp-1', amount: String(half1), category_id: tx.category_id || '', merchant_clean: origClean, notes: '', is_bill: 0 },
+      { id: 'sp-2', amount: String(half2), category_id: '', merchant_clean: origClean, notes: '', is_bill: 0 },
     ];
   });
 

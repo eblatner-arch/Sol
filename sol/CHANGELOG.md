@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.36.20
+
+- **Blank Default Memo on Split Transactions:** Removed the default `Part 1` / `Part 2` (and backend `Split 1/2` fallback) memo text when splitting a transaction so each split row's memo field starts blank unless you enter one.
+- **Restore Scroll Position on Back Navigation:** Saving your scroll offset before navigating into an account or sub-view and restoring it when tapping the Back button (or browser Back), instead of jumping back to the top of the Home page.
+
 ## 1.36.17
 
 - **Exclude Recurring Income from Family Financial Guide & Add Autopay Toggle:** Filtered `flow_type = 'income'` (such as paychecks) out of the Family Financial Guide PDF/HTML and `Recurring-Bills-and-Subscriptions.csv` so Section 2 and monthly/annual bill totals reflect expenses only; added an **Autopay** checkbox directly in **Recurring → Edit** so bills requiring manual approval can be toggled to **Manual Pay** in one tap.

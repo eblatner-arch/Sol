@@ -331,7 +331,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.19",
+    version="1.36.20",
     lifespan=lifespan,
 )
 
@@ -4439,7 +4439,7 @@ def api_split_transaction(tx_id: int, payload: TransactionSplitPayload):
                     item.exclude_from_reports,
                     tx_id,
                     item.tags.strip(),
-                    item.notes or f"Split {idx}/{len(payload.splits)}",
+                    item.notes or "",
                 ),
             )
             created_ids.append(int(cur.lastrowid))
