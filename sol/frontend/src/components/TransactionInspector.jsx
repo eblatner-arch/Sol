@@ -334,8 +334,8 @@ export default function TransactionInspector({
         })),
       });
       notify(isSplitTx ? `Updated ${splits.length} split parts` : `Split into ${splits.length} categorized rows`);
-      if (onSaved) await onSaved();
       onClose();
+      if (onSaved) onSaved();
     } catch (err) {
       notify(err.message);
     }
@@ -345,8 +345,8 @@ export default function TransactionInspector({
     try {
       await api.unsplitTransaction(splitParentId || tx.id);
       notify('Restored original unsplit transaction');
-      if (onSaved) await onSaved();
       onClose();
+      if (onSaved) onSaved();
     } catch (err) {
       notify(err.message);
     }

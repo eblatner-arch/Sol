@@ -5,33 +5,22 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 let openSheetLockCount = 0;
-let lockedScrollY = 0;
 
 export function lockBodyScroll() {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (typeof document === 'undefined') return;
   if (openSheetLockCount === 0) {
-    lockedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
-    document.body.style.position = 'fixed';
-    document.body.style.top = `-${lockedScrollY}px`;
-    document.body.style.left = '0';
-    document.body.style.right = '0';
-    document.body.style.width = '100%';
+    document.documentElement.style.overflow = 'hidden';
     document.body.style.overflow = 'hidden';
   }
   openSheetLockCount += 1;
 }
 
 export function unlockBodyScroll() {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (typeof document === 'undefined') return;
   openSheetLockCount = Math.max(0, openSheetLockCount - 1);
   if (openSheetLockCount === 0) {
-    document.body.style.position = '';
-    document.body.style.top = '';
-    document.body.style.left = '';
-    document.body.style.right = '';
-    document.body.style.width = '';
+    document.documentElement.style.overflow = '';
     document.body.style.overflow = '';
-    window.scrollTo(0, lockedScrollY);
   }
 }
 
@@ -100,6 +89,13 @@ export default function SheetModal({
   useEffect(() => {
     const backdropEl = backdropRef.current;
     if (!backdropEl) return undefined;
+    let lastTouchY = 0;
+
+    function onNativeTouchStart(e) {
+      if (e.touches.length === 1) {
+        lastTouchY = e.touches[0].clientY;
+      }
+    }
 
     function onNativeTouchMove(e) {
       const g = gestureRef.current;
@@ -113,16 +109,26 @@ export default function SheetModal({
         return;
       }
       const bodyEl = bodyRef.current;
-      if (bodyEl && bodyEl.scrollTop <= 0 && g.active && e.touches.length === 1) {
-        const dy = e.touches[0].clientY - g.startY;
-        if (dy > 0 && e.cancelable) {
-          e.preventDefault();
-        }
+      if (!bodyEl || e.touches.length !== 1) return;
+      const curY = e.touches[0].clientY;
+      const dy = curY - lastTouchY;
+      lastTouchY = curY;
+      const canScroll = bodyEl.scrollHeight > bodyEl.clientHeight + 1;
+      if (!canScroll) {
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+      const atTop = bodyEl.scrollTop <= 0;
+      const atBottom = bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 1;
+      if ((atTop && dy > 0) || (atBottom && dy < 0)) {
+        if (e.cancelable) e.preventDefault();
       }
     }
 
+    backdropEl.addEventListener('touchstart', onNativeTouchStart, { passive: true });
     backdropEl.addEventListener('touchmove', onNativeTouchMove, { passive: false });
     return () => {
+      backdropEl.removeEventListener('touchstart', onNativeTouchStart);
       backdropEl.removeEventListener('touchmove', onNativeTouchMove);
     };
   }, []);
