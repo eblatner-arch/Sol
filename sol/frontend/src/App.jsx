@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, clearApiCache, formatMoney, formatMonthLabel, formatMonthShort, shiftMonth } from './api';
+import AccountsPanel from './components/AccountsPanel';
 import ErrorBoundary from './components/ErrorBoundary';
 import { openPlaidLinkModal } from './plaidLink';
 import SheetModal, { lockBodyScroll, unlockBodyScroll } from './components/SheetModal';
@@ -36,6 +37,18 @@ const NAV_ITEMS = [
     icon: (
       <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6h-5v6H4a1 1 0 01-1-1v-9.5z" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    id: 'accounts',
+    label: 'Accounts',
+    title: 'Accounts',
+    icon: (
+      <svg aria-hidden="true" className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <rect x="2" y="5" width="20" height="14" rx="2.5" />
+        <path d="M2 10h20" />
+        <path d="M6 15h4" strokeLinecap="round" />
       </svg>
     ),
   },
@@ -925,6 +938,17 @@ export default function App() {
                 onSeedDemo={handleSeedDemo}
                 seeding={seeding}
                 notify={notify}
+              />
+            )}
+
+            {activeTab === 'accounts' && (
+              <AccountsPanel
+                accounts={accounts}
+                serverGroupOrder={dashboard?.account_group_order}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadCoreData(month)}
+                notify={notify}
+                showEmptyState
               />
             )}
 

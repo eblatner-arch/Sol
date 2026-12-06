@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.25
+
+- **Dedicated Accounts Tab:** Added an **Accounts** tab directly below **Home** and above **Spending Plan** in both the desktop sidebar and mobile hamburger drawer, backed by a shared `AccountsPanel` component with Reorder mode, Credit Card utilization bars, `Graph ›` shortcuts, and account tap-through.
+
 ## 1.36.24
 
 - **Multiple Plaid Logins per Bank & Trial Cap Removal:** Removed the duplicate-institution and Plaid Trial Item cap blocks so separate household logins at the same bank (e.g., two Chase logins) can be linked and synced independently, removed all Plaid Trial UI references and plan selectors in Settings, and always enabled Disconnect (`/item/remove`) while keeping all paid per-call Plaid endpoint billing guardrails intact.
