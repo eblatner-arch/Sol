@@ -331,7 +331,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.25",
+    version="1.36.26",
     lifespan=lifespan,
 )
 
@@ -855,15 +855,113 @@ def _parse_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
         return None
 
 
-_PLAID_TRANSIENT_ERROR_CODES = frozenset({
+_PLAID_AUTH_ERROR_CODES = frozenset({
+    "ITEM_LOGIN_REQUIRED",
+    "INVALID_CREDENTIALS",
+    "INVALID_MFA",
+    "INVALID_OTP",
+    "INVALID_UPDATED_USERNAME",
+    "INSUFFICIENT_CREDENTIALS",
+})
+_PLAID_BANK_ACTION_CODES = frozenset({
+    "ITEM_LOCKED",
+    "PASSWORD_RESET_REQUIRED",
+    "USER_SETUP_REQUIRED",
+})
+_PLAID_PERMISSION_CODES = frozenset({
+    "ACCESS_NOT_GRANTED",
+    "ADDITIONAL_CONSENT_REQUIRED",
+    "NO_ACCOUNTS",
+    "NO_INVESTMENT_ACCOUNTS",
+    "NO_LIABILITY_ACCOUNTS",
+    "USER_PERMISSION_REVOKED",
+})
+_PLAID_CONSENT_ERROR_CODES = frozenset({
+    "PENDING_DISCONNECT",
+    "PENDING_EXPIRATION",
+})
+_PLAID_UNSUPPORTED_CODES = frozenset({
+    "ITEM_NOT_SUPPORTED",
+    "INSTITUTION_NO_LONGER_SUPPORTED",
+    "MFA_NOT_SUPPORTED",
+    "PRODUCTS_NOT_SUPPORTED",
+    "PRODUCT_NOT_ENABLED",
+    "ITEM_NOT_FOUND",
+    "UNSUPPORTED_RESPONSE",
+})
+_PLAID_OUTAGE_ERROR_CODES = frozenset({
     "INSTITUTION_DOWN",
     "INSTITUTION_NOT_RESPONDING",
+    "INSTITUTION_NOT_AVAILABLE",
+    "PLANNED_MAINTENANCE",
+})
+_PLAID_SERVICE_ERROR_CODES = frozenset({
     "RATE_LIMIT_EXCEEDED",
     "INTERNAL_SERVER_ERROR",
-    "PLANNED_MAINTENANCE",
     "PRODUCT_NOT_READY",
     "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
 })
+_PLAID_TRANSIENT_ERROR_CODES = _PLAID_OUTAGE_ERROR_CODES | _PLAID_SERVICE_ERROR_CODES
+
+
+def _parse_institution_status(raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, dict):
+        return raw or None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            parsed = json.loads(s)
+            return parsed if isinstance(parsed, dict) and parsed else None
+        except Exception:
+            return None
+    return None
+
+
+def _describe_institution_status(inst_status: Optional[Dict[str, Any]]) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Translates Plaid /institutions/get_by_id `status` payload into
+    (mode, label, reason) or (None, None, None) when healthy/unknown.
+    """
+    if not isinstance(inst_status, dict) or not inst_status:
+        return None, None, None
+
+    err_plaid = inst_status.get("error_plaid")
+    err_inst = inst_status.get("error_institution")
+    is_plaid_fault = (
+        err_plaid is not None
+        and err_inst is not None
+        and float(err_plaid) > float(err_inst)
+        and float(err_plaid) >= 0.25
+    )
+
+    active_inc = inst_status.get("active_incident")
+    if isinstance(active_inc, dict) and (active_inc.get("title") or active_inc.get("description")):
+        mode = "plaid_issue" if is_plaid_fault else "bank_outage"
+        label = "Plaid Issue" if is_plaid_fault else "Bank Outage"
+        inc_title = str(active_inc.get("title") or active_inc.get("description") or "").strip()
+        inc_state = str(active_inc.get("status") or "").strip().title()
+        reason = f"Plaid incident: {inc_title}" + (f" ({inc_state})" if inc_state else "")
+        return mode, label, reason
+
+    prod_status = str(inst_status.get("product_status") or "").strip().upper()
+    if prod_status in ("DOWN", "DEGRADED"):
+        mode = "plaid_issue" if is_plaid_fault else "bank_outage"
+        label = "Plaid Issue" if is_plaid_fault else "Bank Outage"
+        noun = "Plaid service" if is_plaid_fault else "Bank connectivity"
+        state_word = "down" if prod_status == "DOWN" else "degraded"
+        success_val = inst_status.get("success")
+        pct_str = f" ({round(float(success_val) * 100)}% success)" if success_val is not None else ""
+        return mode, label, f"{noun} {state_word}{pct_str}"
+
+    refresh_interval = str(inst_status.get("refresh_interval") or "").strip().upper()
+    if refresh_interval == "STOPPED":
+        return "bank_outage", "Bank Outage", "Plaid refreshes stopped at this bank (>14d)"
+    if refresh_interval == "DELAYED":
+        return "bank_outage", "Update Delayed", "Plaid refreshes delayed at this bank (>2d)"
+
+    return None, None, None
 
 
 def compute_plaid_item_health(
@@ -871,9 +969,9 @@ def compute_plaid_item_health(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
-    Computes 3-tier Plaid Item health in strict priority order:
-      1. action_required (Red): real Plaid login/item error (non-transient last_error_code or needs_reauth) OR consent_expiration_time <= 7 days
-      2. failing (Amber): transient Plaid outage/rate-limit code, transient status='error', last_failed_update > last_successful_update, or >48h stale
+    Computes 3-tier Plaid Item health with granular failure modes in strict priority order:
+      1. action_required (Red): non-transient item/login/permission/consent error OR consent_expiration_time <= 7 days
+      2. failing (Amber): transient outage/service error, manual_2fa, retry_pending, or >48h stale
       3. healthy (Green): none of the above
     """
     now_dt = now or datetime.now(timezone.utc)
@@ -886,19 +984,95 @@ def compute_plaid_item_health(
     consent_exp = _parse_iso_utc(item.get("consent_expiration_time"))
 
     status_lower = (item.get("status") or "").lower()
+    update_type = (item.get("plaid_update_type") or "").strip().lower()
     err_code = (item.get("last_error_code") or "").strip() or None
-    is_transient_code = bool(err_code and err_code.upper() in _PLAID_TRANSIENT_ERROR_CODES)
+    err_reason = (item.get("last_error_reason") or "").strip().upper() or None
+    suggested_action = (item.get("last_suggested_action") or "").strip() or None
+    raw_err_msg = (item.get("last_error_message") or item.get("last_error") or "").strip() or None
+    inst_status = (
+        item.get("plaid_institution_status")
+        if isinstance(item.get("plaid_institution_status"), dict)
+        else _parse_institution_status(item.get("plaid_institution_status_json"))
+    )
+
     if not err_code and status_lower == "needs_reauth":
         err_code = (item.get("last_error") or "ITEM_LOGIN_REQUIRED").strip()
+    code_u = err_code.split(":", 1)[0].strip().upper() if err_code else ""
+    is_transient_code = bool(code_u and code_u in _PLAID_TRANSIENT_ERROR_CODES)
 
-    # 1. Action Required (Red): real Plaid item/login errors or imminent consent expiry
+    # 1. Action Required (Red): real Plaid item/login/permission/consent/unsupported errors or imminent consent expiry
     if err_code and (status_lower == "needs_reauth" or not is_transient_code):
+        if code_u in _PLAID_BANK_ACTION_CODES:
+            default_reasons = {
+                "ITEM_LOCKED": "Bank account locked — unlock on bank's website first",
+                "PASSWORD_RESET_REQUIRED": "Bank requires a password reset on its website",
+                "USER_SETUP_REQUIRED": "Bank requires account setup or terms acceptance on its website",
+            }
+            return {
+                "state": "action_required",
+                "mode": "bank_action_required",
+                "label": "Bank Action Needed",
+                "reason": raw_err_msg or default_reasons.get(code_u, err_code),
+                "action_hint": suggested_action or "Log in directly on your bank's website first, then tap Reconnect",
+                "needs_reconnect": True,
+                "banner_urgent": True,
+            }
+        if code_u in _PLAID_PERMISSION_CODES:
+            return {
+                "state": "action_required",
+                "mode": "permissions_required",
+                "label": "Permissions Needed",
+                "reason": raw_err_msg or f"Missing account or sharing permissions ({err_code})",
+                "action_hint": suggested_action or "Tap Reconnect and re-select all accounts and sharing permissions",
+                "needs_reconnect": True,
+                "banner_urgent": True,
+            }
+        if code_u in _PLAID_CONSENT_ERROR_CODES or err_reason == "OAUTH_CONSENT_EXPIRED":
+            is_expired = err_reason == "OAUTH_CONSENT_EXPIRED"
+            return {
+                "state": "action_required",
+                "mode": "consent_expiring",
+                "label": "Consent Expired" if is_expired else "Consent Expiring",
+                "reason": "Bank OAuth consent expired" if is_expired else (raw_err_msg or f"Bank consent renewal required ({err_code})"),
+                "action_hint": suggested_action or "Tap Reconnect to renew bank consent",
+                "needs_reconnect": True,
+                "banner_urgent": True,
+            }
+        if code_u in _PLAID_UNSUPPORTED_CODES:
+            return {
+                "state": "action_required",
+                "mode": "unsupported",
+                "label": "Unsupported",
+                "reason": raw_err_msg or f"Connection not supported by Plaid ({err_code})",
+                "action_hint": suggested_action or "Disconnect to keep history as manual, or link a supported login",
+                "needs_reconnect": False,
+                "banner_urgent": True,
+            }
+        if code_u in _PLAID_AUTH_ERROR_CODES or status_lower == "needs_reauth":
+            oauth_reasons = {
+                "OAUTH_USER_REVOKED": "You revoked OAuth access at your bank",
+                "OAUTH_INVALID_TOKEN": "Bank OAuth connection token was invalidated",
+            }
+            reason = oauth_reasons.get(err_reason or "") or raw_err_msg or err_code
+            return {
+                "state": "action_required",
+                "mode": "auth_required",
+                "label": "Auth Required",
+                "reason": reason,
+                "action_hint": suggested_action or "Tap Reconnect to sign in again via Plaid",
+                "needs_reconnect": True,
+                "banner_urgent": True,
+            }
         return {
             "state": "action_required",
+            "mode": "action_required",
             "label": "Action Required",
-            "reason": err_code,
+            "reason": raw_err_msg or err_code,
+            "action_hint": suggested_action or "Tap Reconnect to restore this connection",
+            "needs_reconnect": True,
             "banner_urgent": True,
         }
+
     if consent_exp is not None and (consent_exp - now_dt).total_seconds() <= consent_warn_seconds:
         days_left = int((consent_exp - now_dt).total_seconds() // 86400)
         reason = "Consent expired" if days_left < 0 else (
@@ -906,43 +1080,142 @@ def compute_plaid_item_health(
         )
         return {
             "state": "action_required",
-            "label": "Action Required",
+            "mode": "consent_expiring",
+            "label": "Consent Expired" if days_left < 0 else "Consent Expiring",
             "reason": reason,
+            "action_hint": "Tap Reconnect to renew bank consent",
+            "needs_reconnect": True,
             "banner_urgent": True,
         }
 
-    # 2. Failing / Degraded (Amber): transient Plaid outages, transient sync errors, failed background updates, or >48h stale
+    # 2. Failing / Degraded (Amber): transient Plaid outages, manual 2FA, missed background updates, or >48h stale
     if is_transient_code or status_lower == "error":
         failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
-        reason = (item.get("last_error_message") or item.get("last_error") or err_code or "Last sync failed").strip()
+        inst_mode, inst_label, inst_reason = _describe_institution_status(inst_status)
+        if code_u in _PLAID_OUTAGE_ERROR_CODES:
+            return {
+                "state": "failing",
+                "mode": "bank_outage",
+                "label": "Bank Outage",
+                "reason": inst_reason or raw_err_msg or f"Temporary bank outage ({err_code})",
+                "action_hint": suggested_action or "Wait — no reconnect needed; Plaid retries automatically",
+                "needs_reconnect": False,
+                "banner_urgent": failing_for_24h,
+            }
+        if code_u in _PLAID_SERVICE_ERROR_CODES:
+            return {
+                "state": "failing",
+                "mode": "plaid_issue",
+                "label": "Plaid Issue",
+                "reason": inst_reason or raw_err_msg or f"Temporary Plaid issue ({err_code})",
+                "action_hint": suggested_action or "Wait — retries automatically on next sync",
+                "needs_reconnect": False,
+                "banner_urgent": failing_for_24h,
+            }
+        if inst_mode is not None:
+            return {
+                "state": "failing",
+                "mode": inst_mode,
+                "label": inst_label,
+                "reason": inst_reason or raw_err_msg or "Last sync failed",
+                "action_hint": "Wait — external issue; Plaid retries automatically",
+                "needs_reconnect": False,
+                "banner_urgent": failing_for_24h,
+            }
         return {
             "state": "failing",
-            "label": "Failing",
-            "reason": reason,
+            "mode": "sync_error",
+            "label": "Sync Error",
+            "reason": raw_err_msg or err_code or "Last sync failed",
+            "action_hint": suggested_action or "Try Sync again or wait for next scheduled sync",
+            "needs_reconnect": False,
             "banner_urgent": failing_for_24h,
         }
+
     if last_fail is not None and (last_success is None or last_fail > last_success):
         failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
+        if update_type == "user_present_required":
+            return {
+                "state": "failing",
+                "mode": "manual_2fa",
+                "label": "Manual 2FA",
+                "reason": "Bank requires live 2FA on every refresh",
+                "action_hint": "Tap Reconnect whenever you want a fresh update",
+                "needs_reconnect": True,
+                "banner_urgent": failing_for_24h,
+            }
+        inst_mode, inst_label, inst_reason = _describe_institution_status(inst_status)
+        if inst_mode is not None:
+            return {
+                "state": "failing",
+                "mode": inst_mode,
+                "label": inst_label,
+                "reason": inst_reason,
+                "action_hint": "Wait — external issue; Plaid retries automatically",
+                "needs_reconnect": False,
+                "banner_urgent": failing_for_24h,
+            }
+        not_supported_note = (
+            " (Plaid stopped new connections for this bank)"
+            if isinstance(inst_status, dict) and inst_status.get("connection_availability") == "NOT_SUPPORTED"
+            else ""
+        )
         return {
             "state": "failing",
-            "label": "Failing",
-            "reason": "Last background bank update failed",
+            "mode": "retry_pending",
+            "label": "Retry Pending",
+            "reason": f"Last background bank update missed{not_supported_note}",
+            "action_hint": "Usually auto-fixes in 24–48h; no reconnect needed",
+            "needs_reconnect": False,
             "banner_urgent": failing_for_24h,
         }
+
     has_daily_account = item.get("has_daily_account", True)
-    if bool(has_daily_account) and last_success is not None and (now_dt - last_success).total_seconds() > stale_seconds:
+    if (
+        bool(has_daily_account)
+        and update_type == "user_present_required"
+        and last_success is not None
+        and (now_dt - last_success).total_seconds() > banner_fail_seconds
+    ):
         return {
             "state": "failing",
-            "label": "Failing",
+            "mode": "manual_2fa",
+            "label": "Manual 2FA",
+            "reason": "Bank requires live 2FA on every refresh",
+            "action_hint": "Tap Reconnect whenever you want a fresh update",
+            "needs_reconnect": True,
+            "banner_urgent": True,
+        }
+    if bool(has_daily_account) and last_success is not None and (now_dt - last_success).total_seconds() > stale_seconds:
+        inst_mode, inst_label, inst_reason = _describe_institution_status(inst_status)
+        if inst_mode is not None:
+            return {
+                "state": "failing",
+                "mode": inst_mode,
+                "label": inst_label,
+                "reason": inst_reason,
+                "action_hint": "Wait — external issue; Plaid retries automatically",
+                "needs_reconnect": False,
+                "banner_urgent": True,
+            }
+        return {
+            "state": "failing",
+            "mode": "stale",
+            "label": "Stale (>48h)",
             "reason": "No bank update in over 48 hours",
+            "action_hint": "Wait or check Plaid Item Debugger logs",
+            "needs_reconnect": False,
             "banner_urgent": True,
         }
 
     # 3. Healthy (Green)
     return {
         "state": "healthy",
+        "mode": "healthy",
         "label": "Healthy",
         "reason": None,
+        "action_hint": None,
+        "needs_reconnect": False,
         "banner_urgent": False,
     }
 
@@ -954,9 +1227,11 @@ def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
         """
         SELECT i.id, i.provider, i.name, i.external_item_id, i.plaid_institution_id, i.product_scope,
                i.logo_base64, i.primary_color,
-               i.status, i.last_error, i.last_error_code, i.last_error_message, i.last_synced_at,
+               i.status, i.last_error, i.last_error_code, i.last_error_message,
+               i.last_error_type, i.last_error_reason, i.last_suggested_action,
+               i.last_synced_at, i.plaid_update_type,
                i.plaid_last_update_at, i.plaid_last_failed_at, i.consent_expiration_time,
-               i.created_at,
+               i.plaid_institution_status_json, i.created_at,
                CASE
                    WHEN NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
                      OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0 AND a.sync_cadence = 'daily')
@@ -968,10 +1243,19 @@ def _get_sync_health(conn: sqlite3.Connection) -> Dict[str, Any]:
     ).fetchall():
         d = dict(r)
         d["has_daily_account"] = bool(d.get("has_daily_account", 1))
+        d["plaid_institution_status"] = _parse_institution_status(d.pop("plaid_institution_status_json", None))
         if d.get("provider") == "plaid":
             d["health"] = compute_plaid_item_health(d, now=now_dt)
         else:
-            d["health"] = {"state": "healthy", "label": "Healthy", "reason": None, "banner_urgent": False}
+            d["health"] = {
+                "state": "healthy",
+                "mode": "healthy",
+                "label": "Healthy",
+                "reason": None,
+                "action_hint": None,
+                "needs_reconnect": False,
+                "banner_urgent": False,
+            }
         insts.append(d)
 
     unhealthy = [
@@ -1098,7 +1382,9 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
     inst_rows = conn.execute(
         """
         SELECT i.id, i.name, i.status, i.last_error, i.last_error_code, i.last_error_message,
-               i.last_synced_at, i.plaid_last_update_at, i.plaid_last_failed_at, i.consent_expiration_time,
+               i.last_error_type, i.last_error_reason, i.last_suggested_action,
+               i.last_synced_at, i.plaid_update_type, i.plaid_last_update_at,
+               i.plaid_last_failed_at, i.consent_expiration_time, i.plaid_institution_status_json,
                CASE
                    WHEN NOT EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0)
                      OR EXISTS (SELECT 1 FROM accounts a WHERE a.institution_id = i.id AND COALESCE(a.is_closed, 0) = 0 AND a.sync_cadence = 'daily')
@@ -1116,29 +1402,28 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
     for inst in inst_rows:
         inst_dict = dict(inst)
         inst_dict["has_daily_account"] = bool(inst_dict.get("has_daily_account", 1))
+        inst_dict["plaid_institution_status"] = _parse_institution_status(inst_dict.get("plaid_institution_status_json"))
         st = (inst_dict.get("status") or "ok").lower()
         err_code = (inst_dict.get("last_error_code") or "").strip()
         is_transient_code = bool(err_code and err_code.upper() in _PLAID_TRANSIENT_ERROR_CODES)
         health = compute_plaid_item_health(inst_dict, now=now_utc)
+        reason_txt = (health.get("reason") or "").strip()
+        hint_txt = (health.get("action_hint") or "").strip()
+        if reason_txt and hint_txt and hint_txt.lower() not in reason_txt.lower():
+            detail_txt = f"{reason_txt.rstrip('.')} — {hint_txt}."
+        else:
+            detail_txt = reason_txt or hint_txt
+        action_lbl = "Reconnect in Accounts & Sync" if health.get("needs_reconnect") else "Check Connections"
         if st == "needs_reauth" or (err_code and not is_transient_code):
-            is_reauth = st == "needs_reauth" or err_code == "ITEM_LOGIN_REQUIRED"
             alerts.append(
                 {
                     "id": f"plaid-inst-{inst_dict['id']}",
                     "source": "plaid",
                     "source_label": "Plaid",
                     "severity": "error",
-                    "title": (
-                        f"{inst_dict['name']} needs re-authentication (2FA)"
-                        if is_reauth
-                        else f"{inst_dict['name']} sync error"
-                    ),
-                    "detail": inst_dict.get("last_error") or inst_dict.get("last_error_message") or (
-                        "Reconnect via Plaid Update Mode."
-                        if is_reauth
-                        else f"Error: {err_code}"
-                    ),
-                    "action_label": "Fix in Accounts & Sync",
+                    "title": f"{inst_dict['name']} — {health.get('label') or 'Action Required'}",
+                    "detail": detail_txt or f"Error: {err_code}",
+                    "action_label": action_lbl if health.get("needs_reconnect") else "Fix in Accounts & Sync",
                     "action_tab": "settings",
                     "action_subtab": "plaid",
                     "dismissible": False,
@@ -1152,9 +1437,9 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "source": "plaid",
                     "source_label": "Plaid",
                     "severity": "warning",
-                    "title": f"{inst_dict['name']} sync failing",
-                    "detail": inst_dict.get("last_error_message") or inst_dict.get("last_error") or (f"Temporary issue: {err_code}" if err_code else "Last sync failed"),
-                    "action_label": "Check Connections",
+                    "title": f"{inst_dict['name']} — {health.get('label') or 'Sync failing'}",
+                    "detail": detail_txt or (f"Temporary issue: {err_code}" if err_code else "Last sync failed"),
+                    "action_label": action_lbl,
                     "action_tab": "settings",
                     "action_subtab": "plaid",
                     "dismissible": False,
@@ -1168,9 +1453,9 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
                     "source": "plaid",
                     "source_label": "Plaid",
                     "severity": "warning",
-                    "title": f"{inst_dict['name']} sync degraded",
-                    "detail": health.get("reason") or "Last background bank update failed",
-                    "action_label": "Check Connections",
+                    "title": f"{inst_dict['name']} — {health.get('label') or 'Sync degraded'}",
+                    "detail": detail_txt or "Last background bank update failed",
+                    "action_label": action_lbl,
                     "action_tab": "settings",
                     "action_subtab": "plaid",
                     "dismissible": False,

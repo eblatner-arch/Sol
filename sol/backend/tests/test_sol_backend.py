@@ -7469,3 +7469,465 @@ def test_v13615_plaid_alert_tiers_grace_window_and_no_duplicates(tmp_path: Path,
 
         assert by_id["plaid-api-error"]["severity"] == "error"
         assert by_id["plaid-api-error"]["dismissible"] is True
+
+
+def test_v13626_granular_plaid_failure_modes_and_institution_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Comprehensive test for v1.36.26 granular Plaid failure modes and $0 institution status enrichment:
+    - Unit checks for every compute_plaid_item_health mode & action_hint/needs_reconnect flags
+    - End-to-end /item/get extraction (institution_id, update_type, error_type, error_code_reason, suggested_action)
+    - Conditional free /institutions/get_by_id (include_status=true) only when failing/errored/stale, auto-clearing on recovery
+    - Zero paid endpoints ever called
+    - _collect_system_alerts preserves alert IDs and enriches titles/details
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sol.backend.main import _collect_system_alerts, _get_sync_health, compute_plaid_item_health
+
+    db_file = str(tmp_path / "v13626_modes.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    now = datetime(2026, 12, 11, 17, 0, 0, tzinfo=timezone.utc)
+    recent_ok = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_fail = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_26h = (now - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_52h = (now - timedelta(hours=52)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Unit checks for all granular modes
+    h_oauth_revoked = compute_plaid_item_health(
+        {
+            "status": "needs_reauth",
+            "last_error_code": "ITEM_LOGIN_REQUIRED",
+            "last_error_reason": "OAUTH_USER_REVOKED",
+            "plaid_last_update_at": recent_ok,
+        },
+        now=now,
+    )
+    assert h_oauth_revoked["state"] == "action_required"
+    assert h_oauth_revoked["mode"] == "auth_required"
+    assert h_oauth_revoked["label"] == "Auth Required"
+    assert h_oauth_revoked["needs_reconnect"] is True
+    assert "revoked" in h_oauth_revoked["reason"].lower()
+
+    h_bad_creds = compute_plaid_item_health(
+        {"status": "needs_reauth", "last_error_code": "INVALID_CREDENTIALS", "plaid_last_update_at": recent_ok},
+        now=now,
+    )
+    assert h_bad_creds["mode"] == "auth_required" and h_bad_creds["needs_reconnect"] is True
+
+    for code in ("ITEM_LOCKED", "PASSWORD_RESET_REQUIRED", "USER_SETUP_REQUIRED"):
+        h_bank_act = compute_plaid_item_health({"status": "needs_reauth", "last_error_code": code}, now=now)
+        assert h_bank_act["state"] == "action_required"
+        assert h_bank_act["mode"] == "bank_action_required"
+        assert h_bank_act["label"] == "Bank Action Needed"
+        assert h_bank_act["needs_reconnect"] is True
+
+    for code in ("ACCESS_NOT_GRANTED", "NO_ACCOUNTS", "USER_PERMISSION_REVOKED"):
+        h_perm = compute_plaid_item_health({"status": "needs_reauth", "last_error_code": code}, now=now)
+        assert h_perm["state"] == "action_required"
+        assert h_perm["mode"] == "permissions_required"
+        assert h_perm["label"] == "Permissions Needed"
+        assert h_perm["needs_reconnect"] is True
+
+    h_consent_err = compute_plaid_item_health(
+        {
+            "status": "needs_reauth",
+            "last_error_code": "ITEM_LOGIN_REQUIRED",
+            "last_error_reason": "OAUTH_CONSENT_EXPIRED",
+        },
+        now=now,
+    )
+    assert h_consent_err["mode"] == "consent_expiring"
+    assert h_consent_err["label"] == "Consent Expired"
+    assert h_consent_err["needs_reconnect"] is True
+
+    h_consent_soon = compute_plaid_item_health(
+        {"status": "ok", "consent_expiration_time": (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        now=now,
+    )
+    assert h_consent_soon["mode"] == "consent_expiring" and h_consent_soon["state"] == "action_required"
+
+    for code in ("MFA_NOT_SUPPORTED", "INSTITUTION_NO_LONGER_SUPPORTED"):
+        h_unsup = compute_plaid_item_health({"status": "error", "last_error_code": code}, now=now)
+        assert h_unsup["state"] == "action_required"
+        assert h_unsup["mode"] == "unsupported"
+        assert h_unsup["label"] == "Unsupported"
+        assert h_unsup["needs_reconnect"] is False
+
+    # manual_2fa: healthy when recently synced, failing/manual_2fa when newer failure or >24h stale
+    h_manual_2fa_ok = compute_plaid_item_health(
+        {"status": "ok", "plaid_update_type": "user_present_required", "plaid_last_update_at": recent_ok},
+        now=now,
+    )
+    assert h_manual_2fa_ok["state"] == "healthy"
+
+    h_manual_2fa_fail = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_update_type": "user_present_required",
+            "plaid_last_update_at": recent_ok,
+            "plaid_last_failed_at": recent_fail,
+        },
+        now=now,
+    )
+    assert h_manual_2fa_fail["state"] == "failing"
+    assert h_manual_2fa_fail["mode"] == "manual_2fa"
+    assert h_manual_2fa_fail["label"] == "Manual 2FA"
+    assert h_manual_2fa_fail["needs_reconnect"] is True
+    assert h_manual_2fa_fail["banner_urgent"] is False
+
+    h_manual_2fa_stale = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_update_type": "user_present_required",
+            "plaid_last_update_at": stale_26h,
+        },
+        now=now,
+    )
+    assert h_manual_2fa_stale["mode"] == "manual_2fa" and h_manual_2fa_stale["banner_urgent"] is True
+
+    # bank_outage via INSTITUTION_DOWN and via institution_status incident/DEGRADED/DELAYED/STOPPED
+    h_outage_code = compute_plaid_item_health(
+        {"status": "error", "last_error_code": "INSTITUTION_DOWN", "plaid_last_update_at": recent_ok},
+        now=now,
+    )
+    assert h_outage_code["mode"] == "bank_outage" and h_outage_code["needs_reconnect"] is False
+
+    h_incident = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": recent_ok,
+            "plaid_last_failed_at": recent_fail,
+            "plaid_institution_status_json": json.dumps(
+                {
+                    "product_status": "DEGRADED",
+                    "error_plaid": 0.05,
+                    "error_institution": 0.65,
+                    "active_incident": {"title": "Schwab maintenance window", "status": "INVESTIGATING"},
+                }
+            ),
+        },
+        now=now,
+    )
+    assert h_incident["mode"] == "bank_outage"
+    assert "Schwab maintenance window" in h_incident["reason"]
+    assert h_incident["needs_reconnect"] is False
+
+    h_delayed = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": recent_ok,
+            "plaid_last_failed_at": recent_fail,
+            "plaid_institution_status_json": json.dumps({"product_status": "HEALTHY", "refresh_interval": "DELAYED"}),
+        },
+        now=now,
+    )
+    assert h_delayed["mode"] == "bank_outage" and h_delayed["label"] == "Update Delayed"
+
+    h_stopped = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": recent_ok,
+            "plaid_last_failed_at": recent_fail,
+            "plaid_institution_status_json": json.dumps({"product_status": "HEALTHY", "refresh_interval": "STOPPED"}),
+        },
+        now=now,
+    )
+    assert h_stopped["mode"] == "bank_outage" and h_stopped["label"] == "Bank Outage"
+
+    # plaid_issue via RATE_LIMIT_EXCEEDED and via error_plaid > error_institution
+    h_rate_limit = compute_plaid_item_health(
+        {"status": "error", "last_error_code": "RATE_LIMIT_EXCEEDED", "plaid_last_update_at": stale_26h},
+        now=now,
+    )
+    assert h_rate_limit["mode"] == "plaid_issue" and h_rate_limit["label"] == "Plaid Issue"
+    assert h_rate_limit["banner_urgent"] is True
+
+    h_plaid_fault = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "plaid_last_update_at": recent_ok,
+            "plaid_last_failed_at": recent_fail,
+            "plaid_institution_status_json": json.dumps(
+                {"product_status": "DEGRADED", "success": 0.4, "error_plaid": 0.55, "error_institution": 0.05}
+            ),
+        },
+        now=now,
+    )
+    assert h_plaid_fault["mode"] == "plaid_issue" and h_plaid_fault["label"] == "Plaid Issue"
+
+    # retry_pending respects 24h grace window
+    h_retry_recent = compute_plaid_item_health(
+        {"status": "ok", "plaid_last_update_at": recent_ok, "plaid_last_failed_at": recent_fail},
+        now=now,
+    )
+    assert h_retry_recent["mode"] == "retry_pending"
+    assert h_retry_recent["label"] == "Retry Pending"
+    assert h_retry_recent["needs_reconnect"] is False
+    assert h_retry_recent["banner_urgent"] is False
+
+    h_retry_old = compute_plaid_item_health(
+        {"status": "ok", "plaid_last_update_at": stale_26h, "plaid_last_failed_at": recent_fail},
+        now=now,
+    )
+    assert h_retry_old["mode"] == "retry_pending" and h_retry_old["banner_urgent"] is True
+
+    # stale (>48h without failure)
+    h_stale = compute_plaid_item_health({"status": "ok", "plaid_last_update_at": stale_52h}, now=now)
+    assert h_stale["mode"] == "stale" and h_stale["label"] == "Stale (>48h)"
+
+    # 2. End-to-end sync flow with /item/get + conditional /institutions/get_by_id include_status
+    live_now = datetime.now(timezone.utc)
+    live_stale_ok = (live_now - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    live_recent_fail = (live_now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    live_recent_ok = (live_now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    live_today = live_now.date()
+
+    phase = {"step": "incident"}
+    seen_paths: List[str] = []
+    seen_inst_reqs: List[Dict[str, Any]] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen_paths.append(path)
+        body = json.loads(request.content.decode("utf-8"))
+
+        if path == "/investments/holdings/get":
+            return httpx.Response(
+                200,
+                json={
+                    "accounts": [
+                        {
+                            "account_id": "schwab_401k_1",
+                            "name": "Schwab 401k",
+                            "mask": "9012",
+                            "type": "investment",
+                            "subtype": "401k",
+                            "balances": {"current": 42000.0},
+                        }
+                    ],
+                    "holdings": [],
+                    "securities": [],
+                },
+            )
+        if path == "/transactions/sync":
+            if phase["step"] == "bank_locked":
+                return httpx.Response(
+                    400,
+                    json={
+                        "error_type": "ITEM_ERROR",
+                        "error_code": "ITEM_LOCKED",
+                        "error_code_reason": None,
+                        "error_message": "the account is locked",
+                        "display_message": "Account locked at bank",
+                        "suggested_action": "Unlock on bank website then reconnect",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"added": [], "modified": [], "removed": [], "accounts": [], "next_cursor": "c_ok", "has_more": False},
+            )
+        if path == "/accounts/get":
+            return httpx.Response(200, json={"accounts": []})
+        if path == "/item/get":
+            if phase["step"] == "incident":
+                return httpx.Response(
+                    200,
+                    json={
+                        "item": {
+                            "item_id": "item_schwab_1",
+                            "institution_id": "ins_schwab_rpc",
+                            "update_type": "background",
+                            "error": None,
+                            "consent_expiration_time": None,
+                        },
+                        "status": {
+                            "investments": {
+                                "last_successful_update": live_stale_ok,
+                                "last_failed_update": live_recent_fail,
+                            }
+                        },
+                    },
+                )
+            if phase["step"] == "recovered":
+                return httpx.Response(
+                    200,
+                    json={
+                        "item": {
+                            "item_id": "item_schwab_1",
+                            "institution_id": "ins_schwab_rpc",
+                            "update_type": "background",
+                            "error": None,
+                            "consent_expiration_time": None,
+                        },
+                        "status": {
+                            "investments": {
+                                "last_successful_update": live_recent_ok,
+                                "last_failed_update": live_recent_fail,
+                            }
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "item_id": "item_oauth_1",
+                        "institution_id": "ins_chase_test",
+                        "update_type": "user_present_required",
+                        "error": {
+                            "error_type": "OAUTH_ERROR",
+                            "error_code": "ITEM_LOGIN_REQUIRED",
+                            "error_code_reason": "OAUTH_USER_REVOKED",
+                            "error_message": "oauth token revoked",
+                            "display_message": "You revoked OAuth access",
+                            "suggested_action": "Reconnect via Plaid Link",
+                        },
+                        "consent_expiration_time": None,
+                    },
+                    "status": {
+                        "transactions": {
+                            "last_successful_update": live_stale_ok,
+                            "last_failed_update": live_recent_fail,
+                        }
+                    },
+                },
+            )
+        if path == "/institutions/get_by_id":
+            seen_inst_reqs.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "institution": {
+                        "institution_id": body.get("institution_id"),
+                        "oauth": False,
+                        "connection_availability": "SUPPORTED",
+                        "status": {
+                            "investments_updates": {
+                                "status": "DEGRADED",
+                                "last_status_change": live_recent_fail,
+                                "breakdown": {
+                                    "success": 0.45,
+                                    "error_plaid": 0.05,
+                                    "error_institution": 0.50,
+                                    "refresh_interval": "NORMAL",
+                                },
+                            },
+                            "health_incidents": [
+                                {
+                                    "title": "Schwab Retirement Center connectivity degraded",
+                                    "start_date": live_stale_ok,
+                                    "end_date": None,
+                                    "incident_updates": [
+                                        {
+                                            "status": "INVESTIGATING",
+                                            "description": "Investigating timeouts",
+                                            "updated_date": live_recent_fail,
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    }
+                },
+            )
+        return httpx.Response(404, json={"error_message": f"Unexpected {path}"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    settings = Settings(
+        database_path=db_file,
+        secret_key_path=key_file,
+        plaid_client_id="cid_test",
+        plaid_secret="csec_test",
+        plaid_env="production",
+    )
+    plaid = PlaidProvider(settings=settings, http_client=mock_client)
+
+    with get_db(db_file) as conn:
+        enc = encrypt_secret("access-schwab-1", key_file)
+        inst_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (
+                    provider, external_item_id, name, product_scope, logo_base64, encrypted_credentials, status
+                ) VALUES ('plaid', 'item_schwab_1', 'Charles Schwab - Retirement Plan Center', 'investments', 'stub', ?, 'ok')
+                """,
+                (enc,),
+            ).lastrowid
+        )
+
+        # A. Failing background update triggers 1 free /institutions/get_by_id include_status call
+        sync_single_institution(conn, inst_id, provider=plaid, today=live_today, force_write=True)
+        assert len(seen_inst_reqs) == 1
+        assert seen_inst_reqs[0]["options"] == {"include_status": True}
+
+        sh1 = _get_sync_health(conn)["institutions"][0]
+        assert sh1["plaid_institution_id"] == "ins_schwab_rpc"
+        assert sh1["plaid_update_type"] == "background"
+        assert sh1["plaid_institution_status"]["product_status"] == "DEGRADED"
+        assert sh1["plaid_institution_status"]["active_incident"]["title"] == "Schwab Retirement Center connectivity degraded"
+        assert sh1["health"]["state"] == "failing"
+        assert sh1["health"]["mode"] == "bank_outage"
+        assert sh1["health"]["label"] == "Bank Outage"
+        assert "Schwab Retirement Center connectivity degraded" in sh1["health"]["reason"]
+
+        alerts_inc = _collect_system_alerts(conn)["alerts"]
+        by_id_inc = {a["id"]: a for a in alerts_inc}
+        assert f"plaid-degraded-{inst_id}" in by_id_inc
+        assert "Bank Outage" in by_id_inc[f"plaid-degraded-{inst_id}"]["title"]
+        assert "Schwab Retirement Center connectivity degraded" in by_id_inc[f"plaid-degraded-{inst_id}"]["detail"]
+
+        # B. Recovery auto-clears plaid_institution_status_json & skips /institutions/get_by_id
+        phase["step"] = "recovered"
+        sync_single_institution(conn, inst_id, provider=plaid, today=live_today, force_write=True)
+        assert len(seen_inst_reqs) == 1  # No extra /institutions/get_by_id call on healthy sync!
+        sh2 = _get_sync_health(conn)["institutions"][0]
+        assert sh2["plaid_institution_status"] is None
+        assert sh2["health"]["state"] == "healthy"
+        assert sh2["health"]["mode"] == "healthy"
+
+        # C. Item error details (error_type, error_code_reason, suggested_action) from /item/get & PlaidApiError
+        enc2 = encrypt_secret("access-oauth-1", key_file)
+        inst2_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (
+                    provider, external_item_id, name, product_scope, logo_base64, encrypted_credentials, status
+                ) VALUES ('plaid', 'item_oauth_1', 'Chase', 'transactions', 'stub', ?, 'ok')
+                """,
+                (enc2,),
+            ).lastrowid
+        )
+        phase["step"] = "oauth_revoked"
+        sync_single_institution(conn, inst2_id, provider=plaid, today=live_today, force_write=True)
+        sh_oauth = {i["id"]: i for i in _get_sync_health(conn)["institutions"]}[inst2_id]
+        assert sh_oauth["plaid_update_type"] == "user_present_required"
+        assert sh_oauth["last_error_type"] == "OAUTH_ERROR"
+        assert sh_oauth["last_error_reason"] == "OAUTH_USER_REVOKED"
+        assert sh_oauth["last_suggested_action"] == "Reconnect via Plaid Link"
+        assert sh_oauth["health"]["mode"] == "auth_required"
+
+        alerts_oauth = {a["id"]: a for a in _collect_system_alerts(conn)["alerts"]}
+        assert f"plaid-inst-{inst2_id}" in alerts_oauth
+        assert "Auth Required" in alerts_oauth[f"plaid-inst-{inst2_id}"]["title"]
+        assert "Reconnect via Plaid Link" in alerts_oauth[f"plaid-inst-{inst2_id}"]["detail"]
+
+        # D. PlaidApiError during /transactions/sync persists suggested_action & bank_action_required
+        phase["step"] = "bank_locked"
+        sync_single_institution(conn, inst2_id, provider=plaid, today=live_today, force_write=True)
+        sh_locked = {i["id"]: i for i in _get_sync_health(conn)["institutions"]}[inst2_id]
+        assert sh_locked["last_error_code"] == "ITEM_LOCKED"
+        assert sh_locked["last_suggested_action"] == "Unlock on bank website then reconnect"
+        assert sh_locked["health"]["mode"] == "bank_action_required"
+        assert sh_locked["health"]["label"] == "Bank Action Needed"
+
+    # Zero paid endpoints ever called
+    for paid in ("/accounts/balance/get", "/transactions/refresh", "/investments/refresh", "/transactions/enrich"):
+        assert paid not in seen_paths
+

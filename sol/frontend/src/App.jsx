@@ -287,8 +287,22 @@ export default function App() {
         }
         try {
           if (saved.updateInstitutionId) {
-            await api.completeReauthSync(saved.updateInstitutionId);
-            notify('Reconnected bank via OAuth & synced');
+            const syncRes = await api.completeReauthSync(saved.updateInstitutionId);
+            const syncOkMs = syncRes?.plaid_last_update_at
+              ? new Date(syncRes.plaid_last_update_at).getTime()
+              : NaN;
+            const syncFailMs = syncRes?.plaid_last_failed_at
+              ? new Date(syncRes.plaid_last_failed_at).getTime()
+              : NaN;
+            const stillPendingRefresh =
+              !syncRes?.last_error_code &&
+              !Number.isNaN(syncFailMs) &&
+              (Number.isNaN(syncOkMs) || syncFailMs > syncOkMs);
+            notify(
+              stillPendingRefresh
+                ? 'Connection verified via OAuth · background bank refresh runs asynchronously'
+                : 'Reconnected bank via OAuth & synced'
+            );
           } else {
             const instName = metadata?.institution?.name || 'Plaid Institution';
             const plaidInstId = metadata?.institution?.institution_id || null;
@@ -882,6 +896,7 @@ export default function App() {
         <main className="content-container">
           {unhealthyInstitutions.length > 0 && !syncBannerDismissed && (() => {
             const hasActionReq = unhealthyInstitutions.some((i) => i.health?.state === 'action_required');
+            const needsReconnect = unhealthyInstitutions.some((i) => i.health?.needs_reconnect !== false);
             return (
               <section
                 className="sync-banner"
@@ -900,7 +915,11 @@ export default function App() {
                   </div>
                   <div className="sync-banner-detail">
                     {unhealthyInstitutions
-                      .map((i) => `${i.name}${(i.health?.reason || i.last_error) ? ` · ${i.health?.reason || i.last_error}` : ''}`)
+                      .map((i) => {
+                        const modeLabel = i.health?.label || 'Degraded';
+                        const reasonText = i.health?.reason || i.last_error;
+                        return `${i.name} · ${modeLabel}${reasonText ? ` (${reasonText})` : ''}`;
+                      })
                       .join(' · ')}
                   </div>
                 </div>
@@ -910,7 +929,7 @@ export default function App() {
                     className={`btn btn-sm ${hasActionReq ? 'btn-danger' : 'btn-subtle'}`}
                     onClick={() => handleNavigate('settings', { subTab: 'plaid' })}
                   >
-                    {hasActionReq ? 'Reconnect' : 'Check Connections'}
+                    {hasActionReq && needsReconnect ? 'Reconnect' : 'Check Connections'}
                   </button>
                   {!hasActionReq && (
                     <button

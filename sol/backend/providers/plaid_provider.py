@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -22,10 +23,19 @@ class PlaidBillingGuardrailError(RuntimeError):
 
 
 class PlaidApiError(RuntimeError):
-    def __init__(self, message: str, error_code: Optional[str] = None, error_type: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        error_code: Optional[str] = None,
+        error_type: Optional[str] = None,
+        error_code_reason: Optional[str] = None,
+        suggested_action: Optional[str] = None,
+    ):
         super().__init__(message)
         self.error_code = error_code
         self.error_type = error_type
+        self.error_code_reason = error_code_reason
+        self.suggested_action = suggested_action
 
 
 # STRICT PLAID BILLING GUARDRAILS (Spec Section 3):
@@ -67,6 +77,15 @@ REAUTH_ERROR_CODES = frozenset(
         "PENDING_DISCONNECT",
         "USER_PERMISSION_REVOKED",
         "USER_SETUP_REQUIRED",
+        "ITEM_LOCKED",
+        "PASSWORD_RESET_REQUIRED",
+        "ACCESS_NOT_GRANTED",
+        "ADDITIONAL_CONSENT_REQUIRED",
+        "INVALID_CREDENTIALS",
+        "INVALID_MFA",
+        "INVALID_OTP",
+        "INVALID_UPDATED_USERNAME",
+        "INSUFFICIENT_CREDENTIALS",
     }
 )
 
@@ -243,6 +262,47 @@ def extract_plaid_tx_metadata(
     }
 
 
+_INSTITUTION_STATUS_ERROR_CODES = frozenset(
+    {
+        "INSTITUTION_DOWN",
+        "INSTITUTION_NOT_RESPONDING",
+        "INSTITUTION_NOT_AVAILABLE",
+        "PLANNED_MAINTENANCE",
+        "INTERNAL_SERVER_ERROR",
+        "INSTITUTION_NO_LONGER_SUPPORTED",
+    }
+)
+
+
+def _parse_plaid_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
+    val = (raw_ts or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _should_fetch_institution_status(
+    item_status: Dict[str, Any],
+    now: Optional[datetime] = None,
+) -> bool:
+    if item_status.get("last_error_code"):
+        return True
+    last_success = _parse_plaid_iso_utc(item_status.get("plaid_last_update_at"))
+    last_fail = _parse_plaid_iso_utc(item_status.get("plaid_last_failed_at"))
+    if last_fail is not None and (last_success is None or last_fail > last_success):
+        return True
+    now_dt = now or datetime.now(timezone.utc)
+    if last_success is not None and (now_dt - last_success).total_seconds() > 48 * 3600:
+        return True
+    return False
+
+
 class PlaidProvider(SyncProvider):
     provider_name = "plaid"
 
@@ -308,6 +368,8 @@ class PlaidProvider(SyncProvider):
         if resp.status_code >= 400:
             err_code = data.get("error_code")
             err_type = data.get("error_type")
+            err_reason = (data.get("error_code_reason") or "").strip() or None
+            suggested_action = (data.get("suggested_action") or "").strip() or None
             raw_err_msg = data.get("error_message")
             msg = data.get("display_message") or raw_err_msg or f"HTTP {resp.status_code}"
             logger.warning(
@@ -318,7 +380,13 @@ class PlaidProvider(SyncProvider):
                 err_code,
                 raw_err_msg or msg,
             )
-            raise PlaidApiError(msg, error_code=err_code, error_type=err_type)
+            raise PlaidApiError(
+                msg,
+                error_code=err_code,
+                error_type=err_type,
+                error_code_reason=err_reason,
+                suggested_action=suggested_action,
+            )
         return data
 
     def create_link_token(
@@ -505,7 +573,7 @@ class PlaidProvider(SyncProvider):
     def fetch_item_status(self, access_token: str, product_scope: str = "transactions") -> Dict[str, Optional[str]]:
         """
         Calls FREE /item/get ($0) to read Plaid's last successful/failed bank update
-        timestamps, item.error, and OAuth consent_expiration_time.
+        timestamps, update_type, item.error details, and OAuth consent_expiration_time.
         """
         resp = self._post("/item/get", {"access_token": access_token})
         item = resp.get("item") or {}
@@ -522,11 +590,105 @@ class PlaidProvider(SyncProvider):
             else None
         )
         return {
+            "plaid_institution_id": (item.get("institution_id") or "").strip() or None,
+            "plaid_update_type": (item.get("update_type") or "").strip() or None,
             "plaid_last_update_at": (prod_status.get("last_successful_update") or "").strip() or None,
             "plaid_last_failed_at": (prod_status.get("last_failed_update") or "").strip() or None,
             "consent_expiration_time": (item.get("consent_expiration_time") or "").strip() or None,
             "last_error_code": err_code,
             "last_error_message": err_msg,
+            "last_error_type": (item_err.get("error_type") or "").strip() or None if item_err else None,
+            "last_error_reason": (item_err.get("error_code_reason") or "").strip() or None if item_err else None,
+            "last_suggested_action": (item_err.get("suggested_action") or "").strip() or None if item_err else None,
+        }
+
+    def fetch_institution_status(
+        self,
+        plaid_institution_id: str,
+        product_scope: str = "transactions",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Calls FREE /institutions/get_by_id ($0) with options.include_status=true to inspect
+        Plaid's live institution health breakdown, refresh_interval, and active health_incidents.
+        """
+        inst_id = (plaid_institution_id or "").strip()
+        if not inst_id:
+            return None
+        resp = self._post(
+            "/institutions/get_by_id",
+            {
+                "institution_id": inst_id,
+                "country_codes": ["US"],
+                "options": {"include_status": True},
+            },
+        )
+        inst = resp.get("institution") or {}
+        if not isinstance(inst, dict):
+            inst = {}
+        status_obj = inst.get("status") or {}
+        if not isinstance(status_obj, dict):
+            status_obj = {}
+
+        if product_scope == "investments":
+            prod_obj = (
+                status_obj.get("investments_updates")
+                or status_obj.get("investments")
+                or status_obj.get("item_logins")
+                or {}
+            )
+        else:
+            prod_obj = status_obj.get("transactions_updates") or status_obj.get("item_logins") or {}
+        if not isinstance(prod_obj, dict):
+            prod_obj = {}
+        breakdown = prod_obj.get("breakdown") if isinstance(prod_obj.get("breakdown"), dict) else {}
+
+        active_incident: Optional[Dict[str, Any]] = None
+        active_candidates: List[Tuple[str, Dict[str, Any]]] = []
+        for inc in status_obj.get("health_incidents") or []:
+            if not isinstance(inc, dict):
+                continue
+            if inc.get("end_date"):
+                continue
+            updates = [u for u in (inc.get("incident_updates") or []) if isinstance(u, dict)]
+            latest_upd: Dict[str, Any] = {}
+            if updates:
+                if any(u.get("updated_date") for u in updates):
+                    latest_upd = max(updates, key=lambda u: str(u.get("updated_date") or ""))
+                else:
+                    latest_upd = updates[-1]
+            inc_status = str(latest_upd.get("status") or "").strip().upper()
+            if inc_status == "RESOLVED":
+                continue
+            sort_key = str(latest_upd.get("updated_date") or inc.get("start_date") or "")
+            active_candidates.append(
+                (
+                    sort_key,
+                    {
+                        "title": (inc.get("title") or "").strip() or None,
+                        "start_date": (inc.get("start_date") or "").strip() or None,
+                        "status": inc_status or None,
+                        "description": (latest_upd.get("description") or "").strip() or None,
+                        "updated_date": (latest_upd.get("updated_date") or "").strip() or None,
+                    },
+                )
+            )
+        if active_candidates:
+            active_candidates.sort(key=lambda pair: pair[0], reverse=True)
+            active_incident = active_candidates[0][1]
+
+        return {
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "oauth": bool(inst["oauth"]) if inst.get("oauth") is not None else None,
+            "connection_availability": (inst.get("connection_availability") or "").strip() or None,
+            "product_status": (prod_obj.get("status") or "").strip().upper() or None,
+            "last_status_change": (prod_obj.get("last_status_change") or "").strip() or None,
+            "success": float(breakdown["success"]) if breakdown.get("success") is not None else None,
+            "error_plaid": float(breakdown["error_plaid"]) if breakdown.get("error_plaid") is not None else None,
+            "error_institution": (
+                float(breakdown["error_institution"]) if breakdown.get("error_institution") is not None else None
+            ),
+            "refresh_interval": (breakdown.get("refresh_interval") or "").strip().upper() or None,
+            "active_incident": active_incident,
         }
 
     def fetch_free_accounts(self, access_token: str) -> List[NormalizedAccount]:
@@ -675,13 +837,32 @@ class PlaidProvider(SyncProvider):
             raw_payload=json.dumps(ptx, ensure_ascii=False),
         )
 
+    def _maybe_fetch_institution_status(
+        self,
+        plaid_institution_id: Optional[str],
+        product_scope: str,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        if not plaid_institution_id:
+            return None, False
+        try:
+            inst_status = self.fetch_institution_status(plaid_institution_id, product_scope=product_scope)
+            return inst_status, inst_status is not None
+        except PlaidBillingGuardrailError:
+            raise
+        except Exception as exc:
+            logger.debug("Could not fetch institution status for %s: %s", plaid_institution_id, exc)
+            return None, False
+
     def sync_institution(
         self,
         decrypted_credential: str,
         sync_cursor: Optional[str] = None,
         product_scope: str = "transactions",
         expected_account_ids: Optional[List[str]] = None,
+        plaid_institution_id: Optional[str] = None,
     ) -> ProviderSyncResult:
+        resolved_inst_id: Optional[str] = (plaid_institution_id or "").strip() or None
+        resolved_update_type: Optional[str] = None
         try:
             if product_scope == "investments":
                 item_status: Dict[str, Optional[str]] = {}
@@ -689,10 +870,18 @@ class PlaidProvider(SyncProvider):
                 try:
                     item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
                     item_status_fetched = True
+                    resolved_inst_id = item_status.get("plaid_institution_id") or resolved_inst_id
+                    resolved_update_type = item_status.get("plaid_update_type")
                 except PlaidBillingGuardrailError:
                     raise
                 except Exception:
                     item_status = {}
+                institution_status: Optional[Dict[str, Any]] = None
+                institution_status_fetched = False
+                if item_status_fetched and resolved_inst_id and _should_fetch_institution_status(item_status):
+                    institution_status, institution_status_fetched = self._maybe_fetch_institution_status(
+                        resolved_inst_id, product_scope
+                    )
                 accounts, holdings = self.fetch_investment_holdings(decrypted_credential)
                 return ProviderSyncResult(
                     accounts=accounts,
@@ -708,6 +897,13 @@ class PlaidProvider(SyncProvider):
                     last_error_code=item_status.get("last_error_code"),
                     last_error_message=item_status.get("last_error_message"),
                     item_status_fetched=item_status_fetched,
+                    plaid_institution_id=resolved_inst_id,
+                    plaid_update_type=resolved_update_type,
+                    last_error_type=item_status.get("last_error_type"),
+                    last_error_reason=item_status.get("last_error_reason"),
+                    last_suggested_action=item_status.get("last_suggested_action"),
+                    institution_status=institution_status,
+                    institution_status_fetched=institution_status_fetched,
                 )
 
             # Incremental cursor loop via /transactions/sync — collect response.accounts on EVERY page.
@@ -796,10 +992,19 @@ class PlaidProvider(SyncProvider):
             try:
                 item_status = self.fetch_item_status(decrypted_credential, product_scope=product_scope)
                 item_status_fetched = True
+                resolved_inst_id = item_status.get("plaid_institution_id") or resolved_inst_id
+                resolved_update_type = item_status.get("plaid_update_type")
             except PlaidBillingGuardrailError:
                 raise
             except Exception:
                 item_status = {}
+
+            institution_status = None
+            institution_status_fetched = False
+            if item_status_fetched and resolved_inst_id and _should_fetch_institution_status(item_status):
+                institution_status, institution_status_fetched = self._maybe_fetch_institution_status(
+                    resolved_inst_id, product_scope
+                )
 
             return ProviderSyncResult(
                 accounts=list(accounts_by_id.values()),
@@ -814,18 +1019,38 @@ class PlaidProvider(SyncProvider):
                 last_error_code=item_status.get("last_error_code"),
                 last_error_message=item_status.get("last_error_message"),
                 item_status_fetched=item_status_fetched,
+                plaid_institution_id=resolved_inst_id,
+                plaid_update_type=resolved_update_type,
+                last_error_type=item_status.get("last_error_type"),
+                last_error_reason=item_status.get("last_error_reason"),
+                last_suggested_action=item_status.get("last_suggested_action"),
+                institution_status=institution_status,
+                institution_status_fetched=institution_status_fetched,
                 accounts_from_sync=accounts_from_sync,
                 accounts_from_get=accounts_from_get,
                 sync_pages=sync_pages,
             )
         except PlaidApiError as exc:
             status = "needs_reauth" if exc.error_code in REAUTH_ERROR_CODES else "error"
+            institution_status = None
+            institution_status_fetched = False
+            if resolved_inst_id and (exc.error_code or "").strip().upper() in _INSTITUTION_STATUS_ERROR_CODES:
+                institution_status, institution_status_fetched = self._maybe_fetch_institution_status(
+                    resolved_inst_id, product_scope
+                )
             return ProviderSyncResult(
                 status=status,
                 error_message=f"{exc.error_code + ': ' if exc.error_code else ''}{exc}",
                 next_cursor=sync_cursor,
                 last_error_code=exc.error_code,
                 last_error_message=str(exc),
+                last_error_type=exc.error_type,
+                last_error_reason=exc.error_code_reason,
+                last_suggested_action=exc.suggested_action,
+                plaid_institution_id=resolved_inst_id,
+                plaid_update_type=resolved_update_type,
+                institution_status=institution_status,
+                institution_status_fetched=institution_status_fetched,
             )
         except PlaidBillingGuardrailError:
             raise

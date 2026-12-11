@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import sqlite3
 import sys
@@ -17,7 +18,12 @@ from .dedup_service import (
     merchants_similar,
 )
 from .providers.base import NormalizedTransaction, SyncProvider
-from .providers.plaid_provider import PlaidProvider, extract_plaid_tx_metadata
+from .providers.plaid_provider import (
+    REAUTH_ERROR_CODES,
+    PlaidProvider,
+    _parse_plaid_iso_utc,
+    extract_plaid_tx_metadata,
+)
 from .rules import evaluate_transaction_enrichment
 from .smart_enrichment import (
     build_learned_merchant_map,
@@ -1542,6 +1548,7 @@ def _sync_single_institution_locked(
             sync_cursor=effective_cursor,
             product_scope=inst.get("product_scope") or "transactions",
             expected_account_ids=active_external_account_ids or None,
+            plaid_institution_id=inst.get("plaid_institution_id"),
         )
     else:
         res = sync_provider.sync_institution(
@@ -1553,13 +1560,45 @@ def _sync_single_institution_locked(
     if res.status != "ok":
         err_code = getattr(res, "last_error_code", None)
         err_msg = getattr(res, "last_error_message", None) or res.error_message
+        err_type = getattr(res, "last_error_type", None)
+        err_reason = getattr(res, "last_error_reason", None)
+        err_action = getattr(res, "last_suggested_action", None)
+        res_inst_id = getattr(res, "plaid_institution_id", None)
+        res_update_type = getattr(res, "plaid_update_type", None)
+        inst_status_fetched = bool(getattr(res, "institution_status_fetched", False))
+        inst_status_payload = getattr(res, "institution_status", None)
+        if inst_status_fetched:
+            inst_status_json = json.dumps(inst_status_payload) if inst_status_payload else None
+        else:
+            inst_status_json = inst.get("plaid_institution_status_json")
         conn.execute(
             """
             UPDATE institutions
-            SET status = ?, last_error = ?, last_error_code = ?, last_error_message = ?
+            SET status = ?,
+                last_error = ?,
+                last_error_code = ?,
+                last_error_message = ?,
+                last_error_type = ?,
+                last_error_reason = ?,
+                last_suggested_action = ?,
+                plaid_institution_id = COALESCE(plaid_institution_id, ?),
+                plaid_update_type = COALESCE(?, plaid_update_type),
+                plaid_institution_status_json = ?
             WHERE id = ?
             """,
-            (res.status, res.error_message, err_code, err_msg, institution_id),
+            (
+                res.status,
+                res.error_message,
+                err_code,
+                err_msg,
+                err_type,
+                err_reason,
+                err_action,
+                res_inst_id,
+                res_update_type,
+                inst_status_json,
+                institution_id,
+            ),
         )
         conn.execute(
             """
@@ -1575,6 +1614,9 @@ def _sync_single_institution_locked(
             "error": res.error_message,
             "last_error_code": err_code,
             "last_error_message": err_msg,
+            "last_error_type": err_type,
+            "last_error_reason": err_reason,
+            "last_suggested_action": err_action,
         }
 
     # Persist accounts, balances, transactions, holdings, and cursor atomically
@@ -2034,16 +2076,33 @@ def _sync_single_institution_locked(
 
         item_err_code = getattr(res, "last_error_code", None)
         item_err_msg = getattr(res, "last_error_message", None)
+        item_err_type = getattr(res, "last_error_type", None)
+        item_err_reason = getattr(res, "last_error_reason", None)
+        item_suggested_action = getattr(res, "last_suggested_action", None)
+        item_plaid_inst_id = getattr(res, "plaid_institution_id", None)
+        item_update_type = getattr(res, "plaid_update_type", None)
         item_status_fetched = bool(getattr(res, "item_status_fetched", False))
+        inst_status_fetched = bool(getattr(res, "institution_status_fetched", False))
+        inst_status_payload = getattr(res, "institution_status", None)
+
+        last_ok_dt = _parse_plaid_iso_utc(res.plaid_last_update_at)
+        last_fail_dt = _parse_plaid_iso_utc(res.plaid_last_failed_at)
+        fail_is_newer = last_fail_dt is not None and (last_ok_dt is None or last_fail_dt > last_ok_dt)
+        is_stale_48h = (
+            last_ok_dt is not None
+            and (datetime.now(timezone.utc) - last_ok_dt).total_seconds() > 48 * 3600
+        )
+
+        if inst_status_fetched:
+            inst_status_json = json.dumps(inst_status_payload) if inst_status_payload else None
+        elif item_status_fetched and item_err_code is None and not fail_is_newer and not is_stale_48h:
+            inst_status_json = None
+        else:
+            inst_status_json = inst.get("plaid_institution_status_json")
+
         next_inst_status = (
             "needs_reauth"
-            if item_err_code in (
-                "ITEM_LOGIN_REQUIRED",
-                "PENDING_EXPIRATION",
-                "PENDING_DISCONNECT",
-                "USER_PERMISSION_REVOKED",
-                "USER_SETUP_REQUIRED",
-            )
+            if item_err_code in REAUTH_ERROR_CODES
             else "ok"
         )
         if item_status_fetched:
@@ -2055,10 +2114,16 @@ def _sync_single_institution_locked(
                     last_error = ?,
                     last_error_code = ?,
                     last_error_message = ?,
+                    last_error_type = ?,
+                    last_error_reason = ?,
+                    last_suggested_action = ?,
                     last_synced_at = ?,
+                    plaid_institution_id = COALESCE(plaid_institution_id, ?),
+                    plaid_update_type = ?,
                     plaid_last_update_at = ?,
                     plaid_last_failed_at = ?,
-                    consent_expiration_time = ?
+                    consent_expiration_time = ?,
+                    plaid_institution_status_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -2067,10 +2132,16 @@ def _sync_single_institution_locked(
                     item_err_msg if next_inst_status != "ok" else None,
                     item_err_code,
                     item_err_msg,
+                    item_err_type,
+                    item_err_reason,
+                    item_suggested_action,
                     finished,
+                    item_plaid_inst_id,
+                    item_update_type,
                     res.plaid_last_update_at,
                     res.plaid_last_failed_at,
                     res.consent_expiration_time,
+                    inst_status_json,
                     institution_id,
                 ),
             )
@@ -2083,10 +2154,16 @@ def _sync_single_institution_locked(
                     last_error = ?,
                     last_error_code = ?,
                     last_error_message = ?,
+                    last_error_type = ?,
+                    last_error_reason = ?,
+                    last_suggested_action = ?,
                     last_synced_at = ?,
+                    plaid_institution_id = COALESCE(plaid_institution_id, ?),
+                    plaid_update_type = COALESCE(?, plaid_update_type),
                     plaid_last_update_at = COALESCE(?, plaid_last_update_at),
                     plaid_last_failed_at = COALESCE(?, plaid_last_failed_at),
-                    consent_expiration_time = COALESCE(?, consent_expiration_time)
+                    consent_expiration_time = COALESCE(?, consent_expiration_time),
+                    plaid_institution_status_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -2095,10 +2172,16 @@ def _sync_single_institution_locked(
                     item_err_msg if next_inst_status != "ok" else None,
                     item_err_code,
                     item_err_msg,
+                    item_err_type,
+                    item_err_reason,
+                    item_suggested_action,
                     finished,
+                    item_plaid_inst_id,
+                    item_update_type,
                     res.plaid_last_update_at,
                     res.plaid_last_failed_at,
                     res.consent_expiration_time,
+                    inst_status_json,
                     institution_id,
                 ),
             )
@@ -2214,11 +2297,15 @@ def _sync_single_institution_locked(
         "balance_updated_at": balance_updated_at if balances_written else None,
         "holdings_written": holdings_written,
         "last_synced_at": finished,
+        "plaid_update_type": item_update_type,
         "plaid_last_update_at": res.plaid_last_update_at,
         "plaid_last_failed_at": res.plaid_last_failed_at,
         "consent_expiration_time": res.consent_expiration_time,
         "last_error_code": item_err_code,
         "last_error_message": item_err_msg,
+        "last_error_type": item_err_type,
+        "last_error_reason": item_err_reason,
+        "last_suggested_action": item_suggested_action,
     }
 
 

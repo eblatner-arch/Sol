@@ -62,6 +62,13 @@ class ProviderSyncResult:
     last_error_code: Optional[str] = None
     last_error_message: Optional[str] = None
     item_status_fetched: bool = False
+    plaid_institution_id: Optional[str] = None
+    plaid_update_type: Optional[str] = None
+    last_error_type: Optional[str] = None
+    last_error_reason: Optional[str] = None
+    last_suggested_action: Optional[str] = None
+    institution_status: Optional[Dict[str, Any]] = None
+    institution_status_fetched: bool = False
     accounts_from_sync: int = 0
     accounts_from_get: int = 0
     sync_pages: int = 0

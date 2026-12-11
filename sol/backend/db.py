@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS institutions (
     plaid_last_update_at TEXT,
     plaid_last_failed_at TEXT,
     consent_expiration_time TEXT,
+    plaid_update_type TEXT,
+    last_error_type TEXT,
+    last_error_reason TEXT,
+    last_suggested_action TEXT,
+    plaid_institution_status_json TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -528,6 +533,11 @@ def init_db(db_path: Optional[str] = None) -> None:
         _ensure_column(conn, "institutions", "consent_expiration_time", "TEXT")
         _ensure_column(conn, "institutions", "last_error_code", "TEXT")
         _ensure_column(conn, "institutions", "last_error_message", "TEXT")
+        _ensure_column(conn, "institutions", "plaid_update_type", "TEXT")
+        _ensure_column(conn, "institutions", "last_error_type", "TEXT")
+        _ensure_column(conn, "institutions", "last_error_reason", "TEXT")
+        _ensure_column(conn, "institutions", "last_suggested_action", "TEXT")
+        _ensure_column(conn, "institutions", "plaid_institution_status_json", "TEXT")
         _ensure_column(conn, "accounts", "official_name", "TEXT")
         _ensure_column(conn, "accounts", "mask", "TEXT")
         _ensure_column(conn, "accounts", "owner", "TEXT DEFAULT 'Joint'")

@@ -294,8 +294,20 @@ export default function SettingsView({
           }
           try {
             if (updateInstitutionId) {
-              await api.completeReauthSync(updateInstitutionId);
-              if (info?.elapsedMs && info.elapsedMs < 1500) {
+              const syncRes = await api.completeReauthSync(updateInstitutionId);
+              const syncOkMs = syncRes?.plaid_last_update_at
+                ? new Date(syncRes.plaid_last_update_at).getTime()
+                : NaN;
+              const syncFailMs = syncRes?.plaid_last_failed_at
+                ? new Date(syncRes.plaid_last_failed_at).getTime()
+                : NaN;
+              const stillPendingRefresh =
+                !syncRes?.last_error_code &&
+                !Number.isNaN(syncFailMs) &&
+                (Number.isNaN(syncOkMs) || syncFailMs > syncOkMs);
+              if (stillPendingRefresh) {
+                notify('Connection verified with Plaid · background bank refresh runs asynchronously');
+              } else if (info?.elapsedMs && info.elapsedMs < 1500) {
                 notify('Plaid verified this connection is already healthy (no re-login needed) · synced');
               } else {
                 notify('Reconnected via Update Mode & synced');
@@ -1119,6 +1131,21 @@ export default function SettingsView({
                         : health.state === 'action_required'
                           ? 'badge-danger'
                           : 'badge-neutral';
+                    const reasonText = health.reason || '';
+                    const showErrorCode = Boolean(inst.last_error_code && !reasonText.includes(inst.last_error_code));
+                    const instStat = inst.plaid_institution_status;
+                    const instFeedNote =
+                      instStat &&
+                      health.mode !== 'bank_outage' &&
+                      health.mode !== 'plaid_issue' &&
+                      (['DEGRADED', 'DOWN'].includes(instStat.product_status) ||
+                        ['DELAYED', 'STOPPED'].includes(instStat.refresh_interval))
+                        ? `Bank feed ${String(
+                            ['DEGRADED', 'DOWN'].includes(instStat.product_status)
+                              ? instStat.product_status
+                              : instStat.refresh_interval
+                          ).toLowerCase()}`
+                        : null;
                     return (
                       <div key={inst.id} className="institution-row">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: '1 1 220px', minWidth: 0 }}>
@@ -1129,6 +1156,9 @@ export default function SettingsView({
                               <span className={`badge ${badgeClass}`} style={badgeStyle}>
                                 {health.label}
                               </span>
+                              {inst.plaid_update_type === 'user_present_required' && health.mode !== 'manual_2fa' && (
+                                <span className="badge badge-neutral">2FA on refresh</span>
+                              )}
                               {consentBadge && (
                                 <span
                                   className={`badge ${consentBadge.urgent ? 'badge-danger' : 'badge-neutral'}`}
@@ -1156,21 +1186,32 @@ export default function SettingsView({
                                   {' '}· Last failed: <span className="mono" style={{ fontSize: 11.5 }}>{lastFailedPretty}</span>
                                 </span>
                               )}
-                              {health.state === 'failing' && !failIsNewer && (
-                                <span style={{ color: '#d97706', fontWeight: 600 }}> · Stale (&gt;48h)</span>
-                              )}
-                              {health.state === 'action_required' && (inst.last_error_code || health.reason) && (
-                                <span style={{ color: 'var(--accent-danger)', fontWeight: 600 }}>
-                                  {' '}· {inst.last_error_code ? `Error: ${inst.last_error_code}` : health.reason}
-                                </span>
-                              )}
                             </div>
+                            {health.state !== 'healthy' && (reasonText || health.action_hint || showErrorCode || instFeedNote) && (
+                              <div style={{ fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
+                                <span
+                                  style={{
+                                    color: health.state === 'action_required' ? 'var(--accent-danger)' : '#d97706',
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {reasonText || health.label}
+                                  {showErrorCode ? ` (${inst.last_error_code})` : ''}
+                                </span>
+                                {instFeedNote && (
+                                  <span style={{ color: '#d97706', fontWeight: 600 }}> · {instFeedNote}</span>
+                                )}
+                                {health.action_hint && (
+                                  <span style={{ color: 'var(--ink-secondary)' }}> · {health.action_hint}</span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
                           <button
                             type="button"
-                            className={`btn btn-sm ${health.state === 'action_required' ? 'btn-danger' : ''}`}
+                            className={`btn btn-sm ${health.state === 'action_required' && health.needs_reconnect !== false ? 'btn-danger' : ''}`}
                             disabled={Boolean(reconnectingKey)}
                             title="Re-authenticate via Plaid Update Mode"
                             onClick={() =>
