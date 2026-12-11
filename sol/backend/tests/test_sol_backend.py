@@ -255,7 +255,7 @@ def test_plaid_strict_billing_guardrails_and_sync_lifecycle(temp_db: str):
     1. Forbidden paid endpoints (/accounts/balance/get, /transactions/refresh, /investments/refresh, /item/remove)
        and forbidden products (auth, identity, liabilities, recurring_transactions) raise PlaidBillingGuardrailError.
     2. Credential encryption round-trip works cleanly.
-    3. Duplicate institution guard prevents burning a second Plaid Trial Item slot.
+    3. Linking a second login at the same bank (v1.36.24) succeeds cleanly as a separate institution.
     4. Plaid /transactions/sync flips signs, preserves pending-to-posted overrides, and flips credit card balances.
     5. Monthly sync_cadence catch-up logic catches up on day >= sync_day when last_written_month != YYYY-MM.
     """
@@ -281,8 +281,12 @@ def test_plaid_strict_billing_guardrails_and_sync_lifecycle(temp_db: str):
         if path == "/link/token/create":
             return httpx.Response(200, json={"link_token": "link-sandbox-123", "expiration": "2026-11-29T00:00:00Z"})
         if path == "/item/public_token/exchange":
+            if body.get("public_token") == "public-sandbox-token-2":
+                return httpx.Response(200, json={"access_token": "access-sandbox-chase-2", "item_id": "item_chase_2"})
             return httpx.Response(200, json={"access_token": "access-sandbox-chase", "item_id": "item_chase_1"})
         if path == "/accounts/get":
+            if body.get("access_token") == "access-sandbox-chase-2":
+                return httpx.Response(200, json={"accounts": []})
             return httpx.Response(
                 200,
                 json={
@@ -307,6 +311,11 @@ def test_plaid_strict_billing_guardrails_and_sync_lifecycle(temp_db: str):
                 },
             )
         if path == "/transactions/sync":
+            if body.get("access_token") == "access-sandbox-chase-2":
+                return httpx.Response(
+                    200,
+                    json={"added": [], "modified": [], "removed": [], "next_cursor": "cursor_2", "has_more": False},
+                )
             cursor = body.get("cursor")
             if not cursor:
                 return httpx.Response(
@@ -382,16 +391,17 @@ def test_plaid_strict_billing_guardrails_and_sync_lifecycle(temp_db: str):
         )
         inst_id = linked["institution_id"]
 
-        # 3. Duplicate institution link MUST be blocked to protect 10-Item Trial cap!
-        with pytest.raises(ValueError, match="already linked"):
-            link_plaid_institution(
-                conn,
-                public_token="public-sandbox-token-2",
-                institution_name="Chase",
-                plaid_institution_id="ins_3",
-                product_scope="transactions",
-                provider=plaid,
-            )
+        # 3. Second login at the same bank succeeds as a distinct institution (v1.36.24 multi-login support)
+        linked2 = link_plaid_institution(
+            conn,
+            public_token="public-sandbox-token-2",
+            institution_name="Chase",
+            plaid_institution_id="ins_3",
+            product_scope="transactions",
+            provider=plaid,
+        )
+        assert linked2["institution_id"] != inst_id
+        assert linked2["item_id"] == "item_chase_2"
 
         # Verify balances normalized (Checking +4200.50, Credit Card -850.25!)
         bals = {
@@ -3832,7 +3842,7 @@ def test_plaid_production_redirect_uri_unlimited_and_disconnect(tmp_path: Path, 
     1. `plaid_redirect_uri` is passed into `/link/token/create`.
     2. `plaid_trial_item_cap = 0` enables Unlimited Production mode (`unlimited=True`) and allows
        `disconnect_plaid_institution` to call Plaid `/item/remove` while preserving accounts as manual.
-    3. When `plaid_trial_item_cap > 0` (Trial mode), `remove_item()` remains blocked.
+    3. Direct `_post("/item/remove", ...)` without `allow_item_remove=True` stays blocked by `PlaidBillingGuardrailError`.
     """
     from sol.backend.sync_service import disconnect_plaid_institution, get_plaid_trial_slot_status
 
@@ -3875,20 +3885,9 @@ def test_plaid_production_redirect_uri_unlimited_and_disconnect(tmp_path: Path, 
     assert lt["redirect_uri"] == "https://budget.example.com/"
     assert captured["link_body"]["redirect_uri"] == "https://budget.example.com/"
 
-    # Trial settings still hard-block remove_item
-    trial_settings = Settings(
-        database_path=db_file,
-        secret_key_path=key_file,
-        plaid_client_id="prod_id",
-        plaid_secret="prod_secret",
-        plaid_env="production",
-        sync_enabled=True,
-        sync_hour=3,
-        sync_minute=17,
-        plaid_trial_item_cap=10,
-    )
+    # Direct /item/remove via _post (without explicit allow_item_remove=True) stays blocked
     with pytest.raises(PlaidBillingGuardrailError):
-        PlaidProvider(settings=trial_settings, http_client=mock_client).remove_item("access-prod-1")
+        plaid._post("/item/remove", {"access_token": "access-prod-1"})
 
     with get_db(db_file) as conn:
         slots = get_plaid_trial_slot_status(conn)
@@ -6427,6 +6426,12 @@ def test_plaid_3tier_health_and_classic_update_mode_link_token(
         now=now,
     )["state"] == "healthy"
 
+    live_now = datetime.now(timezone.utc)
+    t_old_ok = (live_now - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_fail_1 = (live_now - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_fail_2 = (live_now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_rec_ok = (live_now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     phase = {"step": "failing"}
     seen_link_payloads: List[Dict[str, Any]] = []
     seen_paths: List[str] = []
@@ -6465,8 +6470,8 @@ def test_plaid_3tier_health_and_classic_update_mode_link_token(
                         "item": {"item_id": "item_aaa_1", "error": None, "consent_expiration_time": None},
                         "status": {
                             "transactions": {
-                                "last_successful_update": "2026-12-01T05:00:00Z",
-                                "last_failed_update": "2026-12-02T12:00:00Z",
+                                "last_successful_update": t_old_ok,
+                                "last_failed_update": t_fail_1,
                             }
                         },
                     },
@@ -6486,8 +6491,8 @@ def test_plaid_3tier_health_and_classic_update_mode_link_token(
                         },
                         "status": {
                             "transactions": {
-                                "last_successful_update": "2026-12-01T05:00:00Z",
-                                "last_failed_update": "2026-12-02T14:00:00Z",
+                                "last_successful_update": t_old_ok,
+                                "last_failed_update": t_fail_2,
                             }
                         },
                     },
@@ -6498,8 +6503,8 @@ def test_plaid_3tier_health_and_classic_update_mode_link_token(
                     "item": {"item_id": "item_aaa_1", "error": None, "consent_expiration_time": None},
                     "status": {
                         "transactions": {
-                            "last_successful_update": "2026-12-02T15:30:00Z",
-                            "last_failed_update": "2026-12-02T14:00:00Z",
+                            "last_successful_update": t_rec_ok,
+                            "last_failed_update": t_fail_2,
                         }
                     },
                 },
@@ -6544,7 +6549,7 @@ def test_plaid_3tier_health_and_classic_update_mode_link_token(
         # 1. Failing state from /item/get (last_failed_update > last_successful_update)
         sync_single_institution(conn, inst_id, provider=plaid, today=date(2026, 12, 2), force_write=True)
         h1 = _get_sync_health(conn)["institutions"][0]
-        assert h1["plaid_last_failed_at"] == "2026-12-02T12:00:00Z"
+        assert h1["plaid_last_failed_at"] == t_fail_1
         assert h1["last_error_code"] is None
         assert h1["health"]["state"] == "failing"
 
