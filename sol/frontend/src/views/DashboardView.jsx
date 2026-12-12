@@ -94,7 +94,7 @@ export default function DashboardView({
               disabled={seeding}
               onClick={onSeedDemo}
             >
-              {seeding ? 'Loading Sample Data…' : '✨ Load Demo Household Data'}
+              {seeding ? 'Loading Sample Data…' : 'Load Demo Household Data'}
             </button>
             <button
               id="btn-goto-checkin"

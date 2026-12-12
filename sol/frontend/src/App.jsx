@@ -163,7 +163,7 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     const metaThemeColor = document.querySelector('meta[name="theme-color"]');
     if (metaThemeColor) {
-      metaThemeColor.setAttribute('content', theme === 'dark' ? '#0b0e14' : '#faf7f2');
+      metaThemeColor.setAttribute('content', theme === 'dark' ? '#121417' : '#f5f2eb');
     }
     try {
       localStorage.setItem('sol-theme', theme);
@@ -656,7 +656,13 @@ export default function App() {
       <>
         <div className="brand-lockup">
           <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-            <img src="./icon-192.png" alt="Sol icon" className="brand-icon" />
+            <span className="brand-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                <path d="M5 14.5a7 7 0 0114 0" stroke="var(--accent-sol)" strokeWidth="2.1" strokeLinecap="round" />
+                <path d="M3 17.5h18" stroke="var(--ink-primary)" strokeWidth="1.7" strokeLinecap="round" />
+                <path d="M6.5 20.5h11" stroke="var(--ink-muted)" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            </span>
             <div>
               <div className="brand-title">Sol</div>
               <div className="brand-subtitle">Household Finance</div>

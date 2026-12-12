@@ -3,28 +3,28 @@ version: alpha
 name: Sol Household Finance
 description: Calm, high-clarity consumer household budget and ledger interface with warm light paper surfaces, layered charcoal dark mode, tabular financial numerals, and mobile-first touch sheets.
 colors:
-  bg-canvas: "hsl(36, 18%, 96.5%)"
+  bg-canvas: "#f5f2eb"
   bg-paper: "#ffffff"
-  bg-subtle: "hsl(36, 14%, 93.2%)"
-  bg-hover: "hsl(36, 12%, 89.5%)"
-  bg-sidebar: "#ffffff"
-  border-hairline: "rgba(15, 23, 42, 0.075)"
-  border-strong: "rgba(15, 23, 42, 0.16)"
-  ink-primary: "#111827"
-  ink-secondary: "#525d70"
-  ink-muted: "#8490a3"
-  accent-sol: "#e85a2a"
-  accent-sol-hover: "#d44c1f"
-  accent-sol-soft: "rgba(232, 90, 42, 0.11)"
-  accent-income: "#109464"
-  accent-income-soft: "rgba(16, 148, 100, 0.12)"
-  accent-flex: "#0b84cc"
-  accent-flex-soft: "rgba(11, 132, 204, 0.12)"
-  accent-fixed: "#d98212"
-  accent-fixed-soft: "rgba(217, 130, 18, 0.13)"
-  accent-danger: "#dc3a34"
-  accent-danger-soft: "rgba(220, 58, 52, 0.11)"
-  status-warning: "#d98212"
+  bg-subtle: "#eae5da"
+  bg-hover: "#e1dbd0"
+  bg-sidebar: "#ede9df"
+  border-hairline: "rgba(27, 29, 32, 0.08)"
+  border-strong: "rgba(27, 29, 32, 0.16)"
+  ink-primary: "#1b1d20"
+  ink-secondary: "#565b64"
+  ink-muted: "#767b85"
+  accent-sol: "#c9522b"
+  accent-sol-hover: "#b34522"
+  accent-sol-soft: "rgba(201, 82, 43, 0.11)"
+  accent-income: "#247a57"
+  accent-income-soft: "rgba(36, 122, 87, 0.11)"
+  accent-flex: "#246fa1"
+  accent-flex-soft: "rgba(36, 111, 161, 0.11)"
+  accent-fixed: "#be7416"
+  accent-fixed-soft: "rgba(190, 116, 22, 0.12)"
+  accent-danger: "#c43b35"
+  accent-danger-soft: "rgba(196, 59, 53, 0.11)"
+  status-warning: "#be7416"
 typography:
   sans:
     fontFamily: Plus Jakarta Sans
@@ -37,7 +37,7 @@ typography:
   page-heading:
     fontFamily: Plus Jakarta Sans
     fontSize: 20px
-    fontWeight: 800
+    fontWeight: 700
     lineHeight: 1.15
     letterSpacing: -0.025em
   panel-title:
@@ -48,7 +48,7 @@ typography:
   kpi-value:
     fontFamily: Plus Jakarta Sans
     fontSize: 22px
-    fontWeight: 800
+    fontWeight: 700
     letterSpacing: -0.03em
   kpi-label:
     fontFamily: Plus Jakarta Sans
@@ -56,9 +56,9 @@ typography:
     fontWeight: 700
     letterSpacing: 0.055em
 rounded:
-  sm: 11px
-  md: 18px
-  lg: 24px
+  sm: 10px
+  md: 14px
+  lg: 20px
 ---
 
 ## Overview
@@ -78,28 +78,28 @@ The application defaults to Light mode and switches to Dark mode via `[data-them
 
 | Token | Light (Default) | Dark (`[data-theme="dark"]`) |
 | --- | --- | --- |
-| `bg-canvas` | `hsl(36, 18%, 96.5%)` | `#0b0e14` |
-| `bg-paper` | `#ffffff` | `#131720` |
-| `bg-subtle` | `hsl(36, 14%, 93.2%)` | `#1b212d` |
-| `bg-hover` | `hsl(36, 12%, 89.5%)` | `#242c3b` |
-| `bg-sidebar` | `#ffffff` | `#10141c` |
-| `border-hairline` | `rgba(15, 23, 42, 0.075)` | `rgba(255, 255, 255, 0.075)` |
-| `border-strong` | `rgba(15, 23, 42, 0.16)` | `rgba(255, 255, 255, 0.16)` |
-| `ink-primary` | `#111827` | `#f3f5f8` |
-| `ink-secondary` | `#525d70` | `#9aa4b5` |
-| `ink-muted` | `#8490a3` | `#697487` |
-| `accent-sol` | `#e85a2a` | `#f26c3d` |
-| `accent-sol-hover` | `#d44c1f` | `#ff7f52` |
-| `accent-sol-soft` | `rgba(232, 90, 42, 0.11)` | `rgba(242, 108, 61, 0.15)` |
-| `accent-income` | `#109464` | `#26c289` |
-| `accent-income-soft` | `rgba(16, 148, 100, 0.12)` | `rgba(38, 194, 137, 0.15)` |
-| `accent-flex` | `#0b84cc` | `#38a8f5` |
-| `accent-flex-soft` | `rgba(11, 132, 204, 0.12)` | `rgba(56, 168, 245, 0.15)` |
-| `accent-fixed` | `#d98212` | `#f2a52c` |
-| `accent-fixed-soft` | `rgba(217, 130, 18, 0.13)` | `rgba(242, 165, 44, 0.15)` |
-| `accent-danger` | `#dc3a34` | `#f25f59` |
-| `accent-danger-soft` | `rgba(220, 58, 52, 0.11)` | `rgba(242, 95, 89, 0.16)` |
-| `status-warning` | `#d98212` | `#f2a52c` |
+| `bg-canvas` | `#f5f2eb` | `#121417` |
+| `bg-paper` | `#ffffff` | `#1b1e24` |
+| `bg-subtle` | `#eae5da` | `#242830` |
+| `bg-hover` | `#e1dbd0` | `#2e333d` |
+| `bg-sidebar` | `#ede9df` | `#16181c` |
+| `border-hairline` | `rgba(27, 29, 32, 0.08)` | `rgba(242, 243, 245, 0.08)` |
+| `border-strong` | `rgba(27, 29, 32, 0.16)` | `rgba(242, 243, 245, 0.18)` |
+| `ink-primary` | `#1b1d20` | `#f2f3f5` |
+| `ink-secondary` | `#565b64` | `#a6acb6` |
+| `ink-muted` | `#767b85` | `#7d8490` |
+| `accent-sol` | `#c9522b` | `#de6841` |
+| `accent-sol-hover` | `#b34522` | `#ea7a55` |
+| `accent-sol-soft` | `rgba(201, 82, 43, 0.11)` | `rgba(222, 104, 65, 0.16)` |
+| `accent-income` | `#247a57` | `#38bd86` |
+| `accent-income-soft` | `rgba(36, 122, 87, 0.11)` | `rgba(56, 189, 134, 0.15)` |
+| `accent-flex` | `#246fa1` | `#4da4dc` |
+| `accent-flex-soft` | `rgba(36, 111, 161, 0.11)` | `rgba(77, 164, 220, 0.15)` |
+| `accent-fixed` | `#be7416` | `#e29b35` |
+| `accent-fixed-soft` | `rgba(190, 116, 22, 0.12)` | `rgba(226, 155, 53, 0.15)` |
+| `accent-danger` | `#c43b35` | `#e3645e` |
+| `accent-danger-soft` | `rgba(196, 59, 53, 0.11)` | `rgba(227, 100, 94, 0.15)` |
+| `status-warning` | `#be7416` | `#e29b35` |
 
 ## Typography
 
@@ -120,7 +120,7 @@ The application defaults to Light mode and switches to Dark mode via `[data-them
 
 ## Shapes
 
-- Apply `rounded.sm` (`11px`) to form inputs and nested alert cards, `rounded.md` (`18px`) to panels and KPI cards, `rounded.lg` (`24px`) to centered desktop modals, and full pills (`999px`) to filter chips, badges, search inputs, and icon buttons.
+- Apply `rounded.sm` (`10px`) to form inputs and nested alert cards, `rounded.md` (`14px`) to panels and KPI cards, `rounded.lg` (`20px`) to centered desktop modals, and full pills (`999px`) to filter chips, badges, search inputs, and icon buttons.
 - On mobile viewports (`<= 780px`), anchor `SheetModal` to the bottom edge with square bottom corners (`border-bottom-left-radius: 0`, `border-bottom-right-radius: 0`) and a top grab handle.
 
 ## Components

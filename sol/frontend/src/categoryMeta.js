@@ -1,21 +1,21 @@
 const GROUP_STYLES = {
-  food: { icon: '🍽️', color: '#ea580c', tint: 'rgba(234, 88, 12, 0.13)' },
-  entertainment: { icon: '🎬', color: '#0ea5e9', tint: 'rgba(14, 165, 233, 0.13)' },
-  housing: { icon: '🏠', color: '#10b981', tint: 'rgba(16, 185, 129, 0.13)' },
-  auto: { icon: '🚗', color: '#f59e0b', tint: 'rgba(245, 158, 11, 0.14)' },
-  shopping: { icon: '🛍️', color: '#ec4899', tint: 'rgba(236, 72, 153, 0.13)' },
-  health: { icon: '💪', color: '#14b8a6', tint: 'rgba(20, 184, 166, 0.13)' },
-  travel: { icon: '✈️', color: '#3b82f6', tint: 'rgba(59, 130, 246, 0.13)' },
-  income: { icon: '💰', color: '#10b981', tint: 'rgba(16, 185, 129, 0.15)' },
-  transfer: { icon: '⇄', color: '#64748b', tint: 'rgba(100, 116, 139, 0.13)' },
+  food: { icon: '🍽️', color: '#c9522b', tint: 'rgba(201, 82, 43, 0.10)' },
+  entertainment: { icon: '🎬', color: '#246fa1', tint: 'rgba(36, 111, 161, 0.10)' },
+  housing: { icon: '🏠', color: '#247a57', tint: 'rgba(36, 122, 87, 0.10)' },
+  auto: { icon: '🚗', color: '#be7416', tint: 'rgba(190, 116, 22, 0.10)' },
+  shopping: { icon: '🛍️', color: '#a64d68', tint: 'rgba(166, 77, 104, 0.10)' },
+  health: { icon: '💪', color: '#2a7c76', tint: 'rgba(42, 124, 118, 0.10)' },
+  travel: { icon: '✈️', color: '#4a6482', tint: 'rgba(74, 100, 130, 0.10)' },
+  income: { icon: '💰', color: '#247a57', tint: 'rgba(36, 122, 87, 0.11)' },
+  transfer: { icon: '⇄', color: '#64748b', tint: 'rgba(100, 116, 139, 0.10)' },
 };
 
 const FALLBACK_PALETTE = [
-  { icon: '📊', color: '#ea580c', tint: 'rgba(234, 88, 12, 0.13)' },
-  { icon: '🧭', color: '#0ea5e9', tint: 'rgba(14, 165, 233, 0.13)' },
-  { icon: '🌿', color: '#10b981', tint: 'rgba(16, 185, 129, 0.13)' },
-  { icon: '⚡', color: '#f59e0b', tint: 'rgba(245, 158, 11, 0.14)' },
-  { icon: '📦', color: '#3b82f6', tint: 'rgba(59, 130, 246, 0.13)' },
+  { icon: '📊', color: '#c9522b', tint: 'rgba(201, 82, 43, 0.10)' },
+  { icon: '🧭', color: '#246fa1', tint: 'rgba(36, 111, 161, 0.10)' },
+  { icon: '🌿', color: '#247a57', tint: 'rgba(36, 122, 87, 0.10)' },
+  { icon: '⚡', color: '#be7416', tint: 'rgba(190, 116, 22, 0.10)' },
+  { icon: '📦', color: '#4a6482', tint: 'rgba(74, 100, 130, 0.10)' },
 ];
 
 export function getGroupVisual(groupName = '', idx = 0) {
@@ -72,7 +72,7 @@ export function getMerchantAvatar(tx) {
   const badge = words.length >= 2
     ? (words[0][0] + words[1][0]).toUpperCase()
     : text.slice(0, 2).toUpperCase();
-  const colors = ['#ea580c', '#0284c7', '#0d9488', '#d97706', '#2563eb', '#059669', '#dc2626'];
+  const colors = ['#c9522b', '#246fa1', '#2a7c76', '#be7416', '#4a6482', '#247a57', '#a64d68'];
   let sum = 0;
   for (let i = 0; i < text.length; i += 1) sum += text.charCodeAt(i);
   return { badge, color: colors[sum % colors.length] };

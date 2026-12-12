@@ -380,7 +380,7 @@ export function CategoryPickerSheet({
           {!query && sectionFilter === 'all' && suggestions.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--accent-sol)', padding: '2px 4px' }}>
-                ✨ Suggested
+                Suggested
               </div>
               {suggestions.map((sug) => {
                 const isXfer = sug.type === 'transfer_account';
