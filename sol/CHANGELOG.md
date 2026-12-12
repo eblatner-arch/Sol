@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.29
+
+- **Dark High-Resolution Icon (HAOS, iOS & Chrome):** Replaced the bright light icon and 256px HAOS add-on icons (`sol/icon.png`, `sol/logo.png`) with a deep `#0D0F12` dark geometric sun-horizon icon, upscaled `apple-touch-icon.png` and `sol/icon.png`/`sol/logo.png` to supersampled `512×512` PNGs for sharp Retina iOS Home Screen rendering, and cache-busted icon URLs across `index.html` and `manifest.json`.
+
 ## 1.36.28
 
 - **Warm Modern Palette & Visual Polish:** Applied the Warm Modern color system (quiet stone sidebar, refined light/dark surface contrast with zero purple, muted terracotta and sage semantic accents, softer `10px/14px/20px` radii, calmed `700`-weight display headings, removed glowing button/icon shadows and `✨` UI sparkles) while preserving the existing compact UI density.
