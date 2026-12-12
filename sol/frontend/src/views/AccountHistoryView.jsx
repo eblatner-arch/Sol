@@ -376,7 +376,7 @@ export default function AccountHistoryView({
       ].filter(Boolean);
       return parts.join(' · ');
     }
-    return `${displayedAccounts.length} account${displayedAccounts.length === 1 ? '' : 's'} combined · Hover or drag across chart to inspect daily values`;
+    return `${displayedAccounts.length} account${displayedAccounts.length === 1 ? '' : 's'} combined`;
   }, [selection, activeAccount, displayedAccounts]);
 
   const propMeta = activeAccount?.property_meta || {};
@@ -596,8 +596,8 @@ export default function AccountHistoryView({
               wholeDollars={isZillowFamily}
               emptyMessage={
                 isZillowFamily
-                  ? 'No Zestimate history yet. Tap Refresh Zestimate or + Log Balance to start tracking value.'
-                  : 'No balance history yet. Balances record automatically on sync, or tap + Log Balance to add historical points.'
+                  ? 'No Zestimate history yet.'
+                  : 'No balance history yet.'
               }
               onActiveDateChange={setScrubPoint}
             />
@@ -655,11 +655,11 @@ export default function AccountHistoryView({
           <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div style={{ minWidth: 0, flex: '1 1 240px' }}>
               <div style={{ fontWeight: 700, fontSize: 13.5 }}>
-                Want daily balance points on this graph?
+                Daily balance sync
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 2, lineHeight: 1.45 }}>
                 {monthlyPlaidInvestments.map((a) => a.name).join(', ')}{' '}
-                {monthlyPlaidInvestments.length === 1 ? 'is' : 'are'} currently set to <strong>Monthly</strong> sync. Switching to <strong>Daily</strong> records a balance point every day at $0 extra via Plaid.
+                {monthlyPlaidInvestments.length === 1 ? 'is' : 'are'} on <strong>Monthly</strong> sync. Switch to <strong>Daily</strong> for daily points ($0 extra via Plaid).
               </div>
             </div>
             <button
@@ -680,9 +680,9 @@ export default function AccountHistoryView({
           <div className="panel-header">
             <div>
               <h2 className="panel-title">Accounts Included</h2>
-              <p className="panel-subtitle">
-                {scrubPoint ? `Balances on ${scrubPoint.date}` : 'Tap any account to view its individual line graph'}
-              </p>
+              {scrubPoint && (
+                <p className="panel-subtitle">{`Balances on ${scrubPoint.date}`}</p>
+              )}
             </div>
           </div>
           <div>
@@ -935,7 +935,7 @@ export default function AccountHistoryView({
           <div>
             <h2 className="panel-title">Balance Snapshots</h2>
             <p className="panel-subtitle">
-              {snapshotsWithDelta.length} recorded value{snapshotsWithDelta.length === 1 ? '' : 's'} powering this graph
+              {snapshotsWithDelta.length} snapshot{snapshotsWithDelta.length === 1 ? '' : 's'}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -964,7 +964,7 @@ export default function AccountHistoryView({
         {showSnapshots && (
           visibleSnapshots.length === 0 ? (
             <div className="panel-body" style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
-              No balance snapshots recorded yet.
+              No balance snapshots yet.
             </div>
           ) : (
             <div>

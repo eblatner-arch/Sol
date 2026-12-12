@@ -369,9 +369,6 @@ export default function RecurringView({
             <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-primary)' }}>
               Detected Recurring ({suggestions.length})
             </span>
-            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-              Auto-spotted from your transaction history
-            </span>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {suggestions.slice(0, 6).map((s) => {
@@ -703,10 +700,7 @@ export default function RecurringView({
         <section className="panel">
           {visibleItems.length === 0 ? (
             <div className="panel-body" style={{ textAlign: 'center', padding: 36 }}>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>No recurring items here yet</div>
-              <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: '6px auto 14px', maxWidth: 360 }}>
-                Track bills and subscriptions on any schedule — weekly, every few weeks, monthly, quarterly, yearly, or specific dates.
-              </p>
+              <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 14 }}>No recurring items yet.</div>
               <button type="button" className="btn btn-primary btn-sm" onClick={() => setDraft(emptyDraft())}>
                 + Add Recurring
               </button>
@@ -1116,7 +1110,7 @@ export default function RecurringView({
                       })}
                     </div>
                     <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
-                      Tap one or more days (e.g. 1 &amp; 16 for semi-monthly paychecks). Days past a month&rsquo;s end (like 30 in Feb) automatically snap to the last day of that month.
+                      Days 29–31 clamp to month end.
                     </div>
                   </div>
                 ) : (
@@ -1165,13 +1159,6 @@ export default function RecurringView({
                       </button>
                     ))}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
-                    {(draft.custom_dates_repeat || 'none') === 'yearly'
-                      ? 'Repeats every year on the same month & day(s) (e.g. May 15 & Sep 15 — no need to add future years).'
-                      : (draft.custom_dates_repeat || 'none') === 'monthly'
-                        ? 'Repeats every month on the selected day(s). Days past a shorter month’s end (like the 31st in Feb or Apr) automatically slide back to the last day of that month.'
-                        : 'Occurs only on the exact calendar dates picked below.'}
-                  </div>
                 </div>
                 {draft.custom_dates.length > 0 ? (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
@@ -1199,7 +1186,7 @@ export default function RecurringView({
                   </div>
                 ) : (
                   <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 4 }}>
-                    Pick dates above and tap &ldquo;+ Add Date&rdquo; (e.g. May 15 and Sep 15 with Repeat Yearly).
+                    No dates added yet.
                   </div>
                 )}
               </div>
@@ -1312,7 +1299,7 @@ export default function RecurringView({
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
                         <div className="field">
-                          <label>Start Date (Optional)</label>
+                          <label>Start Date</label>
                           <input
                             type="date"
                             className="input mono"
@@ -1321,7 +1308,7 @@ export default function RecurringView({
                           />
                         </div>
                         <div className="field">
-                          <label>End Date (Optional)</label>
+                          <label>End Date</label>
                           <input
                             type="date"
                             className="input mono"
@@ -1440,7 +1427,7 @@ export default function RecurringView({
               </div>
               {draft.is_transfer && (
                 <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                  Transfers default to hidden — uncheck above to include in Budget or Reports.
+                  Transfers default to hidden.
                 </div>
               )}
             </div>

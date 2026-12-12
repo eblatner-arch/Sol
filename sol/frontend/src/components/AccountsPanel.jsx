@@ -170,14 +170,7 @@ export default function AccountsPanel({
   return (
     <section className="panel">
       <div className="panel-header">
-        <div>
-          <h2 className="panel-title">Accounts</h2>
-          {reorderMode && (
-            <p className="panel-subtitle">
-              Move groups or reorder accounts inside each group
-            </p>
-          )}
-        </div>
+        <h2 className="panel-title">Accounts</h2>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           <button
             type="button"

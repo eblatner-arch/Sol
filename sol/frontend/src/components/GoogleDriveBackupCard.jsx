@@ -211,7 +211,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
     const ok = await confirm({
       title: `Restore ${snap.date} Backup?`,
       message:
-        `This will replace your current Sol database with the ${snap.date} snapshot from Google Drive.\n\nA local safety copy (budget.db.pre-restore) is saved automatically first.`,
+        `This replaces your current Sol database with the ${snap.date} snapshot. A local safety copy (budget.db.pre-restore) is saved first.`,
       confirmLabel: 'Restore Snapshot',
       danger: true,
     });
@@ -262,8 +262,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             )}
           </div>
           <p className="panel-subtitle">
-            Runs nightly at <strong>{formatScheduleTime(status?.sync_hour, status?.sync_minute)}</strong> and keeps a rolling{' '}
-            <strong>{status?.retention_days ?? 7}-day</strong> archive: Family Financial Guide, Accounts &amp; Recurring lists, full <span className="mono">.backup</span>, plus Monarch &amp; Simplifi CSVs &amp; ZIPs.
+            Nightly at <strong>{formatScheduleTime(status?.sync_hour, status?.sync_minute)}</strong> · <strong>{status?.retention_days ?? 7}-day</strong> rolling archive
           </p>
         </div>
         <button
@@ -293,7 +292,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <div>
-              <span style={{ color: 'var(--ink-muted)' }}>7-Day Archive: </span>
+              <span style={{ color: 'var(--ink-muted)' }}>Archive: </span>
               <strong>{status?.folder || 'Sol Budget (Home Assistant)'}</strong>
               {status?.folder_url && (
                 <>
@@ -412,7 +411,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             ) : (
               <>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-                  Copy this code, open Google’s device sign-in page, and approve access (scoped strictly to Sol’s own backup files).
+                  Copy code, open Google sign-in, and approve access (Sol backup files only).
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                   <span
@@ -447,33 +446,12 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                   </a>
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                  Waiting for approval… this panel updates automatically once you approve.
+                  Waiting for approval…
                 </div>
               </>
             )}
           </div>
         )}
-
-        {/* What Gets Backed Up Summary */}
-        <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.55, display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div>
-            Each daily folder (<span className="mono">YYYY-MM-DD/</span>) contains:{' '}
-            <strong style={{ color: 'var(--ink-secondary)' }}>00-START-HERE Family Financial Guide (.html)</strong>,{' '}
-            <strong style={{ color: 'var(--ink-secondary)' }}>Accounts Directory (.csv)</strong>,{' '}
-            <strong style={{ color: 'var(--ink-secondary)' }}>Recurring Bills (.csv)</strong>,{' '}
-            <strong style={{ color: 'var(--ink-secondary)' }}>Full Sol .backup</strong>,{' '}
-            <strong style={{ color: 'var(--ink-secondary)' }}>Monarch .zip &amp; .csv</strong>, and{' '}
-            <strong style={{ color: 'var(--ink-secondary)' }}>Simplifi .zip &amp; .csv</strong>. Older folders beyond{' '}
-            {status?.retention_days ?? 7} days are moved to Drive Trash.
-          </div>
-          {status?.emergency_enabled !== false && (
-            <div>
-              <strong style={{ color: 'var(--ink-secondary)' }}>Emergency Copy in Drive:</strong>{' '}
-              After your first backup, drag <strong>{status?.emergency_folder || 'Finances — In Case of Emergency'}</strong> once into your{' '}
-              <span className="mono">Important Documents / In Case of Emergency</span> folder. Sol tracks it by permanent Drive ID and keeps the latest files updated there automatically every night.
-            </div>
-          )}
-        </div>
 
         {/* Collapsible Setup Form */}
         {showConfig && (
@@ -488,7 +466,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
             }}
           >
             <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-              Uses a Google OAuth <strong>TVs &amp; Limited Input devices</strong> Client ID &amp; Secret (paste here or set in the Home Assistant add-on Configuration tab).
+              Requires a Google OAuth <strong>TVs &amp; Limited Input devices</strong> client.
             </div>
 
             <div className="form-grid-2">
@@ -519,7 +497,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
 
             <div className="form-grid-2">
               <div className="field">
-                <label>7-Day Archive Folder Name</label>
+                <label>Archive Folder Name</label>
                 <input
                   className="input"
                   value={form.drive_folder}
@@ -528,7 +506,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                 />
               </div>
               <div className="field">
-                <label>Keep Daily Snapshots (Days)</label>
+                <label>Retention (Days)</label>
                 <input
                   className="input num"
                   type="number"
@@ -546,7 +524,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
 
             <div className="form-grid-2">
               <div className="field">
-                <label>Emergency Mirror Folder Name (Always Latest)</label>
+                <label>Emergency Mirror Folder Name</label>
                 <input
                   className="input"
                   value={form.drive_emergency_folder}
@@ -561,7 +539,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                     checked={form.drive_emergency_enabled}
                     onChange={(e) => setForm({ ...form, drive_emergency_enabled: e.target.checked })}
                   />
-                  Also mirror latest copy to Emergency folder
+                  Mirror latest copy to Emergency folder
                 </label>
               </div>
             </div>
@@ -572,7 +550,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
                 checked={form.drive_backup_enabled}
                 onChange={(e) => setForm({ ...form, drive_backup_enabled: e.target.checked })}
               />
-              Enable automatic daily backup to Google Drive
+              Enable daily Google Drive backups
             </label>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -601,7 +579,7 @@ export default function GoogleDriveBackupCard({ onDataChanged, notify }) {
               </div>
             ) : snapshots.length === 0 ? (
               <div style={{ fontSize: 13, color: 'var(--ink-muted)', padding: '16px 0' }}>
-                No snapshots found in Google Drive yet. Tap <strong>Back Up Now</strong> to create your first one.
+                No snapshots in Google Drive yet.
               </div>
             ) : (
               snapshots.map((snap) => (

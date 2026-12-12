@@ -168,7 +168,7 @@ export default function ReportsView({
               type="search"
               className="input"
               style={{ flex: '1 1 250px' }}
-              placeholder="🔍 Search Reports by merchant, category, #tag, or note (e.g. Costco, Netflix, Coffee)…"
+              placeholder="Search merchant, category, #tag, or note…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -227,8 +227,7 @@ export default function ReportsView({
                   : startMonth === endMonth
                     ? endMonth
                     : `${startMonth} → ${endMonth}`}
-              </strong>{' '}
-              · Includes Top Bills &amp; Subscriptions (unless hidden from Reports)
+              </strong>
             </div>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -370,10 +369,7 @@ export default function ReportsView({
         {/* Interactive Donut Chart + Category Group Breakdown */}
         <section className="panel">
           <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Spending by Category Group</h2>
-              <p className="panel-subtitle">Tap any ring slice or group to filter the drill-down transactions below</p>
-            </div>
+            <h2 className="panel-title">Spending by Category Group</h2>
           </div>
 
           {groups.length === 0 ? (
@@ -464,10 +460,7 @@ export default function ReportsView({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Monthly Trend {search ? `for "${search}"` : ''}</h2>
-                <p className="panel-subtitle">Updates dynamically when you search or filter</p>
-              </div>
+              <h2 className="panel-title">Monthly Trend {search ? `for "${search}"` : ''}</h2>
             </div>
             <div className="panel-body">
               <CashFlowBarChart months={trend} />
@@ -476,10 +469,7 @@ export default function ReportsView({
 
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Top Merchants (Click to Filter)</h2>
-                <p className="panel-subtitle">Tap any merchant to isolate its trend &amp; transactions</p>
-              </div>
+              <h2 className="panel-title">Top Merchants</h2>
             </div>
             {merchants.length === 0 ? (
               <div className="panel-body" style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
@@ -519,14 +509,9 @@ export default function ReportsView({
       {/* Matching Drill-Down Transactions (Inspect & Edit Right Inside Reports!) */}
       <section className="panel">
         <div className="panel-header">
-          <div>
-            <h2 className="panel-title">
-              Matching Transactions {selectedDonutGroup ? `— ${selectedDonutGroup}` : ''} ({displayedDrilldownTxs.length})
-            </h2>
-            <p className="panel-subtitle">
-              Tap any row to edit, split, rename merchant, or toggle <em>Hide from Reports</em>
-            </p>
-          </div>
+          <h2 className="panel-title">
+            Matching Transactions {selectedDonutGroup ? `— ${selectedDonutGroup}` : ''} ({displayedDrilldownTxs.length})
+          </h2>
           <button type="button" className="btn btn-subtle btn-sm" onClick={() => onNavigate('transactions', { search })}>
             Open in Full Ledger →
           </button>

@@ -156,6 +156,15 @@ export default function SwipeableTxRow({
     .filter(Boolean);
 
   const trayOpen = offsetX <= OPEN_THRESHOLD;
+  const subLabel = isSplitGroup
+    ? (splitCatNames.length > 0 ? splitCatNames.join(', ') : `Split (${splitCount} parts)`)
+    : (tx.transfer_account_name || tx.peer_account_name)
+      ? `Transfer - ${tx.transfer_account_name || tx.peer_account_name}`
+      : tx.category_name
+        ? `${tx.category_group_name} › ${tx.category_name}`
+        : tx.is_transfer
+          ? 'Transfer'
+          : '';
 
   return (
     <div
@@ -370,7 +379,7 @@ export default function SwipeableTxRow({
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               {!isReviewed && (
                 <span
-                  title="Needs Review (swipe right or click ✓)"
+                  title="Needs Review"
                   style={{
                     width: 8,
                     height: 8,
@@ -423,16 +432,7 @@ export default function SwipeableTxRow({
                   {' · '}
                 </>
               )}
-              {isSplitGroup
-                ? (splitCatNames.length > 0 ? splitCatNames.join(', ') : `Split (${splitCount} parts)`)
-                : (tx.transfer_account_name || tx.peer_account_name)
-                  ? `Transfer - ${tx.transfer_account_name || tx.peer_account_name}`
-                  : tx.category_name
-                    ? `${tx.category_group_name} › ${tx.category_name}`
-                    : tx.is_transfer
-                      ? 'Transfer'
-                      : 'Tap to categorize'}{' '}
-              ·{' '}
+              {subLabel && <>{subLabel}{' · '}</>}
               <span style={{ color: 'var(--ink-muted)' }}>
                 {tx.account_name}{tx.account_mask ? ` ··${tx.account_mask}` : ''}
               </span>
@@ -458,7 +458,7 @@ export default function SwipeableTxRow({
               }}
               aria-label={isReviewed ? `Mark ${tx.merchant_clean || tx.merchant_raw} unreviewed` : `Mark ${tx.merchant_clean || tx.merchant_raw} reviewed`}
               aria-pressed={isReviewed}
-              title={isReviewed ? 'Reviewed (click to mark Needs Review)' : 'Mark Reviewed'}
+              title={isReviewed ? 'Reviewed' : 'Mark Reviewed'}
               style={{
                 width: 26,
                 height: 26,

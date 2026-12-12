@@ -821,7 +821,7 @@ export default function TransactionInspector({
               </div>
               {isTransferTx && (
                 <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                  Transfers default to hidden — uncheck above to include in Budget or Reports.
+                  Transfers default to hidden.
                 </div>
               )}
             </div>
@@ -869,10 +869,6 @@ export default function TransactionInspector({
         {/* TAB 2: SPLIT TRANSACTION */}
         {mode === 'split' && (
           <form onSubmit={handleCommitSplit} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <p style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-              Divide <strong className="num">{formatMoney(parentTotal)}</strong> across multiple categories (e.g., Groceries + Household Essentials). Original bank ID remains locked so Plaid/CSV never re-imports duplicates.
-            </p>
-
             {splits.map((sp, idx) => (
               <div key={sp.id} style={{ padding: 12, borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', display: 'grid', gridTemplateColumns: '110px 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
                 <input
@@ -1012,7 +1008,7 @@ export default function TransactionInspector({
                 </select>
               </div>
               <div className="field">
-                <label>Does Not Contain (Optional)</label>
+                <label>Does Not Contain</label>
                 <input
                   className="input"
                   placeholder="e.g. subscription, insurance"
@@ -1022,7 +1018,7 @@ export default function TransactionInspector({
                 />
               </div>
               <div className="field">
-                <label>Match Account (Optional)</label>
+                <label>Match Account</label>
                 <AccountPicker
                   accounts={accounts}
                   value={ruleDraft.match_account_id}

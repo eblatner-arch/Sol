@@ -65,7 +65,7 @@ export function RuleAmountFields({
 }) {
   return (
     <div className="field">
-      <label>Amount Condition (Optional)</label>
+      <label>Amount Condition</label>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         <select
           className="select"

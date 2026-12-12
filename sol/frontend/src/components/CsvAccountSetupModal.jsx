@@ -128,9 +128,6 @@ export default function CsvAccountSetupModal({
         {/* Step 1: Pick CSV file (when opened standalone or when user wants to scan another file) */}
         {!scanned ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-              Upload a Monarch, Simplifi, or bank CSV (transactions or balance history). Sol will detect every account in the file so you can confirm names, types, banks, and Plaid cutoffs before creating them.
-            </div>
             <div
               className={`dropzone ${dragging ? 'dragging' : ''}`}
               onDragOver={(e) => {
@@ -161,7 +158,7 @@ export default function CsvAccountSetupModal({
                 {detecting ? 'Scanning CSV for accounts…' : 'Drop a Monarch / Simplifi / Bank .CSV here, or tap to browse'}
               </div>
               <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 4 }}>
-                Works with both Transactions CSVs and Balance History CSVs
+                Transactions or Balance History CSVs
               </div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -209,12 +206,11 @@ export default function CsvAccountSetupModal({
         ) : (
           <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-              Found <strong>{drafts.length}</strong> account{drafts.length === 1 ? '' : 's'}
-              {sourceFilename ? <> in <span className="mono">{sourceFilename}</span></> : ''} that aren’t in Sol yet.
-              Review the details below and uncheck any closed or unwanted accounts.
+              <strong>{drafts.length}</strong> new account{drafts.length === 1 ? '' : 's'}
+              {sourceFilename ? <> in <span className="mono">{sourceFilename}</span></> : ''}
               {existingNames.length > 0 && (
                 <span style={{ color: 'var(--ink-muted)' }}>
-                  {' '}({existingNames.length} already in Sol: {existingNames.join(', ')})
+                  {' '}· {existingNames.length} already in Sol ({existingNames.join(', ')})
                 </span>
               )}
             </div>
@@ -405,10 +401,6 @@ export default function CsvAccountSetupModal({
                   </div>
                 );
               })}
-            </div>
-
-            <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', lineHeight: 1.45 }}>
-              Tip: Keeping the default CSV name ensures future Monarch or Balance CSV imports match automatically. You can always rename accounts or attach Plaid later in <strong>Settings → Accounts &amp; Sync</strong>.
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, paddingTop: 4 }}>

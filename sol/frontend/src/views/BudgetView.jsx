@@ -445,10 +445,7 @@ export default function BudgetView({
 
       {expenseGroups.length === 0 && (
         <section className="panel" style={{ padding: 26, textAlign: 'center' }}>
-          <h3 style={{ fontSize: 15.5, fontWeight: 750 }}>No categories in your Spending Plan</h3>
-          <p style={{ fontSize: 13, color: 'var(--ink-secondary)', maxWidth: 400, margin: '6px auto 14px' }}>
-            Pick which categories belong in your monthly plan, or import a CSV first.
-          </p>
+          <h3 style={{ fontSize: 15.5, fontWeight: 750, marginBottom: 14 }}>No categories in your Spending Plan</h3>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigate('settings', { subTab: 'categories' })}>
               Choose Categories
@@ -491,7 +488,7 @@ export default function BudgetView({
                     minWidth: 0,
                     flex: 1,
                   }}
-                  title="Tap to edit group, switch Group/Subcategory budget mode, or add subcategory"
+                  title="Edit group"
                 >
                   <span className="squircle-sm" style={{ background: vis.tint }}>{group.icon || vis.icon}</span>
                   <div style={{ minWidth: 0 }}>

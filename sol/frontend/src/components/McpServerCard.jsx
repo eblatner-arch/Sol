@@ -118,7 +118,7 @@ export default function McpServerCard({ notify }) {
           <div>
             <h2 className="panel-title">Gemini &amp; MCP Server</h2>
             <p className="panel-subtitle">
-              Streamable HTTP MCP endpoint ({status.tool_count} tools) supporting Cloudflare Access Managed OAuth &amp; OAuth 2.1 + PKCE.
+              {status.tool_count} tools · <span className="mono">/mcp</span>
             </p>
           </div>
           <span className={`badge ${status.enabled ? 'badge-income' : 'badge-neutral'}`}>
@@ -129,12 +129,7 @@ export default function McpServerCard({ notify }) {
         <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', cursor: 'pointer' }}>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 13.5 }}>Enable Sol MCP Server</div>
-                <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                  Turns on <span className="mono">/mcp</span>. Turn off anytime as an instant kill switch.
-                </div>
-              </div>
+              <div style={{ fontWeight: 700, fontSize: 13.5 }}>Enable Sol MCP Server</div>
               <input
                 type="checkbox"
                 checked={Boolean(status.enabled)}
@@ -152,7 +147,7 @@ export default function McpServerCard({ notify }) {
               <div>
                 <div style={{ fontWeight: 700, fontSize: 13.5 }}>Allow Full Read &amp; Write</div>
                 <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                  Lets Gemini create/edit transactions, budgets, categories/groups, recurring bills, rules, and accounts. Uncheck for Read-Only.
+                  Read-only when unchecked
                 </div>
               </div>
               <input
@@ -170,9 +165,9 @@ export default function McpServerCard({ notify }) {
 
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', cursor: 'pointer' }}>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 13.5 }}>Allow Dynamic Client Registration (Direct OAuth only)</div>
+                <div style={{ fontWeight: 700, fontSize: 13.5 }}>Allow Dynamic Client Registration</div>
                 <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                  Leave OFF when using Cloudflare Access Managed OAuth or static Client ID &amp; Secret.
+                  Direct OAuth only; off for Cloudflare or static keys
                 </div>
               </div>
               <input
@@ -217,12 +212,7 @@ export default function McpServerCard({ notify }) {
       {/* Cloudflare Access Managed OAuth (Edge Auth — Zero Bypass Rules) */}
       <section className="panel">
         <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Cloudflare Access Managed OAuth</h2>
-            <p className="panel-subtitle">
-              Recommended: Cloudflare authenticates Gemini at the edge and blocks bad tokens before they reach your home server — zero Access Bypass rules needed.
-            </p>
-          </div>
+          <h2 className="panel-title">Cloudflare Access Managed OAuth</h2>
           <span className={`badge ${status.cf_access_enabled ? 'badge-income' : 'badge-neutral'}`}>
             {status.cf_access_enabled ? 'Active' : 'Off'}
           </span>
@@ -230,12 +220,7 @@ export default function McpServerCard({ notify }) {
 
         <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 12, background: 'var(--bg-canvas)', border: '1px solid var(--border-hairline)', cursor: 'pointer' }}>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 13.5 }}>Accept Cloudflare Access Managed OAuth</div>
-              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                Cryptographically verifies Cloudflare’s <span className="mono">Cf-Access-Jwt-Assertion</span> RS256 JWT on <span className="mono">/mcp</span>.
-              </div>
-            </div>
+            <div style={{ fontWeight: 700, fontSize: 13.5 }}>Accept Cloudflare Access Managed OAuth</div>
             <input
               type="checkbox"
               checked={Boolean(status.cf_access_enabled)}
@@ -278,7 +263,7 @@ export default function McpServerCard({ notify }) {
               <input
                 id="mcp-cf-aud"
                 className="input mono"
-                placeholder="Paste 64-character AUD tag from Access → Applications → Sol Budget"
+                placeholder="64-character AUD tag"
                 value={cfAudDraft}
                 onChange={(e) => setCfAudDraft(e.target.value)}
               />
@@ -301,8 +286,8 @@ export default function McpServerCard({ notify }) {
             </h2>
             <p className="panel-subtitle">
               {status.cf_access_enabled
-                ? 'With Cloudflare Managed OAuth enabled, you only need the MCP Server URL in Gemini (leave Client ID & Secret blank).'
-                : <>Paste these into <strong>gemini.google.com → Connectors → + Custom</strong>.</>}
+                ? 'Only MCP Server URL needed in Gemini; leave Client ID & Secret blank.'
+                : <><strong>gemini.google.com → Connectors → + Custom</strong></>}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -320,7 +305,7 @@ export default function McpServerCard({ notify }) {
             { label: 'MCP Server URL', val: status.mcp_url, secret: false },
             { label: 'OAuth Client ID', val: status.client_id, secret: false },
             { label: 'OAuth Client Secret', val: status.client_secret, secret: true },
-            { label: 'Consent Passcode (for Approve screen)', val: status.passcode, secret: true },
+            { label: 'Consent Passcode', val: status.passcode, secret: true },
           ].map((row) => (
             <div key={row.label} className="field">
               <label>{row.label}</label>
@@ -373,10 +358,7 @@ export default function McpServerCard({ notify }) {
       {/* Active Connected Sessions */}
       <section className="panel">
         <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Connected MCP Sessions ({status.active_session_count})</h2>
-            <p className="panel-subtitle">Active OAuth 2.1 tokens authorized to access Sol.</p>
-          </div>
+          <h2 className="panel-title">Connected MCP Sessions ({status.active_session_count})</h2>
           {status.active_session_count > 0 && (
             <button type="button" className="btn btn-danger btn-sm" disabled={saving} onClick={() => handleRevoke(null)}>
               Revoke All
@@ -385,7 +367,7 @@ export default function McpServerCard({ notify }) {
         </div>
         {status.active_sessions.length === 0 ? (
           <div className="panel-body" style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
-            No active MCP sessions yet.
+            No active MCP sessions.
           </div>
         ) : (
           <div>
@@ -417,7 +399,7 @@ export default function McpServerCard({ notify }) {
           <div className="panel-header">
             <div>
               <h2 className="panel-title">Recent MCP Activity</h2>
-              <p className="panel-subtitle">Last {status.recent_audit.length} tool calls executed via MCP.</p>
+              <p className="panel-subtitle">Last {status.recent_audit.length} tool calls</p>
             </div>
           </div>
           <div>

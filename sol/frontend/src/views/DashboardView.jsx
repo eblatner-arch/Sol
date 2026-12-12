@@ -80,10 +80,10 @@ export default function DashboardView({
         <section className="welcome-banner" aria-label="Getting started">
           <div>
             <h2 style={{ fontSize: 20, fontWeight: 800, letterSpacing: '-0.02em' }}>
-              Welcome to Sol — Modern Household Finance
+              Welcome to Sol
             </h2>
             <p style={{ color: 'var(--ink-secondary)', marginTop: 4, maxWidth: 620 }}>
-              Connect OAuth banks via Plaid, upload a CSV export (with smart auto-categorization &amp; transfer matching), or load 4 months of sample household data.
+              Connect a bank, import a CSV, or load sample household data.
             </p>
           </div>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -129,14 +129,9 @@ export default function DashboardView({
           {reviewCount > 0 && (
             <section className="panel">
               <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">
-                    Transactions to Review <span className="badge badge-danger" style={{ marginLeft: 6 }}>{reviewCount}</span>
-                  </h2>
-                  <p className="panel-subtitle">
-                    Swipe right (or tap ✓) to review · Swipe left to categorize, split, or hide
-                  </p>
-                </div>
+                <h2 className="panel-title">
+                  Transactions to Review <span className="badge badge-danger" style={{ marginLeft: 6 }}>{reviewCount}</span>
+                </h2>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="button" className="btn btn-subtle btn-sm" onClick={handleReviewAll}>
                     ✓ Review All
@@ -248,10 +243,7 @@ export default function DashboardView({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Monthly Cash Flow</h2>
-                <p className="panel-subtitle">Income minus Top Bills &amp; Category Spending</p>
-              </div>
+              <h2 className="panel-title">Monthly Cash Flow</h2>
               <span className={`badge ${wf.net_cash_flow_actual >= 0 ? 'badge-income' : 'badge-danger'}`}>
                 {formatMoney(wf.net_cash_flow_actual, { signed: true, decimals: 0 })} net
               </span>

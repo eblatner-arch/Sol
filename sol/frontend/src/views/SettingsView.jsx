@@ -325,7 +325,7 @@ export default function SettingsView({
               const takenOver = res?.initial_sync?.accounts_taken_over || 0;
               notify(
                 takenOver > 0
-                  ? `Connected "${instName}" & automatically linked ${takenOver} existing manual account(s)`
+                  ? `Connected "${instName}" & linked ${takenOver} existing manual account(s)`
                   : `Connected "${instName}" & ran initial sync`
               );
             }
@@ -614,7 +614,7 @@ export default function SettingsView({
     const ok = await confirm({
       title: `Delete "${acct.name}"?`,
       message: isPlaid
-        ? `Permanently deletes this account along with its transactions, balance history, and holdings from Sol. Note: If Plaid is still fetching this account from ${acct.institution_name || 'your bank'}, it will come back on the next sync — uncheck it via Reconnect first if you don't want it to return.`
+        ? `Permanently deletes this account along with its transactions, balance history, and holdings from Sol. If Plaid is still fetching this account from ${acct.institution_name || 'your bank'}, it will come back on the next sync — uncheck it via Reconnect first if you don't want it to return.`
         : isZillow
           ? 'Permanently removes this Zillow property and its value history from Net Worth.'
           : 'Permanently deletes this manual account along with its transactions and balance history.',
@@ -844,7 +844,7 @@ export default function SettingsView({
     if (!file) return;
     const ok = await confirm({
       title: 'Restore Backup File?',
-      message: `Replace your current Sol database with "${file.name}"?\n\nA local safety copy (budget.db.pre-restore) is saved automatically first.`,
+      message: `Replace your current Sol database with "${file.name}"?\n\nA local safety copy (budget.db.pre-restore) is saved first.`,
       confirmLabel: 'Restore Backup',
       danger: true,
     });
@@ -929,12 +929,7 @@ export default function SettingsView({
         <>
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Bank Sync (Plaid)</h2>
-                <p className="panel-subtitle">
-                  Syncs transactions and balances automatically on your schedule. Paid per-call Plaid endpoints are disabled to prevent surprise fees.
-                </p>
-              </div>
+              <h2 className="panel-title">Bank Sync (Plaid)</h2>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button type="button" className="btn btn-subtle btn-sm" onClick={() => setShowPlaidKeys((v) => !v)}>
                   {showPlaidKeys ? 'Close' : 'API Keys & Schedule'}
@@ -1022,7 +1017,7 @@ export default function SettingsView({
                       onChange={(e) => setPlaidForm({ ...plaidForm, plaid_redirect_uri: e.target.value })}
                     />
                     <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                      For mobile/PWA OAuth banks (Chase, BofA, Capital One), add this exact URL under Plaid Dashboard → API → Allowed redirect URIs.
+                      Must match Plaid Allowed Redirect URIs
                     </span>
                   </div>
                   <div className="field">
@@ -1270,12 +1265,7 @@ export default function SettingsView({
           {/* Accounts List */}
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Accounts</h2>
-                <p className="panel-subtitle">
-                  Connected accounts are grouped alphabetically by institution, with manual accounts below.
-                </p>
-              </div>
+              <h2 className="panel-title">Accounts</h2>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button
                   type="button"
@@ -1393,7 +1383,7 @@ export default function SettingsView({
             <div className="account-card-list">
               {accounts.length === 0 ? (
                 <div className="panel-body" style={{ textAlign: 'center', color: 'var(--ink-muted)', padding: 28 }}>
-                  No accounts yet. Link a bank via Plaid above, add a Zillow property, or create a manual account.
+                  No accounts yet.
                 </div>
               ) : (
                 (() => {
@@ -1591,7 +1581,7 @@ export default function SettingsView({
                             {isClosed ? (
                               <>
                                 <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                                  Closed{a.closed_at ? ` on ${a.closed_at}` : ''}. Balance zeroed, syncs paused, and omitted from your Emergency Guide; past transactions stay in Reports &amp; Spending Plan.
+                                  Syncs paused · past transactions kept in Reports &amp; Spending Plan.
                                 </div>
                                 <div className="account-card-actions">
                                   <div className="account-card-actions-group">
@@ -1834,12 +1824,6 @@ export default function SettingsView({
                                       )}
                                     </div>
 
-                                    {isZillow && (
-                                      <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                                        Home Zestimate updates automatically from <strong>Zillow Properties</strong> above (balance only).
-                                      </div>
-                                    )}
-
                                     {isPlaid && a.dismissed_tx_count > 0 && (
                                       <div className="account-editor-footer">
                                         <button
@@ -1872,12 +1856,7 @@ export default function SettingsView({
       {subTab === 'rules' && (
         <section className="panel">
           <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Rules</h2>
-              <p className="panel-subtitle">
-                Automatically rename merchants, assign categories, or link recurring bills as transactions arrive (lowest priority number runs first).
-              </p>
-            </div>
+            <h2 className="panel-title">Rules</h2>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 type="button"
@@ -2152,7 +2131,7 @@ export default function SettingsView({
 
           {rules.length === 0 ? (
             <div className="panel-body" style={{ textAlign: 'center', color: 'var(--ink-muted)', padding: 28 }}>
-              No rules yet. Tap <strong>+ New Rule</strong> to automatically rename merchants or categorize recurring charges.
+              No rules yet.
             </div>
           ) : (
             <div className="table-wrap">
@@ -2239,16 +2218,11 @@ export default function SettingsView({
       {subTab === 'merchants' && (
         <section className="panel">
           <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Merchants</h2>
-              <p className="panel-subtitle">
-                Rename or merge merchants across your entire history, and optionally save a rule for future syncs.
-              </p>
-            </div>
+            <h2 className="panel-title">Merchants</h2>
           </div>
           {merchants.length === 0 ? (
             <div className="panel-body" style={{ textAlign: 'center', color: 'var(--ink-muted)', padding: 28 }}>
-              No merchants yet. Import a CSV or sync a bank account to populate your merchant directory.
+              No merchants yet.
             </div>
           ) : (
             <div className="table-wrap">
@@ -2312,12 +2286,7 @@ export default function SettingsView({
 
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Family Financial Guide</h2>
-                <p className="panel-subtitle">
-                  Plain-English overview of every account and where it’s held, all recurring bills and subscriptions (autopay vs. manual), your budget categories, and step-by-step instructions to continue in Monarch Money or Quicken Simplifi. Included in every daily Google Drive backup.
-                </p>
-              </div>
+              <h2 className="panel-title">Family Financial Guide</h2>
             </div>
             <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
               <a className="btn btn-primary" href="./api/export/family-guide.pdf" target="_blank" rel="noreferrer" style={{ textDecoration: 'none' }}>
@@ -2337,12 +2306,7 @@ export default function SettingsView({
 
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Monarch Money Export</h2>
-                <p className="panel-subtitle">
-                  Ready-to-import Monarch transaction and balance history CSVs (combined plus one file per account).
-                </p>
-              </div>
+              <h2 className="panel-title">Monarch Money Export</h2>
             </div>
             <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
               <a className="btn btn-primary" href="./api/export/monarch.zip" download style={{ textDecoration: 'none' }}>
@@ -2359,12 +2323,7 @@ export default function SettingsView({
 
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Quicken Simplifi Export</h2>
-                <p className="panel-subtitle">
-                  Matches Quicken Simplifi’s official import templates: per-account transactions (<code>Date,Payee,Amount,Category,Tags,Notes,Check_No</code>, <code>M/D/YY</code>) and per-account historical balances (<code>Date,Amount</code>).
-                </p>
-              </div>
+              <h2 className="panel-title">Quicken Simplifi Export</h2>
             </div>
             <div className="panel-body" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
               <a className="btn btn-primary" href="./api/export/simplifi.zip" download style={{ textDecoration: 'none' }}>
@@ -2381,12 +2340,7 @@ export default function SettingsView({
 
           <section className="panel">
             <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Local Backup &amp; Restore</h2>
-                <p className="panel-subtitle">
-                  Your database lives at <span className="mono">/data/budget.db</span> (automatically included in Home Assistant backups). Download a portable <span className="mono">.backup</span> archive or restore one here.
-                </p>
-              </div>
+              <h2 className="panel-title">Local Backup &amp; Restore</h2>
             </div>
             <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -2452,10 +2406,6 @@ export default function SettingsView({
           onClose={() => !attaching && setAttachModal(null)}
         >
           <form onSubmit={handleConfirmAttachPlaid} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-              The new Plaid connection will take over your existing account — keeping its <strong>name, order, type, transactions, balance history, and cutoff date</strong>, then removing the duplicate Plaid entry.
-            </div>
-
             <div className="field">
               <label>Existing Account to Keep (Preserves History)</label>
               <select
@@ -2569,8 +2519,8 @@ export default function SettingsView({
                     </button>
                   )}
                 </div>
-                <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4, lineHeight: 1.45 }}>
-                  Any Plaid transactions before this date are ignored so your imported CSV history stays untouched. Overlapping transactions on or after this date are matched automatically without duplicates.
+                <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
+                  Skips earlier Plaid history; dedupes overlap.
                 </div>
               </div>
             )}

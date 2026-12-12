@@ -203,7 +203,7 @@ export function NetWorthChart({ points = [] }) {
   if (!points || points.length === 0) {
     return (
       <div style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--ink-muted)', fontSize: '13px' }}>
-        No balance snapshots yet. Tap <strong>Check-In &amp; CSV</strong> to log balances and start your Net Worth curve.
+        No balance snapshots yet.
       </div>
     );
   }
@@ -525,9 +525,11 @@ export function CategoryDonutChart({ groups = [], totalSpending = 0, selectedGro
         <span className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 2 }}>
           {formatMoney(active ? active.total_spent : totalSpending, { decimals: 0 })}
         </span>
-        <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-          {active ? `${active.share_pct}% of total` : 'Tap slice'}
-        </span>
+        {active && (
+          <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+            {active.share_pct}% of total
+          </span>
+        )}
       </div>
     </div>
   );

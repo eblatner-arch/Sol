@@ -143,16 +143,11 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
   return (
     <section className="panel">
       <div className="panel-header">
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <h2 className="panel-title">Zillow Properties</h2>
-            <span className={`badge ${zSettings.configured ? 'badge-income' : 'badge-neutral'}`}>
-              {zSettings.configured ? 'API Key Saved' : 'API Key Needed'}
-            </span>
-          </div>
-          <p className="panel-subtitle">
-            Tracks home Zestimates as asset accounts (automatically offsets your mortgage in Net Worth) · ~4 API calls/month per property.
-          </p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <h2 className="panel-title">Zillow Properties</h2>
+          <span className={`badge ${zSettings.configured ? 'badge-income' : 'badge-neutral'}`}>
+            {zSettings.configured ? 'API Key Saved' : 'API Key Needed'}
+          </span>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button
@@ -178,9 +173,6 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
           onSubmit={handleSaveKey}
           style={{ padding: 16, background: 'var(--bg-canvas)', borderBottom: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: 12 }}
         >
-          <div style={{ fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-            Uses RapidAPI <span className="mono">zillow-scraper-api2</span>. Your key is stored encrypted in Sol (or set <span className="mono">rapidapi_key</span> in the Home Assistant add-on Configuration tab).
-          </div>
           <div className="form-grid-2">
             <div className="field">
               <label>RapidAPI Key {zSettings.configured ? '(saved — leave blank to keep)' : ''}</label>
@@ -219,17 +211,17 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
               <label>Zillow ZPID or Property URL *</label>
               <input
                 className="input"
-                placeholder="e.g. 39075378 or https://www.zillow.com/homedetails/39075378_zpid/"
+                placeholder="ZPID or Zillow property URL"
                 value={propForm.zillow_zpid}
                 onChange={(e) => setPropForm({ ...propForm, zillow_zpid: e.target.value })}
                 required
               />
             </div>
             <div className="field">
-              <label>Nickname (Optional — auto-fills street address)</label>
+              <label>Nickname</label>
               <input
                 className="input"
-                placeholder="e.g. Primary Home"
+                placeholder="Defaults to street address"
                 value={propForm.name}
                 onChange={(e) => setPropForm({ ...propForm, name: e.target.value })}
               />
@@ -271,7 +263,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
                 className="input num"
                 type="number"
                 step="1"
-                placeholder="Optional if no key yet"
+                placeholder="Optional"
                 value={propForm.initial_balance}
                 onChange={(e) => setPropForm({ ...propForm, initial_balance: e.target.value })}
               />
@@ -291,7 +283,7 @@ export default function ZillowPropertiesCard({ accounts = [], onDataChanged, not
       <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {zillowAccounts.length === 0 ? (
           <div style={{ fontSize: 13, color: 'var(--ink-muted)', padding: '6px 0' }}>
-            No Zillow properties linked yet. Tap <strong>+ Add Property</strong> and enter a ZPID (or paste any Zillow URL) to pull your Zestimate into Net Worth automatically.
+            No Zillow properties linked yet.
           </div>
         ) : (
           zillowAccounts.map((acct) => {

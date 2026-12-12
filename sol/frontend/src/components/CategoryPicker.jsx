@@ -356,7 +356,7 @@ export function CategoryPickerSheet({
           <input
             type="search"
             className="input"
-            placeholder={allowTransferAccounts ? 'Search categories or Transfer - Account…' : 'Search categories…'}
+            placeholder={allowTransferAccounts ? 'Search categories or transfers…' : 'Search categories…'}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />

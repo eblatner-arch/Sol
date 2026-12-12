@@ -249,7 +249,7 @@ export default function TransactionsView({
     if (!dupPairs.length) return;
     const ok = await confirm({
       title: `Merge ${dupPairs.length} Duplicate Pair${dupPairs.length === 1 ? '' : 's'}?`,
-      message: "Sol keeps your Plaid links, copies CSV categories & notes onto them, and remembers aliases so they won't duplicate again.",
+      message: 'Keeps Plaid links, copies CSV categories and notes, and remembers merchant aliases.',
       confirmLabel: 'Merge All',
       danger: false,
     });
@@ -364,7 +364,7 @@ export default function TransactionsView({
     if (action === 'delete') {
       const ok = await confirm({
         title: `Delete ${selectedIds.length} Transaction${selectedIds.length === 1 ? '' : 's'}?`,
-        message: "Any Plaid-synced transactions deleted here will be remembered so Plaid won't recreate them.",
+        message: "Deleted Plaid transactions won't be re-imported.",
         confirmLabel: `Delete (${selectedIds.length})`,
         danger: true,
       });
@@ -1330,7 +1330,7 @@ export default function TransactionsView({
       {showDupModal && (
         <SheetModal
           title="Duplicate Transactions"
-          subtitle="Keeps Plaid links, copies CSV categories & notes, and remembers aliases"
+          subtitle="Keeps Plaid links and copies CSV categories & notes"
           maxWidth={680}
           onClose={() => setShowDupModal(false)}
         >

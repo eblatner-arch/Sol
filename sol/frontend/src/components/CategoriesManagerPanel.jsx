@@ -296,10 +296,7 @@ export default function CategoriesManagerPanel({
       {groups.length === 0 && (
         <section className="panel" style={{ padding: 30, textAlign: 'center' }}>
           <div style={{ fontSize: 30, marginBottom: 8 }}>🗂️</div>
-          <h3 style={{ fontSize: 16, fontWeight: 750 }}>No categories yet</h3>
-          <p style={{ fontSize: 13, color: 'var(--ink-secondary)', maxWidth: 420, margin: '6px auto 16px' }}>
-            Import a Monarch or Simplifi CSV to pull in your categories automatically, or start with our presets.
-          </p>
+          <h3 style={{ fontSize: 16, fontWeight: 750, marginBottom: 14 }}>No categories yet</h3>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-primary btn-sm" onClick={handleSeedDefaults}>
               Load Starter Categories

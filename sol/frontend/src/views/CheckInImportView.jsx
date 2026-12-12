@@ -328,12 +328,7 @@ export default function CheckInImportView({
       {showQuickAdd && (
       <section className="panel">
         <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Add Account</h2>
-            <p className="panel-subtitle">
-              Match your Monarch / Simplifi account name (e.g. <span className="mono">BOA Checking</span>). Unknown accounts in CSVs are automatically skipped.
-            </p>
-          </div>
+          <h2 className="panel-title">Add Account</h2>
         </div>
         <form onSubmit={handleQuickCreateAccount} className="panel-body">
           <div className="form-grid">
@@ -388,12 +383,7 @@ export default function CheckInImportView({
       {sectionTab === 'transactions' && (
       <section className="panel">
         <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Transaction CSV Importer</h2>
-            <p className="panel-subtitle">
-              Auto-maps Monarch, Simplifi, and bank CSVs · matches existing Plaid rows &amp; skips unknown accounts
-            </p>
-          </div>
+          <h2 className="panel-title">Transaction CSV Importer</h2>
           <button
             type="button"
             className="btn btn-subtle btn-sm"
@@ -619,10 +609,7 @@ export default function CheckInImportView({
               }}
             />
             <div style={{ fontWeight: 700, fontSize: 14.5 }}>
-              {csvFile ? `Selected: ${csvFile.name}` : 'Drop a Monarch, Simplifi, or Bank .CSV file here, or tap to browse'}
-            </div>
-            <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 4 }}>
-              Non-strict parser: handles UTF-8 BOM, bank header preambles, Original Statement, Tags, Pending/Reviewed flags, and skips accounts not in Sol
+              {csvFile ? `Selected: ${csvFile.name}` : 'Drop a Monarch, Simplifi, or bank .csv here, or tap to browse'}
             </div>
           </div>
 
@@ -826,12 +813,7 @@ export default function CheckInImportView({
       <>
       <section className="panel">
         <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Import Historical Balance CSV (Monarch <span className="mono">Date,Balance,Account</span>)</h2>
-            <p className="panel-subtitle">
-              Select your Monarch Balance CSV (<span className="mono">Date,Balance,Account</span>). Any accounts not in Sol yet can be confirmed and created right from the preview.
-            </p>
-          </div>
+          <h2 className="panel-title">Import Historical Balance CSV (Monarch <span className="mono">Date,Balance,Account</span>)</h2>
         </div>
         <form onSubmit={handleImportBalanceCsv} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
@@ -964,7 +946,7 @@ export default function CheckInImportView({
           <div>
             <h2 className="panel-title">30-Second Monthly Balance Check-In</h2>
             <p className="panel-subtitle">
-              Zero-2FA workflow for 401(k)s, mortgages, and manual banks. Enter positive values for assets and <strong>negative</strong> values for credit/loans owed.
+              Use negative values for credit and loans.
             </p>
           </div>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1001,7 +983,7 @@ export default function CheckInImportView({
                 {checkinAccounts.length === 0 ? (
                   <tr>
                     <td colSpan={4} style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>
-                      No manual or balance-only accounts yet. Toggle &ldquo;Include daily synced accounts&rdquo; or create an account above.
+                      No manual or balance-only accounts yet.
                     </td>
                   </tr>
                 ) : (
@@ -1068,7 +1050,7 @@ export default function CheckInImportView({
           <div>
             <h2 className="panel-title">Export Bundles (.zip)</h2>
             <p className="panel-subtitle">
-              1 combined CSV plus 1 individual CSV per account for Monarch Money or Quicken Simplifi
+              Combined + per-account CSVs
             </p>
           </div>
         </div>

@@ -316,7 +316,7 @@ export default function App() {
             const takenOver = res?.initial_sync?.accounts_taken_over || 0;
             notify(
               takenOver > 0
-                ? `Connected "${instName}" & automatically linked ${takenOver} existing manual account(s)`
+                ? `Connected "${instName}" & linked ${takenOver} existing manual account(s)`
                 : `Connected "${instName}" & ran initial sync`
             );
           }
@@ -1080,9 +1080,6 @@ export default function App() {
               >
                 <span aria-hidden="true" style={{ fontSize: 22, color: 'var(--accent-income)' }}>✓</span>
                 <div style={{ fontWeight: 700, fontSize: 14 }}>All systems healthy</div>
-                <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-                  Plaid bank connections, RapidAPI (Zillow), and Google Drive backups have no active errors.
-                </div>
               </div>
             ) : (
               alertsList.map((alert) => {

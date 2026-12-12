@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.27
+
+- **UI Copy Cleanup:** Removed verbose panel subtitles, tutorial blurbs, and redundant helper text across 20 frontend files while preserving live data subtitles, accessibility labels, and critical safety/billing warnings.
+
 ## 1.36.26
 
 - **Granular Plaid Sync Failure Modes & `$0` Institution Status Diagnostics:** Replaced generic `Failing` / `Action Required` labels with specific Plaid diagnostic states (`Auth Required`, `Bank Action Needed`, `Permissions Needed`, `Consent Expiring`, `Unsupported`, `Manual 2FA`, `Bank Outage`, `Plaid Issue`, `Retry Pending`, `Update Delayed`, `Stale (>48h)`, `Sync Error`), persisted `/item/get` `update_type` (`user_present_required`), `error_type`, `error_code_reason`, and `suggested_action`, enriched failing/stale items via free (`$0`) `/institutions/get_by_id` (`include_status: true`) health breakdowns and active incidents (auto-clearing on recovery), surfaced actionable guidance sub-lines in **Settings → Accounts & Sync** and notification alerts, and clarified async refresh behavior after Update Mode reconnects.
