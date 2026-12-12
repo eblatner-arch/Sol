@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.30
+
+- **Charcoal App Icon Background (`#1B1E24`):** Updated the HAOS add-on, iOS Home Screen, PWA, and Chrome favicon backgrounds from `#0D0F12` to `#1B1E24` to match the dark-mode sidebar `.brand-icon` surface, and bumped icon cache-busters (`?v=3`).
+
 ## 1.36.29
 
 - **Dark High-Resolution Icon (HAOS, iOS & Chrome):** Replaced the bright light icon and 256px HAOS add-on icons (`sol/icon.png`, `sol/logo.png`) with a deep `#0D0F12` dark geometric sun-horizon icon, upscaled `apple-touch-icon.png` and `sol/icon.png`/`sol/logo.png` to supersampled `512×512` PNGs for sharp Retina iOS Home Screen rendering, and cache-busted icon URLs across `index.html` and `manifest.json`.
