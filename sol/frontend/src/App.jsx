@@ -294,10 +294,14 @@ export default function App() {
             const syncFailMs = syncRes?.plaid_last_failed_at
               ? new Date(syncRes.plaid_last_failed_at).getTime()
               : NaN;
+            const staleThresholdMs =
+              (saved.productScope === 'investments' ? 72 : 48) * 3600 * 1000;
+            const stillStaleAfterSync =
+              !Number.isNaN(syncOkMs) && Date.now() - syncOkMs > staleThresholdMs;
             const stillPendingRefresh =
               !syncRes?.last_error_code &&
-              !Number.isNaN(syncFailMs) &&
-              (Number.isNaN(syncOkMs) || syncFailMs > syncOkMs);
+              ((!Number.isNaN(syncFailMs) && (Number.isNaN(syncOkMs) || syncFailMs > syncOkMs)) ||
+                stillStaleAfterSync);
             notify(
               stillPendingRefresh
                 ? 'Connection verified via OAuth · background bank refresh runs asynchronously'

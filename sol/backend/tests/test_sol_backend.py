@@ -7936,3 +7936,231 @@ def test_v13626_granular_plaid_failure_modes_and_institution_status(
     for paid in ("/accounts/balance/get", "/transactions/refresh", "/investments/refresh", "/transactions/enrich"):
         assert paid not in seen_paths
 
+
+def test_plaid_v13631_outage_threshold_and_market_day_stale(tmp_path, monkeypatch):
+    """
+    v1.36.31:
+    - Brokerage (`investments`) stale checks count US Eastern weekday hours (>72h), avoiding weekend false alarms.
+    - Mildly degraded institution feeds (`DEGRADED` with >=75% success, no active incident) do not mask
+      prolonged item failures as `Bank Outage` -> `Reconnect Suggested` after >48h (transactions) / >72 weekday h (investments).
+    - `_collect_system_alerts` selects `product_scope` and skips weekend brokerage false alarms.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    import sol.backend.main as main_mod
+    from sol.backend.main import _collect_system_alerts, compute_plaid_item_health
+    from sol.backend.providers.plaid_provider import (
+        _should_fetch_institution_status,
+        elapsed_weekday_seconds,
+        is_plaid_update_stale,
+    )
+
+    db_file = str(tmp_path / "v13631_health.db")
+    key_file = str(tmp_path / ".secret_key")
+    monkeypatch.setenv("DATABASE_PATH", db_file)
+    monkeypatch.setenv("SECRET_KEY_PATH", key_file)
+    monkeypatch.setenv("SYNC_ENABLED", "false")
+    init_db(db_file)
+
+    # 1. elapsed_weekday_seconds & is_plaid_update_stale
+    # Fri Dec 11 8:19 PM EST (2026-12-12T01:19:21Z) -> Sun Dec 13 11:15 PM EST (2026-12-14T04:15:00Z)
+    fri_evening_ok = datetime(2026, 12, 12, 1, 19, 21, tzinfo=timezone.utc)
+    sun_night_now = datetime(2026, 12, 14, 4, 15, 0, tzinfo=timezone.utc)
+    wk_secs_weekend = elapsed_weekday_seconds(fri_evening_ok, sun_night_now)
+    assert 3.5 * 3600 < wk_secs_weekend < 4.0 * 3600
+    assert is_plaid_update_stale(fri_evening_ok, sun_night_now, "investments") is False
+    assert is_plaid_update_stale(fri_evening_ok, sun_night_now, "transactions") is True
+
+    # Fri Dec 11 5:00 PM EST (22:00Z) -> Tue Dec 15 11:00 PM EST (2026-12-16T04:00:00Z) = 54 weekday hours
+    fri_5pm_ok = datetime(2026, 12, 11, 22, 0, 0, tzinfo=timezone.utc)
+    tue_11pm_now = datetime(2026, 12, 16, 4, 0, 0, tzinfo=timezone.utc)
+    assert round(elapsed_weekday_seconds(fri_5pm_ok, tue_11pm_now) / 3600, 1) == 54.0
+    assert is_plaid_update_stale(fri_5pm_ok, tue_11pm_now, "investments") is False
+
+    # Wed Dec 9 2:00 PM EST (19:00Z) -> Mon Dec 14 4:00 PM EST (21:00Z) = 74 weekday hours -> stale for investments
+    wed_2pm_ok = datetime(2026, 12, 9, 19, 0, 0, tzinfo=timezone.utc)
+    mon_4pm_now = datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc)
+    assert round(elapsed_weekday_seconds(wed_2pm_ok, mon_4pm_now) / 3600, 1) == 74.0
+    assert is_plaid_update_stale(wed_2pm_ok, mon_4pm_now, "investments") is True
+
+    # 2. compute_plaid_item_health for investments
+    h_inv_weekend = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "product_scope": "investments",
+            "plaid_last_update_at": "2026-12-12T01:19:21Z",
+            "has_daily_account": True,
+        },
+        now=sun_night_now,
+    )
+    assert h_inv_weekend["state"] == "healthy"
+
+    h_inv_stale = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "product_scope": "investments",
+            "plaid_last_update_at": "2026-12-09T19:00:00Z",
+            "has_daily_account": True,
+        },
+        now=mon_4pm_now,
+    )
+    assert h_inv_stale["state"] == "failing"
+    assert h_inv_stale["mode"] == "stale"
+    assert h_inv_stale["label"] == "Stale (>3 market days)"
+    assert h_inv_stale["banner_urgent"] is True
+
+    # 3. _collect_system_alerts DB integration (Sunday night: investments healthy, transactions stale alerts)
+    class _FrozenSunDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return sun_night_now if tz is not None else sun_night_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(main_mod, "datetime", _FrozenSunDT)
+    with get_db(db_file) as conn:
+        fid_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (
+                    provider, external_item_id, name, product_scope, status, plaid_last_update_at
+                ) VALUES ('plaid', 'item_fid_wknd', 'Fidelity', 'investments', 'ok', '2026-12-12T01:19:21Z')
+                """
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence)
+            VALUES (?, 'fid_acct_1', 'Fidelity Brokerage', 'investment', 'daily')
+            """,
+            (fid_id,),
+        )
+        tx_bank_id = int(
+            conn.execute(
+                """
+                INSERT INTO institutions (
+                    provider, external_item_id, name, product_scope, status, plaid_last_update_at
+                ) VALUES ('plaid', 'item_chk_stale', 'Old Bank', 'transactions', 'ok', '2026-12-12T00:00:00Z')
+                """
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO accounts (institution_id, external_account_id, name, account_type, sync_cadence)
+            VALUES (?, 'chk_acct_1', 'Old Checking', 'checking', 'daily')
+            """,
+            (tx_bank_id,),
+        )
+
+        alerts_by_id = {a["id"]: a for a in _collect_system_alerts(conn)["alerts"]}
+        assert f"plaid-inst-{fid_id}" not in alerts_by_id
+        assert f"plaid-degraded-{fid_id}" not in alerts_by_id
+        assert f"plaid-degraded-{tx_bank_id}" in alerts_by_id
+        assert "Stale (>48h)" in alerts_by_id[f"plaid-degraded-{tx_bank_id}"]["title"]
+    monkeypatch.undo()
+
+    # 4. AAA Visa / Comenity scenario: DEGRADED at 90% success, NORMAL refresh, no active_incident
+    comenity_status = json.dumps(
+        {
+            "product_status": "DEGRADED",
+            "success": 0.90,
+            "error_plaid": 0.02,
+            "error_institution": 0.08,
+            "refresh_interval": "NORMAL",
+            "active_incident": None,
+        }
+    )
+    ref_now = datetime(2026, 12, 14, 4, 15, 0, tzinfo=timezone.utc)
+    upd_59h_ago = (ref_now - timedelta(hours=59)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fail_23h_ago = (ref_now - timedelta(hours=23)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    upd_26h_ago = (ref_now - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fail_2h_ago = (ref_now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    h_aaa_prolonged = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "product_scope": "transactions",
+            "plaid_last_update_at": upd_59h_ago,
+            "plaid_last_failed_at": fail_23h_ago,
+            "plaid_institution_status_json": comenity_status,
+            "has_daily_account": True,
+        },
+        now=ref_now,
+    )
+    assert h_aaa_prolonged["state"] == "failing"
+    assert h_aaa_prolonged["mode"] == "reconnect_suggested"
+    assert h_aaa_prolonged["label"] == "Reconnect Suggested"
+    assert h_aaa_prolonged["needs_reconnect"] is True
+    assert h_aaa_prolonged["banner_urgent"] is True
+    assert "90%" in h_aaa_prolonged["reason"]
+
+    h_aaa_recent = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "product_scope": "transactions",
+            "plaid_last_update_at": upd_26h_ago,
+            "plaid_last_failed_at": fail_2h_ago,
+            "plaid_institution_status_json": comenity_status,
+            "has_daily_account": True,
+        },
+        now=ref_now,
+    )
+    assert h_aaa_recent["mode"] == "retry_pending"
+    assert h_aaa_recent["needs_reconnect"] is False
+    assert h_aaa_recent["banner_urgent"] is True
+
+    h_aaa_monthly = compute_plaid_item_health(
+        {
+            "status": "ok",
+            "product_scope": "transactions",
+            "plaid_last_update_at": upd_59h_ago,
+            "plaid_last_failed_at": fail_23h_ago,
+            "plaid_institution_status_json": comenity_status,
+            "has_daily_account": False,
+        },
+        now=ref_now,
+    )
+    assert h_aaa_monthly["mode"] == "retry_pending"
+    assert h_aaa_monthly["needs_reconnect"] is False
+
+    # Real outages (<75% DEGRADED, DOWN, or active_incident) still trigger bank_outage
+    for bad_payload in (
+        {"product_status": "DEGRADED", "success": 0.60, "error_plaid": 0.05, "error_institution": 0.35},
+        {"product_status": "DOWN", "success": 0.10, "error_plaid": 0.0, "error_institution": 0.90},
+        {
+            "product_status": "DEGRADED",
+            "success": 0.90,
+            "active_incident": {"title": "Comenity outage", "status": "INVESTIGATING"},
+        },
+    ):
+        h_real_outage = compute_plaid_item_health(
+            {
+                "status": "ok",
+                "product_scope": "transactions",
+                "plaid_last_update_at": upd_59h_ago,
+                "plaid_last_failed_at": fail_23h_ago,
+                "plaid_institution_status_json": json.dumps(bad_payload),
+                "has_daily_account": True,
+            },
+            now=ref_now,
+        )
+        assert h_real_outage["mode"] == "bank_outage"
+        assert h_real_outage["needs_reconnect"] is False
+
+    # 5. _should_fetch_institution_status honors investments market-day window
+    assert (
+        _should_fetch_institution_status(
+            {"plaid_last_update_at": "2026-12-12T01:19:21Z"},
+            now=sun_night_now,
+            product_scope="investments",
+        )
+        is False
+    )
+    assert (
+        _should_fetch_institution_status(
+            {"plaid_last_update_at": "2026-12-09T19:00:00Z"},
+            now=mon_4pm_now,
+            product_scope="investments",
+        )
+        is True
+    )
+
+

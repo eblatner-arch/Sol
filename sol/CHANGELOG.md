@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.36.31
+
+- **Plaid Outage Threshold (`Reconnect Suggested`) & Market-Day Brokerage Stale Window:** Stopped misclassifying healthy-ish bank feeds (`DEGRADED` at `>=75%` success, such as Comenity/AAA Visa at 90% when MFA expires) as `Bank Outage`; after >48h of missed updates while the bank feed is healthy, Sol now shows `Reconnect Suggested` (`needs_reconnect: true`), while recent failures stay `Retry Pending`. Switched Brokerage (`investments`) stale detection and institution-status polling from 48 wall-clock hours to **>72 US weekday/market hours** (excluding weekends in `America/New_York`), fixed `product_scope` selection in notification alert checks, extended Update Mode reconnect toasts for unchanged stale timestamps, and logged `plaid_update_type` + `inst_status` per sync.
+
 ## 1.36.30
 
 - **Charcoal App Icon Background (`#1B1E24`):** Updated the HAOS add-on, iOS Home Screen, PWA, and Chrome favicon backgrounds from `#0D0F12` to `#1B1E24` to match the dark-mode sidebar `.brand-icon` surface, and bumped icon cache-busters (`?v=3`).

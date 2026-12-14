@@ -23,6 +23,7 @@ from .providers.plaid_provider import (
     PlaidProvider,
     _parse_plaid_iso_utc,
     extract_plaid_tx_metadata,
+    is_plaid_update_stale,
 )
 from .rules import evaluate_transaction_enrichment
 from .smart_enrichment import (
@@ -2088,14 +2089,15 @@ def _sync_single_institution_locked(
         last_ok_dt = _parse_plaid_iso_utc(res.plaid_last_update_at)
         last_fail_dt = _parse_plaid_iso_utc(res.plaid_last_failed_at)
         fail_is_newer = last_fail_dt is not None and (last_ok_dt is None or last_fail_dt > last_ok_dt)
-        is_stale_48h = (
-            last_ok_dt is not None
-            and (datetime.now(timezone.utc) - last_ok_dt).total_seconds() > 48 * 3600
+        is_stale = is_plaid_update_stale(
+            last_ok_dt,
+            datetime.now(timezone.utc),
+            product_scope=inst.get("product_scope") or "transactions",
         )
 
         if inst_status_fetched:
             inst_status_json = json.dumps(inst_status_payload) if inst_status_payload else None
-        elif item_status_fetched and item_err_code is None and not fail_is_newer and not is_stale_48h:
+        elif item_status_fetched and item_err_code is None and not fail_is_newer and not is_stale:
             inst_status_json = None
         else:
             inst_status_json = inst.get("plaid_institution_status_json")
@@ -2248,10 +2250,17 @@ def _sync_single_institution_locked(
         )
         for c in balance_changes
     ]
+    inst_status_desc = "none"
+    if isinstance(inst_status_payload, dict) and inst_status_payload:
+        ps = inst_status_payload.get("product_status") or "?"
+        sv = inst_status_payload.get("success")
+        pct_s = f"({round(float(sv) * 100)}%)" if sv is not None else ""
+        ri = inst_status_payload.get("refresh_interval") or "?"
+        inst_status_desc = f"{ps}{pct_s}/{ri}"
     logger.info(
         "Sync complete for %s (id=%s%s): tx added=%d modified=%d removed=%d pending_resolved=%d stale_pending_pruned=%d still_pending=%d | "
         "accounts from_sync=%d from_get=%d written=%d | "
-        "plaid_last_update_at=%s | balance_changes=[%s]",
+        "plaid_update_type=%s plaid_last_update_at=%s inst_status=%s | balance_changes=[%s]",
         inst.get("name"),
         institution_id,
         ", cursor_replay" if reset_cursor else "",
@@ -2264,7 +2273,9 @@ def _sync_single_institution_locked(
         accounts_from_sync,
         accounts_from_get,
         balances_written,
+        item_update_type,
         res.plaid_last_update_at,
+        inst_status_desc,
         "; ".join(change_summaries) if change_summaries else "none",
     )
     for diag in account_diagnostics:

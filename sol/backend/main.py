@@ -90,6 +90,7 @@ from .providers.plaid_provider import (
     PlaidApiError,
     PlaidBillingGuardrailError,
     PlaidProvider,
+    is_plaid_update_stale,
 )
 from .rules import (
     apply_rules_to_existing,
@@ -331,7 +332,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Sol — Self-Hosted Household Budget",
-    version="1.36.30",
+    version="1.36.31",
     lifespan=lifespan,
 )
 
@@ -919,6 +920,9 @@ def _parse_institution_status(raw: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+_INSTITUTION_OUTAGE_SUCCESS_THRESHOLD = 0.75
+
+
 def _describe_institution_status(inst_status: Optional[Dict[str, Any]]) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """
     Translates Plaid /institutions/get_by_id `status` payload into
@@ -946,12 +950,19 @@ def _describe_institution_status(inst_status: Optional[Dict[str, Any]]) -> tuple
         return mode, label, reason
 
     prod_status = str(inst_status.get("product_status") or "").strip().upper()
-    if prod_status in ("DOWN", "DEGRADED"):
+    success_val = inst_status.get("success")
+    if prod_status == "DOWN" or (
+        prod_status == "DEGRADED"
+        and (
+            is_plaid_fault
+            or success_val is None
+            or float(success_val) < _INSTITUTION_OUTAGE_SUCCESS_THRESHOLD
+        )
+    ):
         mode = "plaid_issue" if is_plaid_fault else "bank_outage"
         label = "Plaid Issue" if is_plaid_fault else "Bank Outage"
         noun = "Plaid service" if is_plaid_fault else "Bank connectivity"
         state_word = "down" if prod_status == "DOWN" else "degraded"
-        success_val = inst_status.get("success")
         pct_str = f" ({round(float(success_val) * 100)}% success)" if success_val is not None else ""
         return mode, label, f"{noun} {state_word}{pct_str}"
 
@@ -971,11 +982,12 @@ def compute_plaid_item_health(
     """
     Computes 3-tier Plaid Item health with granular failure modes in strict priority order:
       1. action_required (Red): non-transient item/login/permission/consent error OR consent_expiration_time <= 7 days
-      2. failing (Amber): transient outage/service error, manual_2fa, retry_pending, or >48h stale
+      2. failing (Amber): transient outage/service error, manual_2fa, retry_pending, reconnect_suggested, or stale
       3. healthy (Green): none of the above
     """
     now_dt = now or datetime.now(timezone.utc)
-    stale_seconds = 48 * 3600
+    product_scope = (item.get("product_scope") or "transactions").strip().lower()
+    has_daily_account = item.get("has_daily_account", True)
     consent_warn_seconds = 7 * 86400
     banner_fail_seconds = 24 * 3600
 
@@ -1088,7 +1100,7 @@ def compute_plaid_item_health(
             "banner_urgent": True,
         }
 
-    # 2. Failing / Degraded (Amber): transient Plaid outages, manual 2FA, missed background updates, or >48h stale
+    # 2. Failing / Degraded (Amber): transient outages, manual 2FA, missed/prolonged background failures, or stale
     if is_transient_code or status_lower == "error":
         failing_for_24h = last_success is None or (now_dt - last_success).total_seconds() > banner_fail_seconds
         inst_mode, inst_label, inst_reason = _describe_institution_status(inst_status)
@@ -1160,17 +1172,43 @@ def compute_plaid_item_health(
             if isinstance(inst_status, dict) and inst_status.get("connection_availability") == "NOT_SUPPORTED"
             else ""
         )
+        inst_success_pct = (
+            round(float(inst_status["success"]) * 100)
+            if isinstance(inst_status, dict) and inst_status.get("success") is not None
+            else None
+        )
+        prolonged_failure = bool(has_daily_account) and is_plaid_update_stale(
+            last_success, now_dt, product_scope=product_scope
+        )
+        if prolonged_failure:
+            stale_span = "over 3 market days" if product_scope == "investments" else "over 48h"
+            pct_note = f" while bank feed is {inst_success_pct}% healthy" if inst_success_pct is not None else ""
+            return {
+                "state": "failing",
+                "mode": "reconnect_suggested",
+                "label": "Reconnect Suggested",
+                "reason": f"Failing for {stale_span}{pct_note}{not_supported_note}",
+                "action_hint": "Likely expired 2FA/session — tap Reconnect",
+                "needs_reconnect": True,
+                "banner_urgent": True,
+            }
+        healthy_note = (
+            f" (bank feed {inst_success_pct}% healthy)"
+            if isinstance(inst_status, dict)
+            and str(inst_status.get("product_status") or "").upper() == "DEGRADED"
+            and inst_success_pct is not None
+            else ""
+        )
         return {
             "state": "failing",
             "mode": "retry_pending",
             "label": "Retry Pending",
-            "reason": f"Last background bank update missed{not_supported_note}",
+            "reason": f"Last background bank update missed{healthy_note}{not_supported_note}",
             "action_hint": "Usually auto-fixes in 24–48h; no reconnect needed",
             "needs_reconnect": False,
             "banner_urgent": failing_for_24h,
         }
 
-    has_daily_account = item.get("has_daily_account", True)
     if (
         bool(has_daily_account)
         and update_type == "user_present_required"
@@ -1186,7 +1224,7 @@ def compute_plaid_item_health(
             "needs_reconnect": True,
             "banner_urgent": True,
         }
-    if bool(has_daily_account) and last_success is not None and (now_dt - last_success).total_seconds() > stale_seconds:
+    if bool(has_daily_account) and is_plaid_update_stale(last_success, now_dt, product_scope=product_scope):
         inst_mode, inst_label, inst_reason = _describe_institution_status(inst_status)
         if inst_mode is not None:
             return {
@@ -1198,12 +1236,22 @@ def compute_plaid_item_health(
                 "needs_reconnect": False,
                 "banner_urgent": True,
             }
+        if product_scope == "investments":
+            return {
+                "state": "failing",
+                "mode": "stale",
+                "label": "Stale (>3 market days)",
+                "reason": "No brokerage update in over 3 market days",
+                "action_hint": "Plaid refreshes brokerages on market days — wait or tap Reconnect if stuck",
+                "needs_reconnect": False,
+                "banner_urgent": True,
+            }
         return {
             "state": "failing",
             "mode": "stale",
             "label": "Stale (>48h)",
             "reason": "No bank update in over 48 hours",
-            "action_hint": "Wait or check Plaid Item Debugger logs",
+            "action_hint": "Wait or tap Reconnect if still stuck",
             "needs_reconnect": False,
             "banner_urgent": True,
         }
@@ -1381,7 +1429,7 @@ def _collect_system_alerts(conn: sqlite3.Connection, today: Optional[date] = Non
     now_utc = datetime.now(timezone.utc)
     inst_rows = conn.execute(
         """
-        SELECT i.id, i.name, i.status, i.last_error, i.last_error_code, i.last_error_message,
+        SELECT i.id, i.name, i.product_scope, i.status, i.last_error, i.last_error_code, i.last_error_message,
                i.last_error_type, i.last_error_reason, i.last_suggested_action,
                i.last_synced_at, i.plaid_update_type, i.plaid_last_update_at,
                i.plaid_last_failed_at, i.consent_expiration_time, i.plaid_institution_status_json,

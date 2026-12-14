@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import json
 import logging
 import re
@@ -287,9 +287,59 @@ def _parse_plaid_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _market_tz() -> tzinfo:
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo("America/New_York")
+    except Exception:
+        return timezone(timedelta(hours=-5))
+
+
+def elapsed_weekday_seconds(start_utc: datetime, end_utc: datetime) -> float:
+    s_dt = start_utc if start_utc.tzinfo is not None else start_utc.replace(tzinfo=timezone.utc)
+    e_dt = end_utc if end_utc.tzinfo is not None else end_utc.replace(tzinfo=timezone.utc)
+    if e_dt <= s_dt:
+        return 0.0
+    tz = _market_tz()
+    s_local = s_dt.astimezone(tz)
+    e_local = e_dt.astimezone(tz)
+    start_ts = s_dt.timestamp()
+    end_ts = e_dt.timestamp()
+    total = 0.0
+    cur_date = s_local.date()
+    end_date = e_local.date()
+    while cur_date <= end_date:
+        if cur_date.weekday() < 5:
+            day_start = datetime(cur_date.year, cur_date.month, cur_date.day, 0, 0, 0, tzinfo=tz)
+            next_d = cur_date + timedelta(days=1)
+            day_end = datetime(next_d.year, next_d.month, next_d.day, 0, 0, 0, tzinfo=tz)
+            seg_start = max(start_ts, day_start.timestamp())
+            seg_end = min(end_ts, day_end.timestamp())
+            if seg_end > seg_start:
+                total += seg_end - seg_start
+        cur_date += timedelta(days=1)
+    return total
+
+
+def is_plaid_update_stale(
+    last_success: Optional[datetime],
+    now_utc: datetime,
+    product_scope: str = "transactions",
+) -> bool:
+    if last_success is None:
+        return False
+    s_dt = last_success if last_success.tzinfo is not None else last_success.replace(tzinfo=timezone.utc)
+    n_dt = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    if (product_scope or "").strip().lower() == "investments":
+        return elapsed_weekday_seconds(s_dt, n_dt) > 72 * 3600
+    return (n_dt - s_dt).total_seconds() > 48 * 3600
+
+
 def _should_fetch_institution_status(
     item_status: Dict[str, Any],
     now: Optional[datetime] = None,
+    product_scope: str = "transactions",
 ) -> bool:
     if item_status.get("last_error_code"):
         return True
@@ -298,7 +348,7 @@ def _should_fetch_institution_status(
     if last_fail is not None and (last_success is None or last_fail > last_success):
         return True
     now_dt = now or datetime.now(timezone.utc)
-    if last_success is not None and (now_dt - last_success).total_seconds() > 48 * 3600:
+    if is_plaid_update_stale(last_success, now_dt, product_scope=product_scope):
         return True
     return False
 
@@ -878,7 +928,7 @@ class PlaidProvider(SyncProvider):
                     item_status = {}
                 institution_status: Optional[Dict[str, Any]] = None
                 institution_status_fetched = False
-                if item_status_fetched and resolved_inst_id and _should_fetch_institution_status(item_status):
+                if item_status_fetched and resolved_inst_id and _should_fetch_institution_status(item_status, product_scope=product_scope):
                     institution_status, institution_status_fetched = self._maybe_fetch_institution_status(
                         resolved_inst_id, product_scope
                     )
@@ -1001,7 +1051,7 @@ class PlaidProvider(SyncProvider):
 
             institution_status = None
             institution_status_fetched = False
-            if item_status_fetched and resolved_inst_id and _should_fetch_institution_status(item_status):
+            if item_status_fetched and resolved_inst_id and _should_fetch_institution_status(item_status, product_scope=product_scope):
                 institution_status, institution_status_fetched = self._maybe_fetch_institution_status(
                     resolved_inst_id, product_scope
                 )

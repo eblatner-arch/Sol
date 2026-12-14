@@ -301,10 +301,14 @@ export default function SettingsView({
               const syncFailMs = syncRes?.plaid_last_failed_at
                 ? new Date(syncRes.plaid_last_failed_at).getTime()
                 : NaN;
+              const staleThresholdMs =
+                (productScope === 'investments' ? 72 : 48) * 3600 * 1000;
+              const stillStaleAfterSync =
+                !Number.isNaN(syncOkMs) && Date.now() - syncOkMs > staleThresholdMs;
               const stillPendingRefresh =
                 !syncRes?.last_error_code &&
-                !Number.isNaN(syncFailMs) &&
-                (Number.isNaN(syncOkMs) || syncFailMs > syncOkMs);
+                ((!Number.isNaN(syncFailMs) && (Number.isNaN(syncOkMs) || syncFailMs > syncOkMs)) ||
+                  stillStaleAfterSync);
               if (stillPendingRefresh) {
                 notify('Connection verified with Plaid · background bank refresh runs asynchronously');
               } else if (info?.elapsedMs && info.elapsedMs < 1500) {
@@ -1129,14 +1133,18 @@ export default function SettingsView({
                     const reasonText = health.reason || '';
                     const showErrorCode = Boolean(inst.last_error_code && !reasonText.includes(inst.last_error_code));
                     const instStat = inst.plaid_institution_status;
+                    const instDegradedSevere =
+                      instStat?.product_status === 'DEGRADED' &&
+                      (instStat?.success == null || Number(instStat.success) < 0.75);
                     const instFeedNote =
                       instStat &&
                       health.mode !== 'bank_outage' &&
                       health.mode !== 'plaid_issue' &&
-                      (['DEGRADED', 'DOWN'].includes(instStat.product_status) ||
+                      (instStat.product_status === 'DOWN' ||
+                        instDegradedSevere ||
                         ['DELAYED', 'STOPPED'].includes(instStat.refresh_interval))
                         ? `Bank feed ${String(
-                            ['DEGRADED', 'DOWN'].includes(instStat.product_status)
+                            instStat.product_status === 'DOWN' || instDegradedSevere
                               ? instStat.product_status
                               : instStat.refresh_interval
                           ).toLowerCase()}`
